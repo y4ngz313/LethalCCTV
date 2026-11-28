@@ -41,7 +41,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ShipMonitorSection,
                 "Unmanned Idle Render Hz",
                 3,
-                "How many times a second the one camera feed left on the ship monitor updates while nobody is using the CCTV station; every other camera stays off. At the default of 3 it moves in slow steps, 0 freezes it on its last picture, and the mod caps it at 10. Your own setting.");
+                "How many times a second the one camera feed left on the ship monitor updates while nobody is using the CCTV station; every other camera stays off. At the default of 3 it moves in slow steps, 0 freezes it on its last picture, and the mod caps it at 10. While you are not seated at the CCTV station the ship monitors also redraw at most this many times a second, about once a second at 0. Your own setting.");
 
             RenderRTWidth = cfg.Bind(
                 ShipMonitorSection,

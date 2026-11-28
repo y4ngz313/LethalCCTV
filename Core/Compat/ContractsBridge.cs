@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 
 namespace Y4NGZCompany.Core.Compat
@@ -6,24 +7,23 @@ namespace Y4NGZCompany.Core.Compat
     /// <summary>
     /// Soft bridge to the parts of Y4NGZCompany's contract layer that CCTV security reads.
     ///
-    /// Three things cross this boundary:
+    /// Four things cross this boundary:
     /// - which contract is running, so Containment Breach can suspend hostile cameras;
-    /// - the moon's risk tier, which scales how many cameras go security-active;
-    /// - Contracted's shared facility lockdown gates, which the mainframe drill, CCTV alarm,
-    ///   and Containment Breach contract can all hold when that complete API is available.
+    /// - the moon's risk tier, which scales how many cameras go security-active, and any
+    ///   route moon's tier, which the terminal MOONS page shows security for (#1760);
+    /// - whether a moon never takes a contract (the host's verdict, carried by Contracted's
+    ///   assignment snapshot), which keeps security off that moon entirely (#1760 W14-B);
+    /// - whether the Containment Breach contract is holding the lockdown gates, so the
+    ///   mainframe drill and CCTV alarm never open them under it.
     ///
     /// All members are resolved by name once and cached. With Y4NGZCompany absent, the
-    /// contract/risk fallbacks mean "no contract is running" and "no recognized tier". A
-    /// missing complete gate API is instead the signal for CctvLockdownGateService to use
-    /// LethalCCTV's standalone bundled/generated gates.
+    /// contract/risk fallbacks mean "no contract is running" and "no recognized tier", and
+    /// the no-contract verdict falls back to Core's local <c>SpecialMoonRule</c>.
     /// </summary>
-    internal static class ContractsBridge
+    internal static partial class ContractsBridge
     {
         private const string StateTypeName =
             "Y4NGZCompany.Contracts._Shared.MoonContractState";
-
-        private const string BreachDirectorTypeName =
-            "Y4NGZCompany.Contracts.ContainmentBreach.ContainmentBreachDirector";
 
         /// <summary>
         /// Risk tier reported when the contracts plugin is absent. CctvSecurityDirector treats
@@ -35,12 +35,9 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _resolved;
         private static MethodInfo _getCurrentContract;
         private static MethodInfo _getCurrentRiskTier;
+        private static MethodInfo _getRiskTier;
+        private static MethodInfo _isNoContractLevel;
         private static PropertyInfo _containmentLockdownHeld;
-        private static PropertyInfo _lockdownActive;
-        private static MethodInfo _prepareLockdownGates;
-        private static MethodInfo _beginLockdown;
-        private static MethodInfo _endLockdown;
-        private static MethodInfo _playLockdownSlam;
 
         /// <summary>True while the Containment Breach contract is the active contract.</summary>
         internal static bool IsContainmentBreachContractActive()
@@ -58,8 +55,9 @@ namespace Y4NGZCompany.Core.Compat
                 return contract != null
                     && string.Equals(contract.ToString(), "ContainmentBreach", StringComparison.Ordinal);
             }
-            catch
+            catch (Exception ex)
             {
+                SlotFailed(_getCurrentContract, ex, "CCTV stops reading the active contract, so Containment Breach no longer suspends hostile cameras, for the session");
                 _getCurrentContract = null;
                 return false;
             }
@@ -76,11 +74,67 @@ namespace Y4NGZCompany.Core.Compat
             {
                 return _getCurrentRiskTier.Invoke(null, null) is char tier ? tier : UnknownRiskTier;
             }
-            catch
+            catch (Exception ex)
             {
+                SlotFailed(_getCurrentRiskTier, ex, "CCTV stops reading the risk tier and uses its flat camera ratio for the session");
                 _getCurrentRiskTier = null;
                 return UnknownRiskTier;
             }
+        }
+
+        /// <summary>
+        /// <paramref name="level"/>'s D/C/B/A/S risk tier through the same Contracted parser the
+        /// landing roll's <see cref="GetCurrentRiskTier"/> uses, or '?' when Contracted is absent,
+        /// the level is null or the call fails (#1760).
+        /// </summary>
+        internal static char GetRiskTier(SelectableLevel level)
+        {
+            Resolve();
+            if (_getRiskTier == null || level == null)
+                return UnknownRiskTier;
+
+            try
+            {
+                return _getRiskTier.Invoke(null, new object[] { level }) is char tier ? tier : UnknownRiskTier;
+            }
+            catch (Exception ex)
+            {
+                SlotFailed(_getRiskTier, ex, "CCTV stops reading route-moon risk tiers, so the terminal shows none, for the session");
+                _getRiskTier = null;
+                return UnknownRiskTier;
+            }
+        }
+
+        /// <summary>
+        /// True when <paramref name="level"/> never takes a contract, so it never gets facility
+        /// security either (#1760 W14-B). Contracted's <c>MoonContractState.IsNoContractLevel</c>
+        /// answers with the host's verdict on a client (it carries it in the assignment
+        /// snapshot); without Contracted, on an older Contracted without that method, or when
+        /// the call fails, this machine's <see cref="SpecialMoonRule.IsSpecial(SelectableLevel)"/>
+        /// decides. False for a null level.
+        /// </summary>
+        internal static bool IsNoContractLevel(SelectableLevel level)
+        {
+            if (level == null)
+                return false;
+
+            Resolve();
+            MethodInfo method = _isNoContractLevel;
+            if (method != null)
+            {
+                try
+                {
+                    if (method.Invoke(null, new object[] { level }) is bool verdict)
+                        return verdict;
+                }
+                catch (Exception ex)
+                {
+                    SlotFailed(method, ex, "CCTV uses its own special-moon rule for the session");
+                    _isNoContractLevel = null;
+                }
+            }
+
+            return SpecialMoonRule.IsSpecial(level);
         }
 
         /// <summary>
@@ -110,35 +164,6 @@ namespace Y4NGZCompany.Core.Compat
         /// <summary>True while the Containment Breach contract itself is holding the gates shut.</summary>
         internal static bool ContainmentLockdownHeld => ReadBool(ref _containmentLockdownHeld);
 
-        /// <summary>True while any holder has the shared facility lockdown gates shut.</summary>
-        internal static bool LockdownActive => ReadBool(ref _lockdownActive);
-
-        /// <summary>Whether Contracted exposes the complete shared-gate API.</summary>
-        internal static bool HasLockdownGateApi
-        {
-            get
-            {
-                Resolve();
-                return _lockdownActive != null
-                    && _prepareLockdownGates != null
-                    && _beginLockdown != null
-                    && _endLockdown != null
-                    && _playLockdownSlam != null;
-            }
-        }
-
-        /// <summary>
-        /// Wakes the gate objects so <see cref="BeginLockdown"/> has something to close.
-        /// No-op without Contracted; CctvLockdownGateService owns the standalone path.
-        /// </summary>
-        internal static void PrepareLockdownGates() => Invoke(ref _prepareLockdownGates);
-
-        internal static void BeginLockdown() => Invoke(ref _beginLockdown);
-
-        internal static void EndLockdown() => Invoke(ref _endLockdown);
-
-        internal static void PlayLockdownSlam() => Invoke(ref _playLockdownSlam);
-
         private static bool ReadBool(ref PropertyInfo slot)
         {
             Resolve();
@@ -150,31 +175,27 @@ namespace Y4NGZCompany.Core.Compat
             {
                 return property.GetValue(null) is bool value && value;
             }
-            catch
+            catch (Exception ex)
             {
+                SlotFailed(property, ex, "CCTV stops reading that lockdown flag and treats it as off for the session");
                 slot = null;
                 return false;
             }
         }
 
-        private static void Invoke(ref MethodInfo slot)
+        // One line per session, never per call: a failed slot is nulled, so each catch above runs once.
+        private static void SlotFailed(MemberInfo member, Exception ex, string effect)
         {
-            Resolve();
-            MethodInfo method = slot;
-            if (method == null)
-                return;
-
-            try
-            {
-                method.Invoke(null, null);
-            }
-            catch
-            {
-                // The gate machinery belongs to another plugin; a failure there must not
-                // abort the mainframe protocol that asked for it.
-                slot = null;
-            }
+            Exception cause = ex.InnerException ?? ex;
+            ReportShape(
+                CompanyAssemblyBridge.CONTRACTED_PLUGIN_GUID,
+                $"a working {member.DeclaringType?.Name}.{member.Name} ({cause.GetType().Name}: {cause.Message})",
+                effect);
         }
+
+        // Writes the changed-shape Warning when Contracted is loaded; the implementation reaches the
+        // plugin log, which the off-engine rows that compile this file do not have.
+        static partial void ReportShape(string otherGuid, string member, string effect);
 
         private static void Resolve()
         {
@@ -185,36 +206,40 @@ namespace Y4NGZCompany.Core.Compat
             const BindingFlags StaticMembers =
                 BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
+            var missing = new List<string>();
             try
             {
                 Type state = CompanyAssemblyBridge.ResolveContractedType(StateTypeName);
-                if (state != null)
+                if (state == null)
                 {
-                    _getCurrentContract = state.GetMethod("GetCurrentContract", StaticMembers, null, Type.EmptyTypes, null);
-                    _getCurrentRiskTier = state.GetMethod("GetCurrentRiskTier", StaticMembers, null, Type.EmptyTypes, null);
-                    _containmentLockdownHeld = state.GetProperty("ContainmentLockdownHeld", StaticMembers);
+                    missing.Add(StateTypeName);
                 }
-
-                Type director = CompanyAssemblyBridge.ResolveContractedType(BreachDirectorTypeName);
-                if (director != null)
+                else
                 {
-                    _lockdownActive = director.GetProperty("LockdownActive", StaticMembers);
-                    _prepareLockdownGates = director.GetMethod("PrepareLockdownGates", StaticMembers, null, Type.EmptyTypes, null);
-                    _beginLockdown = director.GetMethod("BeginLockdown", StaticMembers, null, Type.EmptyTypes, null);
-                    _endLockdown = director.GetMethod("EndLockdown", StaticMembers, null, Type.EmptyTypes, null);
-                    _playLockdownSlam = director.GetMethod("PlayLockdownSlam", StaticMembers, null, Type.EmptyTypes, null);
+                    _getCurrentContract = CompanyAssemblyBridge.Found(state.GetMethod("GetCurrentContract", StaticMembers, null, Type.EmptyTypes, null), "MoonContractState.GetCurrentContract", missing);
+                    _getCurrentRiskTier = CompanyAssemblyBridge.Found(state.GetMethod("GetCurrentRiskTier", StaticMembers, null, Type.EmptyTypes, null), "MoonContractState.GetCurrentRiskTier", missing);
+                    _getRiskTier = CompanyAssemblyBridge.Found(state.GetMethod("GetRiskTier", StaticMembers, null, new[] { typeof(SelectableLevel) }, null), "MoonContractState.GetRiskTier", missing);
+                    _isNoContractLevel = CompanyAssemblyBridge.Found(state.GetMethod("IsNoContractLevel", StaticMembers, null, new[] { typeof(SelectableLevel) }, null), "MoonContractState.IsNoContractLevel", missing);
+                    _containmentLockdownHeld = CompanyAssemblyBridge.Found(state.GetProperty("ContainmentLockdownHeld", StaticMembers), "MoonContractState.ContainmentLockdownHeld", missing);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 _getCurrentContract = null;
                 _getCurrentRiskTier = null;
+                _getRiskTier = null;
+                _isNoContractLevel = null;
                 _containmentLockdownHeld = null;
-                _lockdownActive = null;
-                _prepareLockdownGates = null;
-                _beginLockdown = null;
-                _endLockdown = null;
-                _playLockdownSlam = null;
+                Exception cause = ex.InnerException ?? ex;
+                missing.Add($"the Contracted types ({cause.GetType().Name}: {cause.Message})");
+            }
+
+            if (missing.Count != 0)
+            {
+                ReportShape(
+                    CompanyAssemblyBridge.CONTRACTED_PLUGIN_GUID,
+                    string.Join(", ", missing),
+                    "the missing parts fall back to CCTV's flat camera ratio and its own special-moon rule for the session");
             }
         }
     }

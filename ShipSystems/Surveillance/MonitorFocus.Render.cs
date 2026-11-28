@@ -64,10 +64,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     $"renderHzPerMonitor={renderHz:F1} inactivePaneHz={inactiveHz:F1} dynamicActive={dynamicActive} quadRtWidth={rtWidth}");
                 SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV]   {CCTVVanillaMonitorDisplay.GetRenderDiagnostics()}");
                 SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV]   {VanillaRadarFeed.GetRenderDiagnostics()}");
-                SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV]   focusUiCamEnabled={(_physicalFocusUiCamera != null && _physicalFocusUiCamera.enabled)} " +
-                    $"legacyOverlayActive={(_overlayRoot != null && _overlayRoot.activeSelf)} " +
-                    $"focusRT={PHYSICAL_FOCUS_RT_WIDTH}x{PHYSICAL_FOCUS_RT_HEIGHT} (legacy path only)");
                 SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] --- end focus render diagnostics ---");
             }
             catch (Exception ex)

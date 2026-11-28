@@ -45,7 +45,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float HandDriftRelaxMetersPerSecond = 0.005f;
         private const float KeyFieldHalfWidth = 0.28f;
         private const float MaxReachFraction = 0.92f;
-        private const float IntroBurstEndSeconds = CameraApproachDuration + 1.05f;
         private const float FingerBaseCurlDegrees = 22f;
         private const float FingerBaseCurlMidDegrees = 18f;
         private const float FingerLiftDegrees = 14f;
@@ -100,12 +99,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private int _nextThumbHand;
         private int _lastStrikeFrame = -1;
         private readonly System.Random _runtimeRng = new System.Random();
-        private float _nextIntroBurstTime;
-        private int _introBurstTargetCount;
-        private int _introBurstCount;
-        private int _lastIntroFingerIndex = -1;
-        private bool _introBurstComplete;
-        private bool _introSpaceStrokePlayed;
         private int _strokeSerial;
 
         internal MainframeTypingArms(Transform mainframeRoot)
@@ -123,12 +116,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastLateSessionTime = -1f;
             _lastLoggedMainframeArmsDiagPhase = MainframeArmsDiagPhaseNone;
             _nextThumbHand = 0;
-            _nextIntroBurstTime = CameraApproachDuration + Range(_runtimeRng, 0.02f, 0.08f);
-            _introBurstTargetCount = 8 + _runtimeRng.Next(0, 5);
-            _introBurstCount = 0;
-            _lastIntroFingerIndex = -1;
-            _introBurstComplete = false;
-            _introSpaceStrokePlayed = false;
             _strokeSerial = 0;
 
             try
@@ -231,8 +218,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                DriveIntroBurst(sessionTime);
-
                 if (sessionTime <= CameraApproachDuration)
                     return;
 
@@ -396,54 +381,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayDeliberateKeystroke(_nonThumbFingerIndices[index], strength);
         }
 
-        private void DriveIntroBurst(float sessionTime)
-        {
-            if (_introBurstComplete || sessionTime < CameraApproachDuration)
-                return;
-
-            if (sessionTime > IntroBurstEndSeconds && _introBurstCount >= _introBurstTargetCount)
-            {
-                _introBurstComplete = true;
-                return;
-            }
-
-            if (sessionTime < _nextIntroBurstTime)
-                return;
-
-            bool shouldSpace = !_introSpaceStrokePlayed &&
-                (_introBurstCount >= Mathf.Max(1, _introBurstTargetCount - 2) || sessionTime >= IntroBurstEndSeconds - 0.18f);
-
-            if (shouldSpace)
-            {
-                _introSpaceStrokePlayed = true;
-                PlayAlternatingThumbKeystroke(Range(_runtimeRng, 0.95f, 1.20f), Range(_runtimeRng, 0.15f, 0.20f), StrikeStyle.Thumb);
-            }
-            else if (_nonThumbFingerIndices.Count > 0)
-            {
-                int selected = PickIntroNonThumbFinger();
-                PlayDeliberateKeystroke(selected, Range(_runtimeRng, 0.85f, 1.25f), RandomKeystrokeDuration(), StrikeStyle.Normal, Range(_runtimeRng, -HandStrikeLateralMax, HandStrikeLateralMax));
-            }
-
-            _introBurstCount++;
-            if (_introBurstCount >= _introBurstTargetCount && _introSpaceStrokePlayed)
-                _introBurstComplete = true;
-
-            _nextIntroBurstTime = sessionTime + Range(_runtimeRng, 0.06f, 0.14f);
-        }
-
-        private int PickIntroNonThumbFinger()
-        {
-            if (_nonThumbFingerIndices.Count <= 0)
-                return -1;
-
-            int selected = _nonThumbFingerIndices[_runtimeRng.Next(0, _nonThumbFingerIndices.Count)];
-            for (int i = 0; i < 8 && selected == _lastIntroFingerIndex && _nonThumbFingerIndices.Count > 1; i++)
-                selected = _nonThumbFingerIndices[_runtimeRng.Next(0, _nonThumbFingerIndices.Count)];
-
-            _lastIntroFingerIndex = selected;
-            return selected;
-        }
-
         private bool PlayDeliberateKeystroke(int fingerIndex, float strength)
         {
             return PlayDeliberateKeystroke(fingerIndex, strength, RandomKeystrokeDuration(), StrikeStyle.Normal, Range(_runtimeRng, -HandStrikeLateralMax, HandStrikeLateralMax));
@@ -468,10 +405,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             finger.KeystrokeStrength = Mathf.Max(0f, strength);
             finger.KeystrokeDuration = Mathf.Max(0.08f, duration);
             BeginHandStrike(finger, strength, finger.KeystrokeDuration, style, lateralDrift);
-
-            // Audible keystroke click for every registered strike — covers both the load-in
-            // ambient typing and live semantic/arrow input. Never affects arm behavior.
-            MainframeAudio.Current?.PlayTyping();
             return true;
         }
 
@@ -1291,8 +1224,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 LogMainframeConsoleBounds();
             }
-            catch
+            catch (Exception ex)
             {
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.MainframeArms.beginDiagnostics"))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeArms] Begin diagnostics failed; the typing arms keep running without them: {ex.Message}");
             }
         }
 
@@ -1342,8 +1277,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 LogLatePhaseArmDiagnostics("L", phaseName, sessionTime, _leftHome, _left, cameraPosition);
                 LogLatePhaseArmDiagnostics("R", phaseName, sessionTime, _rightHome, _right, cameraPosition);
             }
-            catch
+            catch (Exception ex)
             {
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.MainframeArms.latePhaseDiagnostics"))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeArms] Late-phase diagnostics failed; the typing arms keep running without them: {ex.Message}");
             }
         }
 
@@ -1495,12 +1432,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastLateSessionTime = -1f;
             _lastLoggedMainframeArmsDiagPhase = MainframeArmsDiagPhaseNone;
             _lastStrikeFrame = -1;
-            _nextIntroBurstTime = 0f;
-            _introBurstTargetCount = 0;
-            _introBurstCount = 0;
-            _lastIntroFingerIndex = -1;
-            _introBurstComplete = false;
-            _introSpaceStrokePlayed = false;
             _strokeSerial = 0;
             _boneRest.Clear();
             _leftFingers.Clear();

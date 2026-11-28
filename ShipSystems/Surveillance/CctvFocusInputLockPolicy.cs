@@ -14,11 +14,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         ///
         /// A captured <c>false</c> is always replayed (that is how our own lock is
         /// released). A captured <c>true</c> is only replayed while the owner that
-        /// asserted it is still live. The 2026-09-16 playtest leaked
-        /// <c>disableMoveInput</c> for 141 s exactly here: four colliding
-        /// <c>IsInSpecialAnimationClientRpc</c> writes left a transient <c>true</c>
-        /// in the stash, the owner released during the 234 s station session, and
-        /// the unconditional restore re-asserted a lock nobody owned any more.
+        /// asserted it is still live. Otherwise a transient <c>true</c> in the stash (for example
+        /// from colliding <c>IsInSpecialAnimationClientRpc</c> writes) would be replayed after its
+        /// owner released, re-asserting <c>disableMove</c> with nobody left to clear it.
         /// </summary>
         internal static bool ShouldRestorePriorLock(bool priorValue, bool assertingContextLive)
             => priorValue && assertingContextLive;
@@ -30,14 +28,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <paramref name="blockingUiContext"/> (terminal, quick menu, chat entry)
         /// always wins: those own the flags legitimately.
         ///
-        /// All three flags asserted is the original #452 full-lock case and stays
+        /// All three flags asserted is the full-lock case and stays
         /// unconditional, including while a special animation is still set — that
         /// branch is what clears a residual CCTV seated animation.
         ///
-        /// A partial lock (one or two flags) is the #1082 leak. It only counts as
+        /// A partial lock (one or two flags) is a leaked lock. It only counts as
         /// stale when no other owner can explain it — no special-animation context
         /// (ladder, vehicle, enemy grab, shock minigame, seated mainframe session),
-        /// no in-plugin look+move capture (turret/camera placement editor), no death.
+        /// no death.
         /// That keeps a ladder climb or a teleporter beam untouched.
         /// </summary>
         internal static bool LooksLikeStaleLock(

@@ -12,6 +12,7 @@ using LethalCompanyInputUtils.BindingPathEnums;
 using TMPro;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Controls;
 using UnityEngine.Networking;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
@@ -22,16 +23,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static partial class MonitorFocus
     {
         /// <summary>
-        /// #577 — hold state of the rebindable push-to-talk action, for overlay hosts that live
+        /// Hold state of the rebindable push-to-talk action, for overlay hosts that live
         /// outside station focus and therefore never see the performed/canceled callbacks below.
-        /// The action is authoritative whenever it exists, disabled included: a disabled action
-        /// reports not-pressed, which is input being suppressed on purpose and must not be
-        /// second-guessed by reading the hardware. The raw V fallback covers only the window where
-        /// there is no action at all — before MonitorFocus initializes, or after Shutdown.
+        /// This answers from the action alone whenever it exists, disabled included: a disabled
+        /// action reports not-pressed. The raw V fallback covers only the window where there is no
+        /// action at all — before MonitorFocus initializes, or after Shutdown. The mainframe
+        /// terminal's Intercom page also reads the bound keyboard controls through
+        /// <see cref="IsWalkiePushToTalkKeyDown"/>, so its hold lasts through disabled-action frames.
         /// </summary>
         internal static bool IsWalkiePushToTalkHeld()
         {
-            // #600: the action lookup is isolated behind InputBindingsUnavailable so an
+            // The action lookup is isolated behind InputBindingsUnavailable so an
             // InputUtils too old to load LethalCCTVInputActions falls through to the raw-key
             // path instead of throwing a TypeLoadException into this caller's frame.
             if (!InputBindingsUnavailable)
@@ -45,27 +47,49 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return keyboard != null && keyboard.vKey.isPressed;
         }
 
+        /// <summary>Whether a keyboard key bound to the push-to-talk action is physically
+        /// down, read from the device so it holds through frames where the action is disabled. A
+        /// rebound action never answers to V, and a composite's modifier part alone (Shift of
+        /// Shift+V) is not the talk key; raw V only when there is no action at all.</summary>
+        internal static bool IsWalkiePushToTalkKeyDown()
+        {
+            if (!InputBindingsUnavailable)
+            {
+                InputAction action = TryGetWalkiePushToTalkAction();
+                if (action != null)
+                {
+                    var controls = action.controls;
+                    var bindings = action.bindings;
+                    for (int i = 0; i < controls.Count; i++)
+                    {
+                        if (!(controls[i] is ButtonControl key) || !(key.device is Keyboard) || !key.isPressed)
+                            continue;
+                        int index = action.GetBindingIndexForControl(key);
+                        if (index >= 0)
+                        {
+                            var binding = bindings[index];
+                            if (binding.isPartOfComposite && binding.name != null &&
+                                binding.name.StartsWith("modifier", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+
+            Keyboard keyboard = Keyboard.current;
+            return keyboard != null && keyboard.vKey.isPressed;
+        }
+
         private static void OnCycleActivePrevPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (IsHackingOverlayOpen)
-            {
-                SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Focus action LEFT received.");
-                _hackingOverlay.NavigateLeft("action-left");
-                return;
-            }
-            if (IsMainframeOverlayOpen) { _mainframeOverlay.NavigateLeft("action-left"); return; }
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            NavigateHorizontal(-1);
+            HandleNavigationKey(OperatorNavKey.Left);
         }
 
         private static void OnCameraPreCull(Camera camera)
         {
             if (!IsFocused || _isExitingFocus || _focusViewExitPending || _focusViewAnimating)
-                return;
-            if (_stationThirdPersonPreviewActive)
                 return;
             if (_physicalFocusCamera == null || _physicalFocusCameraTransform == null)
                 return;
@@ -77,83 +101,32 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnCycleActiveNextPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (IsHackingOverlayOpen)
-            {
-                SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Focus action RIGHT received.");
-                _hackingOverlay.NavigateRight("action-right");
-                return;
-            }
-            if (IsMainframeOverlayOpen) { _mainframeOverlay.NavigateRight("action-right"); return; }
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            NavigateHorizontal(+1);
+            HandleNavigationKey(OperatorNavKey.Right);
         }
 
         private static void OnPagePrevPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (IsHackingOverlayOpen)
-            {
-                SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Focus action UP received.");
-                _hackingOverlay.NavigateUp("action-up");
-                return;
-            }
-            if (IsMainframeOverlayOpen) { _mainframeOverlay.NavigateUp("action-up"); return; }
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            NavigateVertical(-1);
-            // Both axes step the same unified bodycam-first feed roster.
+            HandleNavigationKey(OperatorNavKey.Up);
         }
 
         private static void OnPageNextPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (IsHackingOverlayOpen)
-            {
-                SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Focus action DOWN received.");
-                _hackingOverlay.NavigateDown("action-down");
-                return;
-            }
-            if (IsMainframeOverlayOpen) { _mainframeOverlay.NavigateDown("action-down"); return; }
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            NavigateVertical(+1);
+            HandleNavigationKey(OperatorNavKey.Down);
         }
 
-        private static void OnHackSubmitPerformed(InputAction.CallbackContext _)
+        private static void OnPageUpKeyPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (IsMainframeOverlayOpen)
-            {
-                SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][MainframeControl] Focus action ENTER received.");
-                PlayInteractSfx();
-                _mainframeOverlay.Submit("action-enter");
-                return;
-            }
-            if (!IsHackingOverlayOpen) return;
-            SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Focus action ENTER received.");
-            PlayInteractSfx();
-            _hackingOverlay.Submit("action-enter");
+            HandleNavigationKey(OperatorNavKey.PageUp);
+        }
+
+        private static void OnPageDownKeyPerformed(InputAction.CallbackContext _)
+        {
+            HandleNavigationKey(OperatorNavKey.PageDown);
         }
 
         private static void OnPingMarkerPerformed(InputAction.CallbackContext _)
         {
             if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            if (IsHackingOverlayOpen || IsMainframeOverlayOpen) return;
-            if (IsTurretPageActive)
-            {
-                ResetStationRadarLookView();
-                ShipTurretController.TryFire();
-                return;
-            }
             ResetStationRadarLookView();
             PlayInteractSfx();
             if (IsFacilityFeedActive && CctvDeviceCommandLine.TryOpen(GetActiveCamera())) return;
@@ -164,81 +137,166 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnWalkiePushToTalkPerformed(InputAction.CallbackContext _)
         {
             if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive()) return;
-            // Inside the mainframe INTERCOM submenu, push-to-talk drives the intercom broadcast.
-            if (IsMainframeOverlayOpen)
-            {
-                _mainframeOverlay.SetPushToTalk(true);
-                RefreshOperatorStats(force: true);
-                return;
-            }
             if (SurveillanceBootstrap.Config != null && !SurveillanceBootstrap.Config.AllowWalkieTalkie.Value)
             {
-                ShowTimedScanStatus("WALKIE TALKIE DISABLED BY HOST", OVERLAY_SCAN_RED, 1.4f);
                 return;
             }
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
-            if (IsHackingOverlayOpen) return;
             CCTVWalkieTalkieBridge.SetLocalSpeaking(true);
-            RefreshOperatorStats(force: true);
+            TickBodycamAudioFeedLabel();
         }
 
         private static void OnWalkiePushToTalkCanceled(InputAction.CallbackContext _)
         {
-            // A release is never gated. The guards that used to sit here suppress *starting* a
-            // transmission, but suppressing the matching release is how a hold gets stuck: opening
-            // the station edit menu (or the placement editor, or the hacking overlay) mid-hold
-            // swallowed the key-up and left the operator keyed open with no way to release.
-            if (IsMainframeOverlayOpen)
-            {
-                // The overlay owns the bridge while it is open, and only the key source is released
-                // here — a pointer hold on its transmit button keeps the intercom live.
-                _mainframeOverlay.SetPushToTalk(false);
-                RefreshOperatorStats(force: true);
-                return;
-            }
-
-            CCTVWalkieTalkieBridge.SetLocalSpeaking(false);
-            RefreshOperatorStats(force: true);
+            // The terminal arbitrates its pointer and keyboard holds together. Station-owned
+            // speech still releases unconditionally.
+            if (!MainframeTerminalPages.TryReleaseIntercomKey())
+                CCTVWalkieTalkieBridge.SetLocalSpeaking(false);
+            TickBodycamAudioFeedLabel();
         }
 
         /// <summary>
-        /// #541 — flip the controls tooltip on/off without leaving the station.
-        /// Writing the ConfigEntry persists the choice and reuses the existing
-        /// teardown/rebuild transition in CCTVFocusControlsOverlay.Tick, which
-        /// re-reads the value every frame.
+        /// One entry for the four arrows and PageUp/PageDown. With the radar focused (Space
+        /// held by the seated local operator) an arrow selects the nearest camera marker in its
+        /// direction and PageUp/PageDown step the floor tab; otherwise every key steps the camera
+        /// list. The routing table lives in <see cref="OperatorRadarNavigation"/>.
         /// </summary>
-        private static void OnToggleControlsOverlayPerformed(InputAction.CallbackContext _)
+        private static void HandleNavigationKey(OperatorNavKey key)
         {
             if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-            // #579 — the panel this toggled is retired for normal play; the sticky
-            // note carries the controls instead. H stays wired only as a debug
-            // affordance so the edit-mode panel can be flipped without leaving.
-            if (!IsOperatorDebugToolsEnabled) return;
-            if (IsStationEditInputActive()) return;
-            if (IsHackingOverlayOpen) return;
-            if (IsMainframeOverlayOpen) return;
-            if (_placementEditorOpen) return;
-            if (_reviewMenuOpen) return;
 
-            var entry = SurveillanceBootstrap.Config?.ShowOperatorControlsOverlay;
-            if (entry == null) return;
-
-            entry.Value = !entry.Value;
-            PlayInteractSfx();
-            SurveillanceBootstrap.Log?.LogInfo(
-                $"[LethalCCTV] Operator controls overlay toggled {(entry.Value ? "on" : "off")} by keybind.");
+            bool radarFocused = IsLocalRadarOperator && IsStationRadarLookHeld();
+            OperatorNavRoute route = OperatorRadarNavigation.Route(key, radarFocused);
+            switch (route.Action)
+            {
+                case OperatorNavAction.DirectionalPick:
+                    if (!TrySelectRadarDirectional(route.DirX, route.DirY))
+                        NavigateSingleCamera(route.Step);
+                    break;
+                case OperatorNavAction.FloorStep:
+                    if (RadarFloorTabs.StepOverride(route.Step))
+                        PlayInteractSfx();
+                    break;
+                default:
+                    NavigateSingleCamera(route.Step);
+                    break;
+            }
         }
 
-        private static void NavigateHorizontal(int delta)
+        // Reused across presses: grows to the camera roster once and is never reallocated per key.
+        private static RadarPickCandidate[] _radarPickBuffer = new RadarPickCandidate[64];
+
+        private static bool TryGetCurrentFeedWorldPosition(out Vector3 world)
         {
-            NavigateSingleCamera(delta);
+            world = default;
+            if (IsFacilityFeedActive)
+            {
+                CCTVCamera camera = GetActiveCamera();
+                if (camera == null) return false;
+                world = camera.transform.position;
+                return true;
+            }
+
+            if (IsBodycamFeedActive
+                && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(ActiveBodycamFeedIndex, out PlayerControllerB player)
+                && player != null)
+            {
+                // The radar follows the redirected position of a dead player (enemy, corpse), not the
+                // controller's parked transform; both radar renderers follow the same player.
+                world = VanillaRadarFeed.ResolveFollowPlayerPosition(player);
+                return true;
+            }
+
+            return false;
         }
 
-        private static void NavigateVertical(int delta)
+        /// <summary>
+        /// Selects the nearest radar camera marker in the arrow's direction through the same path
+        /// list navigation uses. False when the origin cannot be projected or no marker qualifies.
+        /// </summary>
+        private static bool TrySelectRadarDirectional(float dirX, float dirY)
         {
-            NavigateSingleCamera(delta);
+            IReadOnlyList<CCTVCamera> roster = QuadCameraAssignment.AllAssignedCameras;
+            int rosterCount = roster != null ? roster.Count : 0;
+            if (rosterCount == 0) return false;
+            if (!TryGetCurrentFeedWorldPosition(out Vector3 originWorld)) return false;
+            if (!RadarNavigationProjection.TryProject(originWorld, out Vector2 origin)) return false;
+
+            if (_radarPickBuffer.Length < rosterCount)
+                Array.Resize(ref _radarPickBuffer, Math.Max(rosterCount, _radarPickBuffer.Length * 2));
+
+            CCTVCamera current = GetActiveCamera();
+            bool filtering = RadarFloorTabs.IsFiltering;
+            int selectedRank = RadarFloorTabs.SelectedRank;
+            int count = 0;
+            for (int i = 0; i < rosterCount; i++)
+            {
+                CCTVCamera camera = roster[i];
+                if (camera == null || ReferenceEquals(camera, current)) continue;
+                if (!RadarNavigationProjection.IsCameraRadarCandidate(camera)) continue;
+                if (!RadarNavigationProjection.TryProject(camera.transform.position, out Vector2 pixels)) continue;
+                // Without a floor filter every marker is on the one drawn floor.
+                int rank = filtering ? RadarNavigationProjection.GetCameraFloorRank(camera) : selectedRank;
+                _radarPickBuffer[count++] = new RadarPickCandidate(pixels.x, pixels.y, rank, i);
+            }
+
+            int pick = OperatorRadarNavigation.PickDirectional(
+                origin.x, origin.y, dirX, dirY, _radarPickBuffer, count, selectedRank);
+            if (pick < 0) return false;
+
+            GetNormalFeedCount(out int bodycamCount, out int facilityCount);
+            int global = SurveillanceFeedOrder.ToGlobalIndex(
+                SurveillanceFeedKind.Facility, pick, bodycamCount, facilityCount);
+            return global >= 0 && SelectNormalFeed(global, playFeedback: true);
+        }
+
+        private static bool _radarTargetSyncActive;
+
+        private static bool IsLocalRadarOperator =>
+            IsFocused && !IsFocusExitInProgress && _focusedPlayer != null
+            && GameNetworkManager.Instance != null
+            && ReferenceEquals(_focusedPlayer, GameNetworkManager.Instance.localPlayerController);
+
+        private static void OnRadarSyncChairEntered(PlayerControllerB player)
+        {
+            TickRadarTargetSync();
+        }
+
+        private static void OnRadarSyncChairExited(PlayerControllerB player)
+        {
+            _radarTargetSyncActive = false;
+            RadarTargetSync.ClearFollow();
+        }
+
+        private static void TickRadarTargetSync()
+        {
+            if (!IsLocalRadarOperator)
+            {
+                if (_radarTargetSyncActive)
+                    OnRadarSyncChairExited(null);
+                return;
+            }
+
+            if (!_radarTargetSyncActive)
+            {
+                _radarTargetSyncActive = true;
+                if (IsBodycamFeedActive
+                    && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(ActiveBodycamFeedIndex, out PlayerControllerB selected))
+                    RadarTargetSync.SelectPlayer(selected, IsLocalRadarOperator, RadarSelectionOrigin.Local);
+            }
+
+            RadarObservation observation = RadarTargetSync.Tick(IsLocalRadarOperator, out PlayerControllerB incoming);
+            bool available = incoming != null && OpenBodyCamsCompat.IndexOfPlayer(incoming) >= 0;
+            if (RadarTargetSelection.ShouldApplyIncoming(observation, IsLocalRadarOperator, IsBodycamFeedActive, available))
+                TrySelectBodycamForRadar(incoming);
+        }
+
+        private static void TrySelectBodycamForRadar(PlayerControllerB player)
+        {
+            if (!IsLocalRadarOperator || !IsBodycamFeedActive)
+                return;
+            int index = OpenBodyCamsCompat.IndexOfPlayer(player);
+            if (index >= 0)
+                SelectNormalFeed(index, playFeedback: false, RadarSelectionOrigin.Radar);
         }
 
         private static int GetNormalFeedCount(out int bodycamCount, out int facilityCount)
@@ -277,11 +335,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ActiveSlot = 0;
             _activeFeedKind = SurveillanceFeedKind.Facility;
             _activeBodycamPlayerSlot = -1;
-            _turretPageActive = false;
 
             OpenBodyCamsCompat.Tick();
             int bodycamCount = OpenBodyCamsCompat.PlayerFeedCount;
             if (bodycamCount > 0
+                && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(0, out _)
                 && OpenBodyCamsCompat.TryGetPlayerSlotAtFeedIndex(0, out int playerSlot))
             {
                 _activeFeedKind = SurveillanceFeedKind.Bodycam;
@@ -290,19 +348,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (QuadCameraAssignment.TotalPages <= 0 && ShipTurretController.IsUnlocked)
-                _turretPageActive = true;
-
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
         }
 
         private static void EnsureActiveFeedAvailable()
         {
-            if (IsTurretPageActive && ShipTurretController.IsUnlocked)
-                return;
-
             int normalCount = GetNormalFeedCount(out int bodycamCount, out int facilityCount);
-            if (IsBodycamFeedActive && ActiveBodycamFeedIndex >= 0)
+            if (IsBodycamFeedActive
+                && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(ActiveBodycamFeedIndex, out _))
                 return;
             if (IsFacilityFeedActive && facilityCount > 0)
                 return;
@@ -313,92 +366,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            SetTurretPageActive(ShipTurretController.IsUnlocked);
-        }
-
-        private static void LeaveTurretPage(bool forward)
-        {
-            int normalCount = GetNormalFeedCount(out _, out _);
-            if (normalCount <= 0)
-                return;
-
-            SelectNormalFeed(forward ? 0 : normalCount - 1, playFeedback: true);
-        }
-
-        private static void SetTurretPageActive(bool active)
-        {
-            bool shouldActivate = active && ShipTurretController.IsUnlocked;
-            if (_turretPageActive == shouldActivate)
-            {
-                RefreshTurretFocusPage();
-                RefreshBodycamFocusSlot();
-                RefreshFocusDockLayout();
-                UpdatePageIndicator(QuadCameraAssignment.CurrentPage, QuadCameraAssignment.TotalPages);
-                CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
-                return;
-            }
-
-            _turretPageActive = shouldActivate;
-            if (_turretPageActive)
-            {
-                ActiveSlot = 0;
-                OpenBodyCamsCompat.SetFocusRenderingActive(false);
-                CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
-            }
-
-            if (IsFocused)
-            {
-                PlayPageSfx();
-            }
-
-            HideCameraScanOverlay();
-            ApplyActivePaneLayout();
-            RefreshTurretFocusPage();
-            RefreshBodycamFocusSlot();
-            RefreshFocusDockLayout();
-            UpdatePageIndicator(QuadCameraAssignment.CurrentPage, QuadCameraAssignment.TotalPages);
-            PaneHighlight.SetActive(ActiveSlot);
-            SyncCameraAudioProxy();
-            UpdateActivePaneReticle();
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
-            RefreshOperatorStats(force: true);
-
-            if (!_turretPageActive)
-                QuadCameraAssignment.WakeRender();
         }
 
-        private static void SetActiveSlot(int slot)
-        {
-            bool feedChanged = _turretPageActive || _activeFeedKind != SurveillanceFeedKind.Facility;
-            _turretPageActive = false;
-            _activeFeedKind = SurveillanceFeedKind.Facility;
-            _activeBodycamPlayerSlot = -1;
-            ActiveSlot = 0;
-            OpenBodyCamsCompat.SetFocusRenderingActive(false);
-            PaneHighlight.SetActive(ActiveSlot);
-            ApplyActivePaneLayout();
-            HideCameraScanOverlay();
-            RefreshTurretFocusPage();
-            RefreshBodycamFocusSlot();
-            UpdatePageIndicator(QuadCameraAssignment.CurrentPage, QuadCameraAssignment.TotalPages);
-            UpdateActivePaneReticle();
-            SyncCameraAudioProxy();
-            CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
-            ApplyZoomToActiveCamera();
-            if (IsFocused && feedChanged)
-            {
-                PlaySwitchCameraSfx();
-                QuadCameraAssignment.RequestWakeAllSlots();
-                CCTVStationEvents.RaiseCameraSelected(ActiveSlot);
-            }
-
-            // Replicate to observer clients so CCTVCameraThrottle can keep the
-            // right facility camera awake on their machines too (no-ops when we
-            // are not the operator, see NotifyLocalActiveSlotChanged).
-            CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
-        }
-
-        private static bool SelectNormalFeed(int globalIndex, bool playFeedback)
+        private static bool SelectNormalFeed(
+            int globalIndex, bool playFeedback, RadarSelectionOrigin origin = RadarSelectionOrigin.Local)
         {
             GetNormalFeedCount(out int bodycamCount, out int facilityCount);
             if (!SurveillanceFeedOrder.TryResolve(
@@ -411,41 +383,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             int previousGlobal = GetCurrentNormalFeedIndex(bodycamCount, facilityCount);
-            bool wasTurret = IsTurretPageActive;
-            _turretPageActive = false;
             ActiveSlot = 0;
 
             if (address.Kind == SurveillanceFeedKind.Bodycam)
             {
-                if (!OpenBodyCamsCompat.TryGetPlayerSlotAtFeedIndex(address.LocalIndex, out int playerSlot))
+                if (!OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(address.LocalIndex, out PlayerControllerB player)
+                    || !OpenBodyCamsCompat.TryGetPlayerSlotAtFeedIndex(address.LocalIndex, out int playerSlot))
                     return false;
                 _activeFeedKind = SurveillanceFeedKind.Bodycam;
                 _activeBodycamPlayerSlot = playerSlot;
+                RadarTargetSync.SelectPlayer(player, IsLocalRadarOperator, origin);
             }
             else
             {
                 _activeFeedKind = SurveillanceFeedKind.Facility;
                 _activeBodycamPlayerSlot = -1;
+                RadarTargetSync.ClearFollow();
                 QuadCameraAssignment.GoToPage(address.LocalIndex);
             }
 
             OpenBodyCamsCompat.SetFocusRenderingActive(IsBodycamFeedActive);
-            CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
+            if (origin == RadarSelectionOrigin.Local)
+                CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
             HideCameraScanOverlay();
-            ApplyActivePaneLayout();
-            RefreshTurretFocusPage();
-            RefreshBodycamFocusSlot();
-            RefreshFocusDockLayout();
-            UpdatePageIndicator(QuadCameraAssignment.CurrentPage, QuadCameraAssignment.TotalPages);
             PaneHighlight.SetActive(ActiveSlot);
             SyncCameraAudioProxy();
             ApplyZoomToActiveCamera();
-            UpdateActivePaneReticle();
-            RefreshOperatorStats(force: true);
             BoostStationCameraRenderCadence(0.25f);
 
-            bool changed = wasTurret || previousGlobal != globalIndex;
+            bool changed = previousGlobal != globalIndex;
             if (IsFocused && playFeedback && changed)
             {
                 PlayPageSfx();
@@ -458,48 +425,35 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void NavigateSingleCamera(int delta)
         {
-            // Feed navigation owns only the selected feed. SPACE independently
-            // owns the physical radar glance and must survive every arrow press.
-            if (IsTurretPageActive)
-            {
-                LeaveTurretPage(delta >= 0);
-                return;
-            }
+            // Every list key (arrows and PageUp/PageDown) browses the unified roster when the
+            // radar is not focused; feed changes never release the physical radar glance.
 
             int normalCount = GetNormalFeedCount(out int bodycamCount, out int facilityCount);
             if (normalCount <= 0)
-            {
-                if (ShipTurretController.IsUnlocked)
-                    SetTurretPageActive(true);
                 return;
-            }
 
             int current = GetCurrentNormalFeedIndex(bodycamCount, facilityCount);
             if (current < 0)
                 current = 0;
-            int requested = current + (delta < 0 ? -1 : 1);
-            if (requested < 0 || requested >= normalCount)
-            {
-                if (ShipTurretController.IsUnlocked)
-                {
-                    SetTurretPageActive(true);
-                    return;
-                }
-                requested = SurveillanceFeedOrder.WrapIndex(requested, normalCount);
-            }
+            int requested = OperatorRadarNavigation.StepIndex(current, delta, normalCount);
 
             SelectNormalFeed(requested, playFeedback: true);
         }
 
         private static string GetActiveFeedLabel()
         {
-            if (IsTurretPageActive)
-                return "TURRET";
             if (IsBodycamFeedActive
                 && OpenBodyCamsCompat.TryGetPlayerName(ActiveBodycamFeedIndex, out string playerName))
                 return playerName;
             CCTVCamera active = GetActiveCamera();
             return active != null ? active.ResolvedLabel : "NO CAMERA";
+        }
+
+        // Ticks OpenBodyCams while a bodycam feed with remote camera audio is active.
+        private static void TickBodycamAudioFeedLabel()
+        {
+            if (IsBodycamFeedActive && _cameraAudioProxyListener != null && _cameraAudioProxyListener.enabled)
+                OpenBodyCamsCompat.Tick();
         }
 
         internal static string GetActiveFeedDisplayLabel()
@@ -510,10 +464,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static string GetActiveFeedPageLabel()
         {
             int normalCount = GetNormalFeedCount(out int bodycamCount, out int facilityCount);
-            int total = normalCount + (ShipTurretController.IsUnlocked ? 1 : 0);
-            int current = IsTurretPageActive
-                ? total - 1
-                : GetCurrentNormalFeedIndex(bodycamCount, facilityCount);
+            int total = normalCount;
+            int current = GetCurrentNormalFeedIndex(bodycamCount, facilityCount);
             return total > 0 && current >= 0
                 ? $"{current + 1:00}/{total:00}"
                 : "00/00";
@@ -521,166 +473,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void UpdateCameraLabel(int slot, string labelText, bool alignRight = false)
         {
-            if (_overlayCameraLabels == null || slot < 0 || slot >= _overlayCameraLabels.Length) return;
-            TextMeshProUGUI label = _overlayCameraLabels[slot];
-            Image background = _overlayCameraLabelBackgrounds != null && slot < _overlayCameraLabelBackgrounds.Length
-                ? _overlayCameraLabelBackgrounds[slot]
-                : null;
-            if (label == null) return;
-
-            if (!string.IsNullOrEmpty(labelText))
-            {
-                label.text = labelText;
-                label.enabled = true;
-                if (background != null) background.enabled = true;
-            }
-            else
-            {
-                label.text = "CAM_--";
-                label.enabled = false;
-                if (background != null) background.enabled = false;
-            }
-            ApplyCameraLabelLayout(slot, alignRight);
             UpdateActiveSlotLabel(ActiveSlot);
-        }
-
-        internal static void UpdatePageIndicator(int currentPageZeroIndexed, int totalPages)
-        {
-            if (_overlayPageText == null) return;
-            int normalCount = GetNormalFeedCount(out int bodycamCount, out int facilityCount);
-            int focusTotal = normalCount + (ShipTurretController.IsUnlocked ? 1 : 0);
-            if (focusTotal <= 0)
-            {
-                _overlayPageText.text = "NO CAMERAS";
-                return;
-            }
-            if (IsTurretPageActive)
-            {
-                _overlayPageText.text = $"PAGE {focusTotal}/{focusTotal} // TURRET";
-                return;
-            }
-
-            int current = GetCurrentNormalFeedIndex(bodycamCount, facilityCount);
-            _overlayPageText.text = current >= 0
-                ? $"PAGE {current + 1}/{focusTotal}"
-                : $"PAGE --/{focusTotal}";
         }
 
         internal static void UpdateActiveSlotLabel(int activeSlot)
         {
-            if (_overlayCameraLabels != null)
-            {
-                for (int i = 0; i < _overlayCameraLabels.Length; i++)
-                {
-                    TextMeshProUGUI label = _overlayCameraLabels[i];
-                    if (label == null) continue;
-                    label.color = i == activeSlot ? OVERLAY_ACTIVE_GREEN : Color.white;
-                }
-            }
-
-            if (_overlayActiveText != null)
-            {
-                if (IsTurretPageActive)
-                {
-                    _overlayActiveText.text = "ACTIVE TURRET";
-                }
-                else if (IsBodycamFeedActive)
-                {
-                    _overlayActiveText.text = OpenBodyCamsCompat.TryGetPlayerName(
-                        ActiveBodycamFeedIndex,
-                        out string playerName)
-                        ? "ACTIVE BODYCAM // " + playerName
-                        : "ACTIVE BODYCAM";
-                }
-                else
-                {
-                    CCTVCamera active = QuadCameraAssignment.GetBoundCamera(activeSlot);
-                    _overlayActiveText.text = active != null
-                        ? "ACTIVE " + active.ResolvedLabel
-                        : "ACTIVE EMPTY";
-                }
-            }
+            if (IsBodycamFeedActive)
+                OpenBodyCamsCompat.Tick();
             RadarOverlay.UpdateHighlights();
-            UpdateActivePaneReticle();
             SyncCameraAudioProxy();
-        }
-
-        private static void RefreshBodycamFocusSlot()
-        {
-            if (_overlayRoot == null || !_overlayRoot.activeInHierarchy)
-                return;
-            if (!OpenBodyCamsCompat.IsLoaded || _overlayRawImages == null || !IsBodycamFeedActive)
-                return;
-
-            const int slot = 0;
-            RawImage image = _overlayRawImages[slot];
-            if (image == null) return;
-
-            if (OpenBodyCamsCompat.TryGetFocusTexture(out Texture bodycamTexture))
-                image.texture = bodycamTexture;
-            else
-                image.texture = Texture2D.blackTexture;
-
-            string label = OpenBodyCamsCompat.TryGetPlayerName(
-                ActiveBodycamFeedIndex,
-                out string playerName)
-                ? playerName
-                : "BODYCAM";
-            UpdateCameraLabel(slot, label, alignRight: true);
-        }
-
-        private static void RefreshTurretFocusPage()
-        {
-            if (_overlayRoot == null || !_overlayRoot.activeInHierarchy)
-                return;
-            if (_overlayRawImages == null) return;
-
-            if (!IsTurretPageActive)
-            {
-                for (int slot = 0; slot < _overlayRawImages.Length; slot++)
-                {
-                    if (_overlayRawImages[slot] != null && !_overlayRawImages[slot].gameObject.activeSelf)
-                        _overlayRawImages[slot].gameObject.SetActive(true);
-                    if (OverlayOutlines != null && slot < OverlayOutlines.Length && OverlayOutlines[slot] != null && !OverlayOutlines[slot].gameObject.activeSelf)
-                        OverlayOutlines[slot].gameObject.SetActive(true);
-                    if (_overlayCameraLabelBackgrounds != null && slot < _overlayCameraLabelBackgrounds.Length && _overlayCameraLabelBackgrounds[slot] != null && !_overlayCameraLabelBackgrounds[slot].gameObject.activeSelf)
-                        _overlayCameraLabelBackgrounds[slot].gameObject.SetActive(true);
-
-                    if (IsBodycamFeedActive && slot == 0)
-                        continue;
-
-                    Texture texture = QuadMonitor.GetCurrentDisplayTexture(slot);
-                    if (_overlayRawImages[slot] != null && texture != null)
-                        _overlayRawImages[slot].texture = texture;
-
-                    CCTVCamera camera = QuadCameraAssignment.GetBoundCamera(slot);
-                    UpdateCameraLabel(slot, camera != null ? camera.ResolvedLabel : null);
-                }
-                return;
-            }
-
-            for (int slot = 0; slot < _overlayRawImages.Length; slot++)
-            {
-                bool visible = slot == 0;
-                if (_overlayRawImages[slot] != null)
-                    _overlayRawImages[slot].gameObject.SetActive(visible);
-                if (OverlayOutlines != null && slot < OverlayOutlines.Length && OverlayOutlines[slot] != null)
-                    OverlayOutlines[slot].gameObject.SetActive(visible);
-                if (_overlayCameraLabelBackgrounds != null && slot < _overlayCameraLabelBackgrounds.Length && _overlayCameraLabelBackgrounds[slot] != null)
-                    _overlayCameraLabelBackgrounds[slot].gameObject.SetActive(visible);
-            }
-
-            if (_overlayRawImages[0] != null)
-                _overlayRawImages[0].texture = ShipTurretController.ViewTexture ?? Texture2D.blackTexture;
-            UpdateCameraLabel(0, "TURRET");
         }
 
         private static void TickStationRadarZoomInput()
         {
             if (CctvDeviceCommandLine.ConsumesInput) return;
-            if (IsStationEditInputActive())
-                return;
-            if (CCTVOperatorStation.IsDebugPlacementActive || !IsStationCameraControlActive)
+            if (!IsStationCameraControlActive)
                 return;
 
             Mouse mouse = Mouse.current;

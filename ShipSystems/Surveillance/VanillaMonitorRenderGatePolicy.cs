@@ -1,0 +1,39 @@
+namespace Y4NGZCompany.ShipSystems.Surveillance
+{
+    // #1433 S6: Unity-free decision for the vanilla ship-monitor render gate
+    // (VanillaMonitorRenderGate). Source-linked into tests/CctvGameplayRegression.
+    internal static class VanillaMonitorRenderGatePolicy
+    {
+        // Surface visibility is re-evaluated at most this often (not per frame).
+        internal const float VisibilityRefreshSeconds = 0.25f;
+
+        // The ship room and its open doorway lie within ~16 m of the monitor wall,
+        // so 20 m keeps every in-ship and doorway view while excluding the facility
+        // (interiors sit ~200 m below the moon surface) and the open moon.
+        internal const float MaxViewDistanceMeters = 20f;
+        internal const float MaxViewDistanceSqr = MaxViewDistanceMeters * MaxViewDistanceMeters;
+
+        internal static bool IsSurfaceViewed(bool insideViewFrustum, float sqrDistanceToSurface)
+            => insideViewFrustum && sqrDistanceToSurface <= MaxViewDistanceSqr;
+
+        internal static bool AllowsRender(
+            bool gateEnabled, bool viewKnown, bool inTerminalMenu, bool operatorSeatFocused, bool anySurfaceViewed)
+        {
+            if (!gateEnabled) return true;                         // config off: vanilla unchanged
+            if (inTerminalMenu || operatorSeatFocused) return true; // direct consumers
+            if (!viewKnown) return true;                           // no view camera / no surface: fail open
+            return anySurfaceViewed;
+        }
+
+        // Mirrors ManualCameraRenderer.Update's cadence (decompile 841-866): true on frames
+        // where vanilla would have enabled the camera, so skipped renders are counted in the
+        // same units as the profiler's render counts. fps <= 0 never fires (1/0 = +inf), as in vanilla.
+        internal static bool AdvanceVanillaCadence(ref float elapsed, float deltaTime, bool renderAtLowerFramerate, float fps)
+        {
+            if (!renderAtLowerFramerate) return true;
+            elapsed += deltaTime;
+            if (elapsed > 1f / fps) { elapsed = 0f; return true; }
+            return false;
+        }
+    }
+}

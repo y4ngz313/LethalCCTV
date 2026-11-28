@@ -96,7 +96,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public override void OnNetworkSpawn()
         {
             base.OnNetworkSpawn();
+            CCTVStickyNoteItem.RegisterLiveNote(this);
             ApplyVisual();
+        }
+
+        public override void OnNetworkDespawn()
+        {
+            CCTVStickyNoteItem.UnregisterLiveNote(this);
+            base.OnNetworkDespawn();
+        }
+
+        public override void OnDestroy()
+        {
+            CCTVStickyNoteItem.UnregisterLiveNote(this);
+            base.OnDestroy();
         }
 
         public override void Update()

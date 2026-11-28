@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Y4NGZCompany.Facility.Cameras.Placement
 {
-    // Phase 2.0 Task 2 — entrance-room identifier.
+    // Entrance-room identifier.
     //
     // PURE function over allTiles (NOT orderedPicks). Returns the tile
     // we want surveilled as the entrance + the doorway that connects
@@ -13,9 +13,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
     // knowledge of cap or orderedPicks, so the identifier and the
     // eviction logic stay cleanly separated.
     //
-    // Rule per revised §2 (Gate 1 disproved the graph signals on two
-    // rolls; both rolls had PathDepth >= 1 for every tile, so PathDepth==0
-    // never fires; max-degree picks junction closets, not entrance rooms):
+    // Rule (PathDepth is >= 1 for every tile, so PathDepth==0 never fires;
+    // max-degree picks junction closets, not entrance rooms):
     //   1. Main-path tiles with non-degenerate worldAABB only.
     //   2. Prefer name match against entrance-archetype token set
     //      { StartRoom, Entrance, EntryRoom } (case-insensitive Contains).
@@ -26,18 +25,14 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
     //
     // Entrance doorway (returned alongside the tile): on the chosen
     // tile, the doorway with the LOWEST tile-local Y among UsedDoorways
-    // with a non-null ConnectedDoorway. This is the §2-handoff
-    // placeholder — "lowest connected doorway = entry floor" — kept
+    // with a non-null ConnectedDoorway. This is the placeholder rule
+    // "lowest connected doorway = entry floor", kept
     // here because the structural "doorway whose peer has lower
     // PathDepth" rule needs Doorway-peer-Tile mapping that DunGen
     // doesn't expose cleanly. Adequate for surveillance framing
     // (the camera looks toward the doorway, doesn't navigate through it).
     internal static class EntranceRoom
     {
-        // Mirror of PlacementProbe's token set, kept here so EntranceRoom
-        // has no compile dependency on the probe. Drift risk is low: both
-        // are short, well-commented, and any change goes through the
-        // revised §2 review anyway.
         private static readonly string[] s_entranceTokens = { "StartRoom", "Entrance", "EntryRoom" };
 
         internal readonly struct Result
@@ -95,7 +90,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
                 // Non-degenerate worldAABB guard. Skips the airlock-stub
                 // entrance pad (FacilitySilly idx 0 / GrayEntrance) — these
-                // are degenerate-worldAABB tiles per the P1.9b probe, and
+                // are degenerate-worldAABB tiles, and
                 // they are NOT the watchable entrance room.
                 Bounds aabb = DungeonCameraSpawner.ComputeWorldAabbLocal(t);
                 if (aabb.size.sqrMagnitude < 1e-6f) continue;
@@ -180,9 +175,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         }
 
         // Lowest tile-local Y among connected UsedDoorways. "Lowest" =
-        // entry floor (consistent with PlacementProbe's dFloorY derivation).
-        // Placement-matrix inverse, NOT tile.transform.worldToLocalMatrix
-        // (per the P1.9 Factory finding).
+        // entry floor.
+        // Placement-matrix inverse, NOT tile.transform.worldToLocalMatrix.
         private static int PickEntranceDoor(Tile chosen)
         {
             if (chosen?.UsedDoorways == null || chosen.Placement == null) return -1;

@@ -5,16 +5,17 @@ using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Security;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCompany.Experience.UITheme;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
     /// <summary>
     /// Screen-edge directional alert for "a security camera is filling its detection
     /// window on you". One arc per camera that can currently see the local player,
-    /// placed on the screen edge in that camera's direction, in the same yellow -> red
-    /// the camera's own warning beam and lens strobe use
-    /// (<see cref="CctvDetectionPalette"/>), gaining opacity as that camera approaches
-    /// setting the alarm off.
+    /// placed on the screen edge in that camera's direction, gaining opacity as that
+    /// camera approaches setting the alarm off. Vanilla uses the camera's own yellow
+    /// -> red warning ramp; a HUD theme package may take over the root through the
+    /// CctvAlert surface, and Vanilla (or no package) keeps this drawing.
     ///
     /// Presentation only, no netcode: it reads
     /// <see cref="CctvSecurityCameraState.IsSpottingLocalPlayerForPresentation"/>, which
@@ -60,6 +61,7 @@ namespace Y4NGZCompany.Facility.Cameras
         private readonly List<Hot> _hot = new List<Hot>(8);
         private readonly Hot[] _accepted = new Hot[MaxArcs];
         private readonly ArcSlot[] _slots = new ArcSlot[MaxArcs];
+        private readonly HudSurfaceSlot _themeSlot = new HudSurfaceSlot(HudSurface.CctvAlert);
         private Canvas _canvas;
         private RectTransform _root;
         private int _acceptedCount;
@@ -141,6 +143,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
             for (int i = 0; i < _slots.Length; i++)
                 _slots[i] = BuildArc(i);
+            _themeSlot.Bind(_root);
         }
 
         private ArcSlot BuildArc(int index)
@@ -163,10 +166,17 @@ namespace Y4NGZCompany.Facility.Cameras
             return new ArcSlot(rect, image);
         }
 
+        private void OnDestroy()
+        {
+            _themeSlot.Unbind();
+        }
+
         // LateUpdate so the direction and progress read this frame's camera transforms,
         // after CctvSupportTickDriver's Update has run the detection sweep.
         private void LateUpdate()
         {
+            _themeSlot.SyncIfChanged();
+
             if (!GameplayHudHostBridge.GameplayUiVisible)
             {
                 HideImmediately();
@@ -196,6 +206,7 @@ namespace Y4NGZCompany.Facility.Cameras
             float radius = ResolveEdgeRadius();
             float delta = Time.unscaledDeltaTime;
             bool anyVisible = false;
+            CctvHudSkinColors colors = CctvHudSkinState.Colors;
             for (int i = 0; i < _slots.Length; i++)
             {
                 ArcSlot slot = _slots[i];
@@ -203,7 +214,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 slot.Alpha = Mathf.MoveTowards(slot.Alpha, slot.TargetAlpha, delta / seconds);
                 if (!slot.Live && slot.Alpha <= 0.001f)
                     slot.CameraIndex = FreeSlot;
-                RenderSlot(slot, player, radius);
+                RenderSlot(slot, player, radius, in colors);
                 anyVisible |= slot.Alpha > 0.001f;
             }
 
@@ -228,7 +239,7 @@ namespace Y4NGZCompany.Facility.Cameras
             }
 
             IReadOnlyList<CctvSecurityCameraState> cameras = CctvSecurityCameraRegistry.RegisteredCameras;
-            float detectionSeconds = CctvSecurityConfig.Current.DetectionSeconds;
+            float serverNow = CctvSecurityDirector.SecurityTimeSeconds();
             for (int i = 0; i < cameras.Count; i++)
             {
                 CctvSecurityCameraState state = cameras[i];
@@ -241,7 +252,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     state.CameraIndex,
                     worldPos,
                     ScreenDirection(player, worldPos),
-                    state.DetectionProgress01(detectionSeconds)));
+                    state.DetectionProgress01(serverNow)));
             }
 
             SortByProgressDescending();
@@ -338,7 +349,7 @@ namespace Y4NGZCompany.Facility.Cameras
         // Fading arcs keep tracking their camera's last known world position, so turning
         // around during the fade still points at where the camera was rather than freezing
         // a screen direction that now points at nothing.
-        private void RenderSlot(ArcSlot slot, PlayerControllerB player, float radius)
+        private void RenderSlot(ArcSlot slot, PlayerControllerB player, float radius, in CctvHudSkinColors colors)
         {
             if (slot.Alpha <= 0.001f)
             {
@@ -351,9 +362,7 @@ namespace Y4NGZCompany.Facility.Cameras
             slot.Rect.localRotation = Quaternion.Euler(
                 0f, 0f, Mathf.Atan2(dir.y, dir.x) * Mathf.Rad2Deg - 90f);
 
-            Color color = CctvDetectionPalette.ForProgress(slot.Progress01);
-            color.a = slot.Alpha;
-            slot.Image.color = color;
+            slot.Image.color = colors.Arc(slot.Progress01, slot.Alpha);
             if (!slot.Image.enabled) slot.Image.enabled = true;
         }
 

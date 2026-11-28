@@ -12,25 +12,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
-        private static void CreateDivider(RectTransform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 sizeDelta)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
-            go.transform.SetParent(parent, worldPositionStays: false);
-            SetLayerRecursive(go, UiRenderLayer);
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = anchorMin;
-            rt.anchorMax = anchorMax;
-            rt.pivot = pivot;
-            rt.anchoredPosition = Vector2.zero;
-            rt.sizeDelta = sizeDelta;
-            rt.localRotation = Quaternion.identity;
-            rt.localScale = Vector3.one;
-
-            Image image = go.GetComponent<Image>();
-            image.color = new Color(0f, 0.8f, 0.2f, 0.65f);
-            image.raycastTarget = false;
-        }
-
         private static void CreateBorder(RectTransform parent, Color color, float thickness)
         {
             CreateBorderEdge(parent, "BorderTop", new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, thickness), color);
@@ -92,7 +73,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (material == null || texture == null)
                 return;
 
-            try { material.mainTexture = texture; } catch { }
+            material.mainTexture = texture;
             SetTextureIfExists(material, "_UnlitColorMap", texture);
             SetTextureIfExists(material, "_BaseColorMap", texture);
             SetTextureIfExists(material, "_BaseMap", texture);
@@ -105,12 +86,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void SetTextureIfExists(Material material, string property, Texture texture)
         {
-            try
-            {
-                if (material != null && material.HasProperty(property))
-                    material.SetTexture(property, texture);
-            }
-            catch { }
+            if (material != null && material.HasProperty(property))
+                material.SetTexture(property, texture);
         }
 
         private static void ReleaseRenderTexture(ref RenderTexture texture)

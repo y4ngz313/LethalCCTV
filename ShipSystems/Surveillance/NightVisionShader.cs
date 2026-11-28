@@ -7,18 +7,18 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// Phase 1.7 — night-vision shader loader. The shader is a custom HDRP-tagged
-    /// ShaderLab + HLSL source (Shaders/NightVision.shader). HDRP custom shaders cannot
+    /// Night-vision shader loader. The shader is a custom HDRP-tagged
+    /// ShaderLab + HLSL source (src/LethalCCTV/assets/shaders/NightVision.shader). HDRP custom shaders cannot
     /// be compiled at C# runtime; the source must be precompiled in a Unity Editor with
     /// HDRP installed and packaged as <c>lethalcctv-nightvision.shaderbundle</c>, dropped
     /// next to the active plugin DLL in the BepInEx plugins directory.
     ///
     /// If the bundle is missing or fails to load, every quad keeps the vanilla
     /// HDRP/Unlit-cloned material — display still works, no night-vision treatment.
-    /// This is by design (graceful fallback per Phase 1.7 SPEC item #2).
+    /// This is by design: a graceful fallback.
     ///
-    /// 0.0.7: the shader now exposes <c>_MainTex</c> (renamed from <c>_UnlitColorMap</c>)
-    /// so Graphics.Blit's automatic source-as-_MainTex binding feeds the fragment
+    /// The shader exposes <c>_MainTex</c>, so Graphics.Blit's automatic source-as-_MainTex
+    /// binding feeds the fragment
     /// sampler correctly when the bake pass runs from endCameraRendering. The
     /// wall-side fallback path (when the bundle fails to load) is unaffected because
     /// the wall material reverts to plain HDRP/Unlit, which has its own _UnlitColorMap.
@@ -34,15 +34,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static readonly int GainPropertyId = Shader.PropertyToID("_Gain");
         internal static readonly int GrayscaleEnabledPropertyId = Shader.PropertyToID("_GrayscaleEnabled");
         internal static readonly int FlipYPropertyId = Shader.PropertyToID("_FlipY");
-        internal static readonly int TintPropertyId = Shader.PropertyToID("_Tint");
         internal static readonly int VhsPhasePropertyId = Shader.PropertyToID("_VhsPhase");
 
-        // 0.0.11 — the analog-artifact block. The first four existed in the shader
-        // since 0.0.8 but nothing on the C# side ever wrote them, so they ran on
-        // their ShaderLab defaults; the last six are new in the 0.0.11 bundle.
-        // QuadMonitor.ApplyNightVisionParams guards every write with
-        // Material.HasProperty, so this file is safe to ship against an older
-        // bundle: the six that do not exist there are simply skipped.
+        // The analog-artifact block. QuadMonitor.ApplyNightVisionParams guards every write
+        // with Material.HasProperty, so this file is safe to ship against an older bundle:
+        // properties that do not exist there are simply skipped.
         internal static readonly int NightVisionBlendPropertyId = Shader.PropertyToID("_NightVisionBlend");
         internal static readonly int ColorRetentionPropertyId = Shader.PropertyToID("_ColorRetention");
         internal static readonly int ScanlineStrengthPropertyId = Shader.PropertyToID("_ScanlineStrength");
@@ -56,6 +52,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static readonly int DropoutStrengthPropertyId = Shader.PropertyToID("_DropoutStrength");
 
         private static bool _loadAttempted;
+
+        /// <summary>True once <see cref="TryLoad"/> has run (success or not), so the
+        /// bootstrap stages the bundle load on its own frame only the first time.</summary>
+        internal static bool LoadAttempted => _loadAttempted;
         private static Shader _shader;
         private static AssetBundle _bundle;
 
@@ -89,7 +89,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     SurveillanceBootstrap.Log.LogWarning(
                         $"[LethalCCTV][NightVision] Shader bundle not found at '{bundlePath}'. " +
                         $"Night-vision treatment will be unavailable; quads keep vanilla HDRP/Unlit. " +
-                        $"To enable: compile Shaders/NightVision.shader into '{BUNDLE_FILE_NAME}' " +
+                        $"To enable: compile src/LethalCCTV/assets/shaders/NightVision.shader into '{BUNDLE_FILE_NAME}' " +
                         $"via a Unity Editor with HDRP installed and drop it next to the active plugin DLL.");
                     return null;
                 }
@@ -130,7 +130,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         Shader only = all[0] as Shader;
                         if (only != null && all.Length == 1)
                         {
-                            SurveillanceBootstrap.Log.LogWarning($"[LethalCCTV][NightVision] Bundle contains exactly one Shader but its name '{only.name}' != expected '{SHADER_NAME}'. Accepting it anyway — verify Shaders/NightVision.shader's top-line declaration.");
+                            SurveillanceBootstrap.Log.LogWarning($"[LethalCCTV][NightVision] Bundle contains exactly one Shader but its name '{only.name}' != expected '{SHADER_NAME}'. Accepting it anyway — verify NightVision.shader's top-line declaration (src/LethalCCTV/assets/shaders).");
                             loaded = only;
                         }
                     }
@@ -155,10 +155,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        // Phase 1.7b removed the display-side shader-swap entry point.
-        // Night-vision is now baked at the RT writer side via NightVisionBaker —
+        // Night-vision is baked at the RT writer side via NightVisionBaker —
         // the wall material stays plain HDRP/Unlit and consumes the pre-filtered
-        // display RT. TryLoad above is the sole remaining entry, called by
+        // display RT. TryLoad above is the sole entry, called by
         // NightVisionBaker.TryStart to acquire the shader for the bake material.
     }
 }

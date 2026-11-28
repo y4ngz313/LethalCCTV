@@ -22,9 +22,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             CameraHealth = cfg.BindSyncedEntry(
                 new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Camera Health"),
-                6f,
+                3f,
                 new ConfigDescription(
-                    "How much damage a camera takes before it breaks; a shovel swing deals 1, so at the default of 6 it takes six swings. Guns deal their own amount of damage. Host decides.",
+                    "How much damage a camera takes before it breaks; a shovel swing deals 1, so at the default of 3 it takes three swings. Guns deal their own amount of damage. Host decides.",
                     new AcceptableValueRange<float>(1f, 10f)));
 
             AlarmLockdownGates = cfg.BindSyncedEntry(

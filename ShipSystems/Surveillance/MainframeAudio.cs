@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using BepInEx;
@@ -12,15 +13,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
     /// Central audio hub for the physical mainframe interaction. Owns a 2D one-shot AudioSource
-    /// (menu/transition/hack cues + typing) and a 3D looping AudioSource carrying the fan hum,
+    /// (menu/transition/hack cues), a ring of 2D typing AudioSources (see MainframeAudioPolicy for
+    /// the click gate) and a 3D looping AudioSource carrying the fan hum,
     /// which runs from spawn rather than only during a session so the machine is audible as you
-    /// approach it. Clips live on disk under ContractAudio/Mainframe and are loaded once,
+    /// approach it. Clips are authored under src/LethalCCTV/assets/audio/mainframe, ship in this package's
+    /// ContractAudio/Mainframe folder and are loaded once,
     /// mirroring the PayloadCartAudio loader. All clips are peak-normalized on disk (~-1 dBFS);
     /// the per-cue volume scalars below shape the mix (fan hum very subtle, beeps moderate).
     /// </summary>
     internal sealed class MainframeAudio : MonoBehaviour
     {
-        private const string AudioSubfolder = "Mainframe";
+        private const string AudioSubfolder = MainframeAudioPolicy.ClipSubfolder;
 
         /// <summary>Extensions probed for each cue, in preference order. Short input cues ship as
         /// .wav so no decoder priming delay sits between the keypress and the beep.</summary>
@@ -31,7 +34,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float PowerOffVolume = 0.55f;
         private const float NavigateVolume = 0.35f;
         private const float SelectVolume = 0.48f;
-        private const float TypingVolume = 0.40f;
         private const float HackStartVolume = 0.55f;
         private const float HackProgressVolume = 0.45f;
         private const float HackSuccessVolume = 0.65f;
@@ -42,9 +44,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // 3D falloff for the fan hum: full level at the console, gone a room away.
         private const float FanMinDistance = 1.5f;
         private const float FanMaxDistance = 14f;
-
-        private const float IdleBeepMinInterval = 6.0f;
-        private const float IdleBeepMaxInterval = 12.0f;
 
         private AudioSource _oneShot;
         private AudioSource _fanLoopSource;
@@ -58,16 +57,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private AudioClip _beepIncorrect;
         private readonly AudioClip[] _beeps = new AudioClip[3];
         private readonly AudioClip[] _typeClips = new AudioClip[3];
+        private readonly AudioSource[] _typingVoices = new AudioSource[MainframeAudioPolicy.TypingVoiceCount];
+        private readonly MainframeTypingVoiceGate _typingGate = new MainframeTypingVoiceGate();
         private AudioClip _vanillaTypeClip;
+        private bool _clipsLoaded;
+        private bool _loadBatchRunning;
         private int _typeRoundRobin;
         private int _lastBeepIndex = -1;
 
         private bool _idleActive;
         private float _nextIdleBeepAt;
 
-        /// <summary>Most-recently-active hub, so the plain (non-MonoBehaviour) typing-arms class
-        /// can play keystroke clicks without a back-reference. Set on Awake and re-asserted when a
-        /// session starts its idle ambience.</summary>
+        /// <summary>Most-recently-active hub, so the interaction controller can play the lockout cue
+        /// without a back-reference. Set on Awake and re-asserted when a session starts its idle
+        /// ambience.</summary>
         internal static MainframeAudio Current { get; private set; }
 
         /// <summary>Gets (or creates as a child of <paramref name="parent"/>) the mainframe audio hub.</summary>
@@ -97,19 +100,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _fanLoopSource.minDistance = FanMinDistance;
             _fanLoopSource.maxDistance = FanMaxDistance;
 
+            for (int i = 0; i < _typingVoices.Length; i++)
+            {
+                _typingVoices[i] = gameObject.AddComponent<AudioSource>();
+                ConfigureSource(_typingVoices[i], loop: false, spatialBlend: 0f);
+            }
+
             TryResolveVanillaTypingClip();
-            StartCoroutine(LoadAllClips());
         }
 
         private void OnEnable()
         {
             StartFanLoop();
+            StartLoadBatch();
         }
 
         private void OnDisable()
         {
+            // Disabling stops the load coroutine; OnEnable restarts the batch.
+            _loadBatchRunning = false;
             StopIdle();
-            // #716 E13: the fan is a sustained loop, so it winds down rather than clicking off.
+            // The fan is a sustained loop, so it winds down rather than clicking off.
             if (_fanLoopSource != null && _fanLoopSource.isPlaying)
                 CctvAudioFade.StopLoop(_fanLoopSource);
         }
@@ -154,28 +165,44 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// while the lockout is still counting down.</summary>
         internal void PlayLockedOut() => PlayOneShot(_beepIncorrect, HackFailVolume);
 
+        /// <summary>A keystroke click. Played on a ring of dedicated sources behind one gate, so
+        /// clicks never pile up: at most <see cref="MainframeAudioPolicy.TypingVoiceCount"/> overlap and
+        /// none start within <see cref="MainframeAudioPolicy.TypingMinIntervalSeconds"/> of the last.</summary>
         internal void PlayTyping()
         {
-            // Prefer a resolved vanilla terminal keystroke clip; otherwise round-robin ours.
-            if (_vanillaTypeClip != null)
-            {
-                PlayOneShot(_vanillaTypeClip, TypingVolume);
+            // Until the load batch ends the bundled-or-vanilla choice is not settled; drop the click.
+            if (!_clipsLoaded)
                 return;
-            }
 
-            AudioClip clip = null;
+            MainframeTypingSource source = MainframeAudioPolicy.PickTypingSource(BundledTypingClipCount(), _vanillaTypeClip != null);
+            if (source == MainframeTypingSource.None || !_typingGate.TryStrike(Time.unscaledTimeAsDouble, out int voice))
+                return;
+
+            AudioClip clip = source == MainframeTypingSource.Bundled ? NextBundledTypingClip() : _vanillaTypeClip;
+            AudioSource typingSource = _typingVoices[voice];
+            if (clip == null || typingSource == null)
+                return;
+
+            typingSource.Stop();
+            typingSource.clip = clip;
+            typingSource.volume = MainframeAudioPolicy.TypingVolume;
+            typingSource.Play();
+        }
+
+        /// <summary>Round-robins the loaded Type_0x clips so consecutive clicks differ.</summary>
+        private AudioClip NextBundledTypingClip()
+        {
             for (int i = 0; i < _typeClips.Length; i++)
             {
                 int index = (_typeRoundRobin + i) % _typeClips.Length;
                 if (_typeClips[index] != null)
                 {
-                    clip = _typeClips[index];
                     _typeRoundRobin = (index + 1) % _typeClips.Length;
-                    break;
+                    return _typeClips[index];
                 }
             }
 
-            PlayOneShot(clip, TypingVolume);
+            return null;
         }
 
         /// <summary>Arms the periodic status blips for an active session. The fan hum is not
@@ -238,7 +265,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_fanLoopSource == null || _fanLoop == null)
                 return;
 
-            // #716 E13: a re-enable landing inside the wind-down ramp must claim the source
+            // A re-enable landing inside the wind-down ramp must claim the source
             // back, otherwise the ramp still in flight would stop the loop it just restarted.
             CctvAudioFade.CancelFade(_fanLoopSource);
             if (_fanLoopSource.isPlaying)
@@ -257,19 +284,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (clip == null || _oneShot == null)
                 return;
 
-            try
-            {
-                _oneShot.PlayOneShot(clip, Mathf.Clamp01(volumeScale));
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV][MainframeAudio] PlayOneShot failed for '{clip.name}': {ex.Message}");
-            }
+            _oneShot.PlayOneShot(clip, Mathf.Clamp01(volumeScale));
         }
 
         private void ScheduleNextIdleBeep()
         {
-            _nextIdleBeepAt = Time.unscaledTime + UnityEngine.Random.Range(IdleBeepMinInterval, IdleBeepMaxInterval);
+            _nextIdleBeepAt = Time.unscaledTime + MainframeAudioPolicy.NextIdleBeepDelay(UnityEngine.Random.value);
         }
 
         private static void ConfigureSource(AudioSource source, bool loop, float spatialBlend)
@@ -324,28 +344,88 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
+        /// <summary>Starts the load batch unless it is running or finished. A disabled hub stops its
+        /// coroutine, so OnEnable calls this again and the batch resumes, skipping loaded clips.</summary>
+        private void StartLoadBatch()
+        {
+            if (_clipsLoaded || _loadBatchRunning)
+                return;
+
+            _loadBatchRunning = true;
+            StartCoroutine(LoadAllClips());
+        }
+
         private IEnumerator LoadAllClips()
         {
             // Fan hum first: it is always-on, so it should come up before the cue set.
-            yield return LoadClip("Idle_FanLoop", c => _fanLoop = c);
+            yield return LoadClip("Idle_FanLoop", c => _fanLoop = c, _fanLoop);
             StartFanLoop();
 
-            yield return LoadClip("Screen_Transition", c => _screenTransition = c);
-            yield return LoadClip("Menu_PowerOff", c => _powerOff = c);
-            yield return LoadClip("Beep_01", c => _beeps[0] = c);
-            yield return LoadClip("Beep_02", c => _beeps[1] = c);
-            yield return LoadClip("Beep_03", c => _beeps[2] = c);
-            yield return LoadClip("Beep_Incorrect", c => _beepIncorrect = c);
-            yield return LoadClip("Idle_Beep", c => _idleBeep = c);
-            yield return LoadClip("Hack_Start", c => _hackStart = c);
-            yield return LoadClip("Hack_Success", c => _hackSuccess = c);
-            yield return LoadClip("Type_01", c => _typeClips[0] = c);
-            yield return LoadClip("Type_02", c => _typeClips[1] = c);
-            yield return LoadClip("Type_03", c => _typeClips[2] = c);
+            yield return LoadClip("Screen_Transition", c => _screenTransition = c, _screenTransition);
+            yield return LoadClip("Menu_PowerOff", c => _powerOff = c, _powerOff);
+            yield return LoadClip("Beep_01", c => _beeps[0] = c, _beeps[0]);
+            yield return LoadClip("Beep_02", c => _beeps[1] = c, _beeps[1]);
+            yield return LoadClip("Beep_03", c => _beeps[2] = c, _beeps[2]);
+            yield return LoadClip("Beep_Incorrect", c => _beepIncorrect = c, _beepIncorrect);
+            yield return LoadClip("Idle_Beep", c => _idleBeep = c, _idleBeep);
+            yield return LoadClip("Hack_Start", c => _hackStart = c, _hackStart);
+            yield return LoadClip("Hack_Success", c => _hackSuccess = c, _hackSuccess);
+            yield return LoadClip("Type_01", c => _typeClips[0] = c, _typeClips[0]);
+            yield return LoadClip("Type_02", c => _typeClips[1] = c, _typeClips[1]);
+            yield return LoadClip("Type_03", c => _typeClips[2] = c, _typeClips[2]);
+
+            _loadBatchRunning = false;
+            _clipsLoaded = true;
+            LogTypingSource();
         }
 
-        private IEnumerator LoadClip(string baseName, Action<AudioClip> assign)
+        /// <summary>One line naming which clip family answers keystrokes, written when the load
+        /// batch finishes so it never names a winner before the bundled clips had a chance to load.</summary>
+        private void LogTypingSource()
         {
+            int bundled = BundledTypingClipCount();
+            switch (MainframeAudioPolicy.PickTypingSource(bundled, _vanillaTypeClip != null))
+            {
+                case MainframeTypingSource.Bundled:
+                    string dir = string.Empty;
+                    for (int i = 0; i < _typeClips.Length && dir.Length == 0; i++)
+                    {
+                        string path = _typeClips[i] != null ? ResolveAudioPath($"Type_0{i + 1}", warnIfMissing: false) : null;
+                        if (path != null)
+                            dir = Path.GetDirectoryName(path);
+                    }
+
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV][MainframeAudio] Typing clips: bundled Type_01..03 ({bundled} loaded from '{dir}')");
+                    break;
+                case MainframeTypingSource.Vanilla:
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV][MainframeAudio] Typing clips: vanilla '{_vanillaTypeClip.name}' fallback (no bundled Type_0x loaded)");
+                    break;
+                default:
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        "[LethalCCTV][MainframeAudio] Typing clips: none (no bundled Type_0x loaded and no vanilla clip); keystrokes are silent");
+                    break;
+            }
+        }
+
+        private int BundledTypingClipCount()
+        {
+            int count = 0;
+            for (int i = 0; i < _typeClips.Length; i++)
+            {
+                if (_typeClips[i] != null)
+                    count++;
+            }
+
+            return count;
+        }
+
+        private IEnumerator LoadClip(string baseName, Action<AudioClip> assign, AudioClip existing)
+        {
+            if (existing != null)
+                yield break;
+
             string path = ResolveAudioPath(baseName);
             if (string.IsNullOrEmpty(path))
                 yield break;
@@ -382,23 +462,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return AudioType.MPEG;
         }
 
-        private static string ResolveAudioPath(string baseName)
+        private static string ResolveAudioPath(string baseName, bool warnIfMissing = true)
         {
             string cctvAssemblyDir = Path.GetDirectoryName(typeof(MainframeAudio).Assembly.Location);
             string companyAssemblyDir = ResolveLoadedAssemblyDirectory("Y4NGZCompany")
                                         ?? Path.Combine(Paths.PluginPath, "Contracted");
-            string[] roots =
-            {
-                Path.Combine(companyAssemblyDir, "ContractAudio", AudioSubfolder),
-                Path.Combine(Paths.PluginPath, "Contracted", "ContractAudio", AudioSubfolder),
-                Path.Combine(cctvAssemblyDir ?? string.Empty, "ContractAudio", AudioSubfolder),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZCompany", "ContractAudio", AudioSubfolder),
-                Path.Combine(Paths.PluginPath, "y4ngz-Y4NGZUpgrades", "ContractAudio", AudioSubfolder),
-                Path.Combine(Paths.PluginPath, "ContractAudio", AudioSubfolder),
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ContractAudio", AudioSubfolder)
-            };
+            IReadOnlyList<string> roots = MainframeAudioPolicy.MainframeClipSearchRoots(
+                cctvAssemblyDir, companyAssemblyDir, Paths.PluginPath, AppDomain.CurrentDomain.BaseDirectory);
 
-            for (int i = 0; i < roots.Length; i++)
+            for (int i = 0; i < roots.Count; i++)
             {
                 for (int e = 0; e < AudioExtensions.Length; e++)
                 {
@@ -408,7 +480,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
             }
 
-            SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeAudio] Audio missing: ContractAudio/{AudioSubfolder}/{baseName}.*");
+            if (warnIfMissing)
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeAudio] Audio missing: ContractAudio/{AudioSubfolder}/{baseName}.*");
             return null;
         }
 

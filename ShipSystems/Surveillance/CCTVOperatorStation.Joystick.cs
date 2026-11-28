@@ -192,7 +192,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (Time.unscaledTime < _nextBrakeLeverControlResolveAt)
                 return;
 
-            // #502 — geometric backoff so a lever that never resolves stops
+            // Geometric backoff so a lever that never resolves stops
             // costing a scan every second for the rest of the session.
             int index = Mathf.Min(_brakeLeverResolveFailures, BrakeLeverResolveBackoffSeconds.Length - 1);
             _nextBrakeLeverControlResolveAt = Time.unscaledTime + BrakeLeverResolveBackoffSeconds[index];
@@ -204,10 +204,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ConfigureBrakeLeverControlRig()
         {
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             Transform controlRoot = ResolveBrakeLeverControlTransform();
             _joystickTiltPivot = controlRoot;
+            RecordEnsureStep("CCTVOperatorStation.Ensure.LeverRig.Lookup", startedAt);
+            startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             CaptureJoystickTiltBasePose(controlRoot);
+            RecordEnsureStep("CCTVOperatorStation.Ensure.LeverRig.BasePose", startedAt);
+            startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             CreateOperatorHandTargets(controlRoot);
+            RecordEnsureStep("CCTVOperatorStation.Ensure.LeverRig.HandTargets", startedAt);
             _joystickPhase.Reset();
             _lastJoystickMoveAt = Time.unscaledTime;
             _joystickCameraControlActive = false;
@@ -234,32 +240,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static Transform ResolveBrakeLeverControlTransform()
         {
-            try
+            // The start lever is ship geometry: ResolveStartMatchLever scopes to the
+            // ship subtree and falls back to the scene scan only when the ship
+            // transform is not available yet (menu / very early load).
+            StartMatchLever lever = ResolveStartMatchLever();
+            if (lever != null)
             {
-                // #502 — scoped to the ship subtree; the start lever is ship
-                // geometry, so a scene-wide FindObjectOfType was pure cost.
-                // Falls back to the scene scan only when the ship transform is
-                // not available yet (menu / very early load).
-                StartMatchLever lever = ResolveStartMatchLever();
-                if (lever != null)
-                {
-                    if (lever.leverAnimatorObject != null)
-                        return lever.leverAnimatorObject.transform;
-                    if (lever.triggerScript != null && lever.triggerScript.playerPositionNode != null)
-                        return lever.triggerScript.playerPositionNode;
-                    if (lever.triggerScript != null)
-                        return lever.triggerScript.transform;
-                    return lever.transform;
-                }
-            }
-            catch
-            {
+                if (lever.leverAnimatorObject != null)
+                    return lever.leverAnimatorObject.transform;
+                if (lever.triggerScript != null && lever.triggerScript.playerPositionNode != null)
+                    return lever.triggerScript.playerPositionNode;
+                if (lever.triggerScript != null)
+                    return lever.triggerScript.transform;
+                return lever.transform;
             }
 
-            return ResolveThrottleTransform();
+            return null;
         }
 
-        /// <summary>Ship-scoped StartMatchLever lookup (#502).</summary>
+        /// <summary>Ship-scoped StartMatchLever lookup.</summary>
         private static StartMatchLever ResolveStartMatchLever()
         {
             Transform ship = StartOfRound.Instance != null ? StartOfRound.Instance.elevatorTransform : null;
@@ -304,21 +303,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float bestDistance = 0f;
             Vector3 pivotPosition = pivot.position;
 
-            try
-            {
-                Renderer[] renderers = pivot.GetComponentsInChildren<Renderer>(true);
-                for (int i = 0; i < renderers.Length; i++)
-                    ConsiderJoystickAxisCandidate(renderers[i] != null ? renderers[i].bounds.center : pivotPosition, pivotPosition, ref best, ref bestDistance);
-            }
-            catch { }
+            Renderer[] renderers = pivot.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+                ConsiderJoystickAxisCandidate(renderers[i] != null ? renderers[i].bounds.center : pivotPosition, pivotPosition, ref best, ref bestDistance);
 
-            try
-            {
-                Collider[] colliders = pivot.GetComponentsInChildren<Collider>(true);
-                for (int i = 0; i < colliders.Length; i++)
-                    ConsiderJoystickAxisCandidate(colliders[i] != null ? colliders[i].bounds.center : pivotPosition, pivotPosition, ref best, ref bestDistance);
-            }
-            catch { }
+            Collider[] colliders = pivot.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < colliders.Length; i++)
+                ConsiderJoystickAxisCandidate(colliders[i] != null ? colliders[i].bounds.center : pivotPosition, pivotPosition, ref best, ref bestDistance);
 
             if (bestDistance > 0.025f)
             {
@@ -374,47 +365,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             neutralAxis.Normalize();
 
             float bestScore = float.NegativeInfinity;
-            try
+            Renderer[] renderers = pivot.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
             {
-                Renderer[] renderers = pivot.GetComponentsInChildren<Renderer>(true);
-                for (int i = 0; i < renderers.Length; i++)
-                {
-                    Renderer renderer = renderers[i];
-                    if (renderer == null)
-                        continue;
-                    ConsiderJoystickGripCandidate(
-                        pivot,
-                        renderer.transform,
-                        renderer.bounds,
-                        neutralAxis,
-                        "renderer",
-                        ref bestScore,
-                        ref gripCenter,
-                        ref source);
-                }
+                Renderer renderer = renderers[i];
+                if (renderer == null)
+                    continue;
+                ConsiderJoystickGripCandidate(
+                    pivot,
+                    renderer.transform,
+                    renderer.bounds,
+                    neutralAxis,
+                    "renderer",
+                    ref bestScore,
+                    ref gripCenter,
+                    ref source);
             }
-            catch { }
 
-            try
+            Collider[] colliders = pivot.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < colliders.Length; i++)
             {
-                Collider[] colliders = pivot.GetComponentsInChildren<Collider>(true);
-                for (int i = 0; i < colliders.Length; i++)
-                {
-                    Collider collider = colliders[i];
-                    if (collider == null)
-                        continue;
-                    ConsiderJoystickGripCandidate(
-                        pivot,
-                        collider.transform,
-                        collider.bounds,
-                        neutralAxis,
-                        "collider",
-                        ref bestScore,
-                        ref gripCenter,
-                        ref source);
-                }
+                Collider collider = colliders[i];
+                if (collider == null)
+                    continue;
+                ConsiderJoystickGripCandidate(
+                    pivot,
+                    collider.transform,
+                    collider.bounds,
+                    neutralAxis,
+                    "collider",
+                    ref bestScore,
+                    ref gripCenter,
+                    ref source);
             }
-            catch { }
 
             return source != null;
         }
@@ -466,9 +449,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void CreateOperatorHandTargets(Transform joystickRoot)
         {
             DestroyTarget(ref _rightHandTarget);
-            DestroyTarget(ref _leftHandIdleTarget);
-            DestroyTarget(ref _leftHandPressTarget);
-            DestroyTarget(ref _lookTarget);
 
             if (_root == null)
                 return;
@@ -497,31 +477,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     rightParent.position);
                 // Reject a whole-mesh bounds center that lands back at the
                 // hinge. A distal handle/knob renderer or collider wins over
-                // the old synthetic local offset and then rides the same pivot.
+                // the authored local offset and then rides the same pivot.
                 if (physicalDistance >= Mathf.Max(0.015f, authoredDistance * 0.65f))
                 {
                     _rightHandTarget.position = physicalGripCenter;
                     _rightHandGripSource = physicalGripSource;
                 }
             }
-
-            _leftHandIdleTarget = CreateTarget(
-                _root.transform,
-                "CCTVOperator_LeftHandIdleTarget",
-                new Vector3(0.67f, 1.42f, 0.54f),
-                new Vector3(82f, 4f, -98f));
-
-            _leftHandPressTarget = CreateTarget(
-                _root.transform,
-                "CCTVOperator_LeftHandPressTarget",
-                new Vector3(0.67f, 1.42f, 0.54f),
-                new Vector3(82f, 4f, -98f));
-
-            _lookTarget = CreateTarget(
-                _root.transform,
-                "CCTVOperator_LookTarget",
-                new Vector3(0.45f, 1.50f, -0.08f),
-                Vector3.zero);
         }
 
         private static void DestroyTarget(ref Transform target)

@@ -3,11 +3,12 @@ using System.Reflection;
 using DunGen;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Security
 {
     /// <summary>
-    /// A camera in the facility's main-entrance tile is never security-active (#735).
+    /// A camera in the facility's main-entrance tile is never security-active.
     ///
     /// The spawner deliberately guarantees that tile a camera aimed at the entrance door, so
     /// without this rule the first camera the crew meets is the one most likely to be hunting
@@ -139,8 +140,11 @@ namespace Y4NGZCompany.Facility.Security
                 PropertyInfo prop = camera.GetType().GetProperty("OwningTile", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 return prop != null ? prop.GetValue(camera) as Tile : null;
             }
-            catch
+            catch (System.Exception ex)
             {
+                if (LogGate.Once("LethalCCTV.MainEntranceTileRule.owningTile"))
+                    CctvModuleConfig.Log?.LogWarning(
+                        $"[MoonContracts.CctvSecurity] OwningTile read failed on camera '{camera.name}': {ex.Message}; its tile comes from its position instead.");
                 return null;
             }
         }

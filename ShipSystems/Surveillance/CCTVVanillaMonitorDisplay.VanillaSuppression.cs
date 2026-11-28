@@ -18,7 +18,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (sor == null)
                 return;
 
-            // #597 — with GeneralImprovements' better monitors the vanilla lower monitors are
+            // With GeneralImprovements' better monitors the vanilla lower monitors are
             // already hidden (MeshRenderer/Collider disabled, objects kept), and
             // StartOfRound.mapScreen now drives GI's VISIBLE map surface,
             // MonitorGroup/Monitors/BigMiddle/MScreen. Disabling that MCR and its cameras —
@@ -63,8 +63,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // The disabled MCR can no longer drive its camera, so whatever
                 // enabled-state the camera had freezes. Frozen-TRUE = the vanilla
                 // MapCamera does a full HDRP render every frame for the entire CCTV
-                // session (confirmed by the 2026-06-12 focus diagnostics: MapCamera
-                // enabled while focused). Vanilla re-manages cam.enabled on the
+                // session. Vanilla re-manages cam.enabled on the
                 // first MCR Update after restore.
                 try
                 {
@@ -196,9 +195,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             if (_mapScreenRawImage != null)
-            {
-                try { _mapScreenRawImage.texture = _mapScreenRawImageTexture; } catch { }
-            }
+                _mapScreenRawImage.texture = _mapScreenRawImageTexture;
             RestoreSuppressedLowerLeftGraphics();
 
             _mapScreenRawImage = null;

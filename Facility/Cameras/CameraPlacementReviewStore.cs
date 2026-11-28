@@ -60,7 +60,6 @@ namespace Y4NGZCompany.Facility.Cameras
         public const string DoesNotFrameRoom = "does-not-frame-room";
         public const string StuckInFurniture = "stuck-in-furniture";
         public const string PipeObstructed = "pipe-obstructed";
-        public const string CoversMainframe = "covers-mainframe";
         public const string GoodHeight = "good-height";
         public const string GoodCorner = "good-corner";
         public const string MainframeRoom = "mainframe-room";
@@ -120,7 +119,7 @@ namespace Y4NGZCompany.Facility.Cameras
         public readonly CameraPlacementReviewRecord Record;
         public readonly CameraReviewMetrics Metrics;
         // World normal of the surface the pose was validated against, and the
-        // pose's distance from it along that normal (#1313).
+        // pose's distance from it along that normal.
         public readonly Vector3 SurfaceNormal;
         public readonly float SurfaceDistanceM;
 
@@ -249,16 +248,25 @@ namespace Y4NGZCompany.Facility.Cameras
         private static CameraPlacementReviewProfile _localProfile = new CameraPlacementReviewProfile();
         private static bool _loaded;
 
+        /// <summary>
+        /// Deduplicated pack-then-local review set, built on first use by <see cref="EnumerateReviews"/>
+        /// and dropped (set to null) whenever <see cref="PackReviews"/> or the local list changes.
+        /// Main thread only. Callers must not mutate it.
+        /// </summary>
+        private static List<CameraPlacementReviewRecord> _dedupedReviews;
+
         internal static void Load()
         {
             if (_loaded) return;
             _loaded = true;
 
             PackReviews.Clear();
+            _dedupedReviews = null;
             string packPath = PackProfilePath;
             if (File.Exists(packPath))
             {
                 LoadProfile(packPath, PackReviews);
+                _dedupedReviews = null;
             }
 
             string localPath = LocalProfilePath;
@@ -267,6 +275,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 var localReviews = new List<CameraPlacementReviewRecord>();
                 LoadProfile(localPath, localReviews);
                 _localProfile.reviews = localReviews;
+                _dedupedReviews = null;
             }
 
             SurveillanceBootstrap.Log?.LogInfo(
@@ -279,7 +288,7 @@ namespace Y4NGZCompany.Facility.Cameras
         /// A <c>Perfect</c> review with no saved <c>tileLocalSurfaceNormal</c> cannot have its
         /// mount surface verified from the record, so <see cref="ReviewedPoseStillValid"/> searches
         /// behind and above the pose and requires a structural patch there. Worth reporting once at
-        /// load: re-reviewing these records saves a normal and fixes the data at source.
+        /// load.
         /// </summary>
         private static void WarnAboutUnverifiablePerfectReviews()
         {
@@ -301,106 +310,13 @@ namespace Y4NGZCompany.Facility.Cameras
 
         /// <summary>
         /// Keeps the per-round review diagnostic (Phase 3e) able to close its books against the
-        /// real profile sizes. Called on load and after every local save.
+        /// real profile sizes. Called on load.
         /// </summary>
         private static void PublishProfileSizes()
         {
             PlacementReviewRoundReport.NoteProfileSizes(
                 _localProfile?.reviews?.Count ?? 0,
                 PackReviews.Count);
-        }
-
-        internal static bool RecordReview(CCTVCamera camera, CameraPlacementReviewRating rating, out string message)
-        {
-            return RecordReview(camera, rating, null, out message);
-        }
-
-        internal static bool RecordReview(
-            CCTVCamera camera,
-            CameraPlacementReviewRating rating,
-            IReadOnlyList<string> extraTags,
-            out string message)
-        {
-            Load();
-            message = string.Empty;
-            if (camera == null || camera.OwningTile == null)
-            {
-                message = "NO CAMERA/TILE";
-                return false;
-            }
-
-            Tile tile = camera.OwningTile;
-            if (tile.Placement == null)
-            {
-                message = "NO TILE PLACEMENT";
-                return false;
-            }
-
-            CameraReviewMetrics metrics = ComputeMetrics(camera.transform.position, camera.transform.rotation, tile, PlacementMask.Resolve(false));
-            Quaternion localRot = Quaternion.Inverse(tile.Placement.Rotation) * camera.transform.rotation;
-            List<string> tags = BuildReviewTags(rating, extraTags);
-            bool important = tags.Contains(CameraPlacementReviewTags.ImportantRoom);
-            bool mainframeRoom = important || tags.Contains(CameraPlacementReviewTags.MainframeRoom);
-            bool companyStashRoom = important || tags.Contains(CameraPlacementReviewTags.CompanyStashRoom);
-            bool badMainframeRoom = tags.Contains(CameraPlacementReviewTags.BadMainframeRoom);
-            bool badCompanyStashRoom = tags.Contains(CameraPlacementReviewTags.BadCompanyStashRoom);
-            float doorwayVisibilityScore = camera.PlacementDoorwayVisibilityScore;
-            if (doorwayVisibilityScore == 0f && tags.Contains(CameraPlacementReviewTags.DoorwayVisible))
-                doorwayVisibilityScore = 1f;
-            float roomFramingScore = camera.PlacementRoomFramingScore;
-            if (roomFramingScore == 0f && tags.Contains(CameraPlacementReviewTags.FramesRoomWell))
-                roomFramingScore = 1f;
-            float tileObjectiveScore = 0f;
-            if (important) tileObjectiveScore += 1000f;
-            if (tags.Contains(CameraPlacementReviewTags.MainframeRoom)) tileObjectiveScore += 700f;
-            if (tags.Contains(CameraPlacementReviewTags.CompanyStashRoom)) tileObjectiveScore += 700f;
-            if (badMainframeRoom || badCompanyStashRoom) tileObjectiveScore -= 350f;
-
-            var record = new CameraPlacementReviewRecord
-            {
-                rating = rating.ToString(),
-                reason = ReasonForRating(rating),
-                tags = tags,
-                objectivePlacementCandidate = (mainframeRoom && !badMainframeRoom) || (companyStashRoom && !badCompanyStashRoom),
-                mainframePlacementCandidate = mainframeRoom && !badMainframeRoom,
-                companyStashPlacementCandidate = companyStashRoom && !badCompanyStashRoom,
-                tileObjectiveScore = tileObjectiveScore,
-                doorwayVisibilityScore = doorwayVisibilityScore,
-                roomFramingScore = roomFramingScore,
-                aimProfile = camera.PlacementAimProfile ?? "unknown",
-                timestampUtc = DateTime.UtcNow.ToString("o"),
-                flowName = ResolveFlowName(),
-                dungeonName = ResolveDungeonName(),
-                dungeonFingerprint = BuildDungeonFingerprint(),
-                tileName = tile.name ?? "<unnamed>",
-                tileBoundsSize = tile.Bounds.size,
-                tileDoorwayCount = tile.UsedDoorways != null ? tile.UsedDoorways.Count : 0,
-                cameraIndex = camera.CameraIndex,
-                displayLabel = camera.ResolvedLabel,
-                mountMode = camera.MountMode.ToString(),
-                placementSource = camera.PlacementSource ?? "unknown",
-                surfaceKind = camera.PlacementSurfaceKind ?? "unknown",
-                placementCornerId = camera.PlacementCornerId,
-                tileLocalPosition = WorldToTileLocal(tile, camera.transform.position),
-                tileLocalEuler = localRot.eulerAngles,
-                tileLocalSurfaceNormal = WorldDirectionToTileLocal(tile, camera.PlacementSurfaceNormal),
-                heightAboveFloor = metrics.HeightAboveFloor,
-                centerSightDistance = metrics.CenterSightDistance,
-                frustumHits = metrics.FrustumHits,
-                frustumVoids = metrics.FrustumVoids,
-                frustumNearWall = metrics.FrustumNearWall,
-                forwardHitName = metrics.ForwardHitName,
-                forwardHitLayer = metrics.ForwardHitLayer,
-                forwardHitDistance = metrics.ForwardHitDistance,
-                placementScore = camera.PlacementScore,
-            };
-
-            _localProfile.reviews.Add(record);
-            SaveLocalProfile();
-            message = $"{rating} {record.displayLabel} {record.tileName} tags={string.Join(",", tags.ToArray())}";
-            SurveillanceBootstrap.Log?.LogInfo(
-                $"[LethalCCTV] CAMERA_REVIEW rating={record.rating} tags={string.Join(",", tags.ToArray())} flow='{record.flowName}' tile='{record.tileName}' label='{record.displayLabel}' localPos=({record.tileLocalPosition.x:F2},{record.tileLocalPosition.y:F2},{record.tileLocalPosition.z:F2}) localEuler=({record.tileLocalEuler.x:F1},{record.tileLocalEuler.y:F1},{record.tileLocalEuler.z:F1}) height={record.heightAboveFloor:F2} centerDist={record.centerSightDistance:F2} frustum={record.frustumHits}/{record.frustumVoids}/{record.frustumNearWall} source={record.placementSource}");
-            return true;
         }
 
         internal static string TagForRating(CameraPlacementReviewRating rating)
@@ -529,13 +445,21 @@ namespace Y4NGZCompany.Facility.Cameras
                 companyStashRejectCount);
         }
 
-        // box is the caller's tile-local placement box (the spawner's
+        // Scores parallel to the ranked list TryResolveReviewedPoses fills.
+        private static readonly List<float> RankedReviewedScores = new List<float>();
+
+        // Fills rankedPoses with every still-valid Perfect pose for the tile, best first
+        // (ties keep record order), so the spawner can pass over a pose that repeats another
+        // instance's view. box is the caller's tile-local placement box (the spawner's
         // ComputeWorldAabbLocal, or its fallback box); the free-standing probe
-        // (#1367) judges the pose's surface against it.
-        internal static bool TryResolveReviewedPose(Tile tile, PlacementMasks masks, Bounds box, out ReviewedCameraPose pose, out string rejectReason)
+        // judges the pose's surface against it.
+        internal static bool TryResolveReviewedPoses(
+            Tile tile, PlacementMasks masks, Bounds box,
+            List<ReviewedCameraPose> rankedPoses, out string rejectReason)
         {
             Load();
-            pose = default;
+            rankedPoses.Clear();
+            RankedReviewedScores.Clear();
             rejectReason = null;
             if (tile == null || tile.Placement == null) return false;
 
@@ -558,19 +482,24 @@ namespace Y4NGZCompany.Facility.Cameras
                     continue;
                 }
 
-                // Phase 3e: bounds mismatch is a penalty, not a gate (§4 point 5) — a
+                // Bounds mismatch is a penalty, not a gate: a
                 // bounds-compatible record on the same tile always outranks a mismatched one.
                 float score = 10000f + metrics.CenterSightDistance * 8f + metrics.FrustumHits * 40f
                               - metrics.FrustumVoids * 80f - boundsPenalty;
+                int insertAt = RankedReviewedScores.Count;
+                while (insertAt > 0 && RankedReviewedScores[insertAt - 1] < score)
+                    insertAt--;
+                RankedReviewedScores.Insert(insertAt, score);
+                rankedPoses.Insert(insertAt,
+                    new ReviewedCameraPose(worldPos, worldRot, record, metrics, surfaceNormal, surfaceDistanceM));
                 if (score <= bestScore) continue;
                 bestScore = score;
                 best = record;
                 bestBoundsPenalty = boundsPenalty;
-                pose = new ReviewedCameraPose(worldPos, worldRot, record, metrics, surfaceNormal, surfaceDistanceM);
             }
 
             // Mirrors the canonical store's RESOLVE_BOUNDS_MISMATCH: warn only when the
-            // bounds-mismatched candidate is the one actually selected.
+            // bounds-mismatched candidate is the top-ranked one.
             if (best != null && bestBoundsPenalty > 0f)
             {
                 SurveillanceBootstrap.Log?.LogWarning(
@@ -650,8 +579,8 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             Load();
             float adjustment = 0f;
-            // Review heuristics were calibrated against nine samples. Preserve
-            // those proportions now that the shared safety gate samples 25.
+            // Review heuristics are calibrated for nine samples. Preserve
+            // those proportions for the shared safety gate's 25.
             float sampleScale = 9f / Mathf.Max(1, candidate.FrustumHits + candidate.FrustumVoids);
             foreach (CameraPlacementReviewRecord record in EnumerateReviews())
             {
@@ -869,7 +798,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     return false;
                 }
 
-                // #1367: a saved surface can be a shelf side or panel standing
+                // A saved surface can be a shelf side or panel standing
                 // in the room; the same free-standing probe procedural mounts pass.
                 if (SurfaceMount.IsFreeStandingSurface(in contact, box, tile.Placement, masks.MountMask, out _))
                 {
@@ -885,7 +814,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
             // No saved surface normal (13 of 29 local Perfect records are like this, including a
             // CloverTile one). A review applies to every tile instance sharing its name, so an
-            // unverified record can place cameras floating in mid-air or on a rail. #1313: find
+            // unverified record can place cameras floating in mid-air or on a rail. Find
             // the nearest wall or ceiling behind or above the pose, then cast straight at it along
             // its normal so the stored distance is perpendicular (the back/up ray is slanted for a
             // yawed pose), and require the same structural patch every procedural mount passes.
@@ -959,24 +888,32 @@ namespace Y4NGZCompany.Facility.Cameras
             return ceiling || Mathf.Abs(normal.y) < 0.5f;
         }
 
-        private static IEnumerable<CameraPlacementReviewRecord> EnumerateReviews()
+        private static List<CameraPlacementReviewRecord> EnumerateReviews()
         {
+            if (_dedupedReviews != null) return _dedupedReviews;
+
+            var deduped = new List<CameraPlacementReviewRecord>(PackReviews.Count + (_localProfile?.reviews?.Count ?? 0));
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < PackReviews.Count; i++)
             {
                 CameraPlacementReviewRecord record = PackReviews[i];
                 if (record == null) continue;
                 if (seen.Add(ReviewIdentity(record)))
-                    yield return record;
+                    deduped.Add(record);
             }
-            if (_localProfile?.reviews == null) yield break;
-            for (int i = 0; i < _localProfile.reviews.Count; i++)
+            if (_localProfile?.reviews != null)
             {
-                CameraPlacementReviewRecord record = _localProfile.reviews[i];
-                if (record == null) continue;
-                if (seen.Add(ReviewIdentity(record)))
-                    yield return record;
+                for (int i = 0; i < _localProfile.reviews.Count; i++)
+                {
+                    CameraPlacementReviewRecord record = _localProfile.reviews[i];
+                    if (record == null) continue;
+                    if (seen.Add(ReviewIdentity(record)))
+                        deduped.Add(record);
+                }
             }
+
+            _dedupedReviews = deduped;
+            return deduped;
         }
 
         private static string ReviewIdentity(CameraPlacementReviewRecord record)
@@ -998,16 +935,16 @@ namespace Y4NGZCompany.Facility.Cameras
         }
 
         /// <summary>
-        /// Phase 3e: matches a review to a tile using the canonical rules from
-        /// docs/interior-placement/04-tile-matching-canonical-store.md instead of the old ordinal/hard-bounds pair.
+        /// Matches a review to a tile using the canonical rules from
+        /// docs/interior-placement/04-tile-matching-canonical-store.md.
         ///
         /// - Name comparison goes through <see cref="AuthoredInteriorPlacementStore.NormalizeTileNameForMatch"/>
         ///   (repeated <c>(Clone)</c> stripping, <c>(1)</c> / <c>_02</c> instance suffixes,
-        ///   case-insensitive) — the pre-3e <see cref="StringComparison.Ordinal"/> equality let
-        ///   records silently go dormant the moment a runtime name gained a suffix.
-        /// - Bounds are a scoring penalty, not an eligibility gate (§4 point 5). A mismatch
+        ///   case-insensitive), so a runtime name that gains a suffix never leaves a record
+        ///   silently dormant.
+        /// - Bounds are a scoring penalty, not an eligibility gate. A mismatch
         ///   reports <paramref name="boundsPenalty"/> so a compatible same-name tile outranks it,
-        ///   but the record is no longer dropped outright.
+        ///   but the record is not dropped outright.
         ///
         /// Reviews still deliberately apply to <em>every</em> tile instance sharing a name, unlike
         /// authored records which resolve to a single instance (§8).
@@ -1077,35 +1014,6 @@ namespace Y4NGZCompany.Facility.Cameras
             return HasTag(record, CameraPlacementReviewTags.FramesRoomWell) ? 1f : 0f;
         }
 
-        private static List<string> BuildReviewTags(CameraPlacementReviewRating rating, IReadOnlyList<string> extraTags)
-        {
-            var tags = new List<string>();
-            AddTag(tags, TagForRating(rating));
-            if (extraTags == null) return tags;
-
-            for (int i = 0; i < extraTags.Count; i++)
-            {
-                AddTag(tags, extraTags[i]);
-            }
-
-            return tags;
-        }
-
-        private static void AddTag(List<string> tags, string tag)
-        {
-            if (tags == null || string.IsNullOrWhiteSpace(tag)) return;
-            string normalized = TagForRatingName(tag.Trim()).ToLowerInvariant();
-            if (string.IsNullOrWhiteSpace(normalized)) return;
-
-            for (int i = 0; i < tags.Count; i++)
-            {
-                if (string.Equals(tags[i], normalized, StringComparison.OrdinalIgnoreCase))
-                    return;
-            }
-
-            tags.Add(normalized);
-        }
-
         private static bool HasTag(CameraPlacementReviewRecord record, string tag)
         {
             if (record == null || string.IsNullOrWhiteSpace(tag)) return false;
@@ -1142,27 +1050,10 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
-        private static void SaveLocalProfile()
-        {
-            try
-            {
-                string path = LocalProfilePath;
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(path, WriteProfile(_localProfile));
-                PublishProfileSizes();
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to save local camera review profile: {ex.Message}");
-            }
-        }
-
         /// <summary>
-        /// #591 — explicit mapping in place of JsonUtility, which drops every one
-        /// of these fields when FixPluginTypesSerialization is not active (the
-        /// shipped review pack loaded zero records on a real Thunderstore
-        /// profile). Field names and order match the previous output, so the
-        /// packs already on disk keep loading.
+        /// Explicit mapping in place of JsonUtility, which drops every one
+        /// of these fields when FixPluginTypesSerialization is not active.
+        /// Field names and order match the on-disk packs.
         /// </summary>
         private static CameraPlacementReviewProfile ReadProfile(string json)
         {
@@ -1225,77 +1116,6 @@ namespace Y4NGZCompany.Facility.Cameras
             return profile;
         }
 
-        private static string WriteProfile(CameraPlacementReviewProfile profile)
-        {
-            Core.Y4NGZJsonObject root = new Core.Y4NGZJsonObject();
-            root.SetInt("schemaVersion", profile?.schemaVersion ?? 1);
-            Core.Y4NGZJsonArray reviews = root.SetArray("reviews");
-            if (profile?.reviews == null) return Core.Y4NGZJson.Write(root);
-
-            for (int i = 0; i < profile.reviews.Count; i++)
-            {
-                CameraPlacementReviewRecord record = profile.reviews[i];
-                if (record == null) continue;
-
-                Core.Y4NGZJsonObject entry = reviews.AddObject();
-                entry.SetString("rating", record.rating);
-                entry.SetStringList("tags", record.tags);
-                entry.SetBool("objectivePlacementCandidate", record.objectivePlacementCandidate);
-                entry.SetBool("mainframePlacementCandidate", record.mainframePlacementCandidate);
-                entry.SetBool("companyStashPlacementCandidate", record.companyStashPlacementCandidate);
-                entry.SetFloat("tileObjectiveScore", record.tileObjectiveScore);
-                entry.SetFloat("doorwayVisibilityScore", record.doorwayVisibilityScore);
-                entry.SetFloat("roomFramingScore", record.roomFramingScore);
-                entry.SetString("aimProfile", record.aimProfile);
-                entry.SetString("reason", record.reason);
-                entry.SetString("timestampUtc", record.timestampUtc);
-                entry.SetString("flowName", record.flowName);
-                entry.SetString("dungeonName", record.dungeonName);
-                entry.SetString("dungeonFingerprint", record.dungeonFingerprint);
-                entry.SetString("tileName", record.tileName);
-                entry.SetVector3("tileBoundsSize", record.tileBoundsSize);
-                entry.SetInt("tileDoorwayCount", record.tileDoorwayCount);
-                entry.SetInt("cameraIndex", record.cameraIndex);
-                entry.SetString("displayLabel", record.displayLabel);
-                entry.SetString("mountMode", record.mountMode);
-                entry.SetString("placementSource", record.placementSource);
-                entry.SetString("surfaceKind", record.surfaceKind);
-                entry.SetInt("placementCornerId", record.placementCornerId);
-                entry.SetVector3("tileLocalPosition", record.tileLocalPosition);
-                entry.SetVector3("tileLocalEuler", record.tileLocalEuler);
-                entry.SetVector3("tileLocalSurfaceNormal", record.tileLocalSurfaceNormal);
-                entry.SetFloat("heightAboveFloor", record.heightAboveFloor);
-                entry.SetFloat("centerSightDistance", record.centerSightDistance);
-                entry.SetInt("frustumHits", record.frustumHits);
-                entry.SetInt("frustumVoids", record.frustumVoids);
-                entry.SetInt("frustumNearWall", record.frustumNearWall);
-                entry.SetString("forwardHitName", record.forwardHitName);
-                entry.SetInt("forwardHitLayer", record.forwardHitLayer);
-                entry.SetFloat("forwardHitDistance", record.forwardHitDistance);
-                entry.SetFloat("placementScore", record.placementScore);
-            }
-
-            return Core.Y4NGZJson.Write(root);
-        }
-
-        private static string ReasonForRating(CameraPlacementReviewRating rating)
-        {
-            switch (rating)
-            {
-                case CameraPlacementReviewRating.Perfect: return "replay this tile-local pose first";
-                case CameraPlacementReviewRating.TooLow: return "raise minimum mount height for this tile";
-                case CameraPlacementReviewRating.Floating: return "avoid unsupported fallback/source for this tile";
-                case CameraPlacementReviewRating.TooHigh: return "cap mount height for this tile";
-                case CameraPlacementReviewRating.BlockedView: return "penalize short center sight and blocked frustum";
-                case CameraPlacementReviewRating.LookingAtWall: return "reject near-wall forward view";
-                case CameraPlacementReviewRating.PoorCoverage: return "prefer wider doorway/room coverage";
-                case CameraPlacementReviewRating.SkyboxVisible: return "penalize void/skybox frustum leaks";
-                case CameraPlacementReviewRating.Duplicate: return "strengthen redundancy suppression";
-                case CameraPlacementReviewRating.ImportantRoom: return "mark this tile as important for camera coverage and mainframe/company stash placement";
-                default: return rating.ToString();
-            }
-        }
-
         private static float EstimateHeightAboveFloor(Vector3 position, Tile tile)
         {
             int mask = StartOfRound.Instance != null ? StartOfRound.Instance.collidersAndRoomMaskAndDefault : Physics.DefaultRaycastLayers;
@@ -1308,12 +1128,6 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (tile?.Placement == null) return world;
             return Quaternion.Inverse(tile.Placement.Rotation) * (world - tile.Placement.Position);
-        }
-
-        private static Vector3 WorldDirectionToTileLocal(Tile tile, Vector3 worldDirection)
-        {
-            if (tile?.Placement == null || worldDirection.sqrMagnitude < 1e-6f) return Vector3.zero;
-            return Quaternion.Inverse(tile.Placement.Rotation) * worldDirection.normalized;
         }
 
         private static Vector3 TileLocalToWorld(Tile tile, Vector3 local)
@@ -1338,28 +1152,6 @@ namespace Y4NGZCompany.Facility.Cameras
             {
             }
             return "unknown-flow";
-        }
-
-        private static string ResolveDungeonName()
-        {
-            Dungeon dungeon = RoundManager.Instance?.dungeonGenerator?.Generator?.CurrentDungeon;
-            return dungeon != null && !string.IsNullOrEmpty(dungeon.name) ? dungeon.name : "unknown-dungeon";
-        }
-
-        private static string BuildDungeonFingerprint()
-        {
-            Dungeon dungeon = RoundManager.Instance?.dungeonGenerator?.Generator?.CurrentDungeon;
-            if (dungeon?.AllTiles == null) return "tiles0";
-            int tileCount = 0;
-            int doorways = 0;
-            for (int i = 0; i < dungeon.AllTiles.Count; i++)
-            {
-                Tile tile = dungeon.AllTiles[i];
-                if (tile == null) continue;
-                tileCount++;
-                doorways += tile.UsedDoorways != null ? tile.UsedDoorways.Count : 0;
-            }
-            return $"tiles{tileCount}_doors{doorways}";
         }
 
         private static string PackProfilePath

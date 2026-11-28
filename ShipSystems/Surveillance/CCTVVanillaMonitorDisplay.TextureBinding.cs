@@ -7,13 +7,14 @@ using TMPro;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
         /// <summary>
-        /// #597 — latches the first time GeneralImprovements' replacement monitor wall
+        /// Latches the first time GeneralImprovements' replacement monitor wall
         /// resolved. GI destroys and rebuilds MonitorGroup on every
         /// <c>StartOfRound.Start</c> and again on client join with
         /// <c>SyncMonitorsFromOtherHost</c>; during that window <c>GetMonitorAtIndex</c>
@@ -75,11 +76,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #598 — the renderer + material slot the CCTV feed is actually painted on, for
-        /// consumers that need the surface the player SEES rather than the vanilla mesh
-        /// the feed historically lived on. Under GeneralImprovements' better monitors the
-        /// vanilla <c>Cube.001</c> is renderer- and collider-disabled, so any framing math
-        /// keyed on it measures a hidden mesh.
+        /// The renderer + material slot the CCTV feed is actually painted on, for
+        /// consumers that need the surface the player SEES rather than the vanilla mesh.
+        /// Under GeneralImprovements' better monitors the vanilla <c>Cube.001</c> is
+        /// renderer- and collider-disabled, so any framing math keyed on it measures a
+        /// hidden mesh.
         /// </summary>
         internal static bool TryGetBoundFeedScreen(
             out MeshRenderer renderer,
@@ -89,7 +90,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return TryGetVisibleScreen(_lowerLeftBinding, feed: true, out renderer, out materialIndex, out generalImprovementsScreen);
         }
 
-        /// <summary>#598 — as <see cref="TryGetBoundFeedScreen"/>, for the radar screen.</summary>
+        /// <summary>As <see cref="TryGetBoundFeedScreen"/>, for the radar screen.</summary>
         internal static bool TryGetBoundRadarScreen(
             out MeshRenderer renderer,
             out int materialIndex,
@@ -154,12 +155,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #600 — true while one of CCTV's bindings currently owns GeneralImprovements' map
+        /// True while one of CCTV's bindings currently owns GeneralImprovements' map
         /// screen (<c>BigMiddle/MScreen</c>). That surface is the one GI drives from
         /// <c>ManualCameraRendererPatch.SwitchScreenOn</c> via <c>Monitors.UpdateMapMaterial</c>,
-        /// so owning it changes two decisions: the red bezel button must be swallowed again
+        /// so owning it changes two decisions: the red bezel button must be swallowed
         /// (otherwise GI repaints our feed away on every press), and the vanilla map-screen
-        /// <c>ManualCameraRenderer.Update</c> must be suppressed again (we are painting the
+        /// <c>ManualCameraRenderer.Update</c> must be suppressed (we are painting the
         /// visible surface, so freezing vanilla's driver freezes nothing the player can see).
         /// </summary>
         internal static bool OwnsGeneralImprovementsMapScreen()
@@ -201,7 +202,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Lower-left MapScreenVideo pin failed: {ex.Message}");
+                if (LogGate.Once("LethalCCTV.Monitor.mapScreenVideoPin", LogScope.Round))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Lower-left MapScreenVideo pin failed; the vanilla map video can show over the CCTV feed this round; check the Debug log for the exception.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Lower-left MapScreenVideo pin exception: {ex}");
+                }
             }
         }
 
@@ -246,7 +251,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return false;
             }
 
-            int materialIndex = ResolveLowerLeftMonitorMaterialIndex(renderer);
+            int materialIndex = MonitorWallLookup.ResolveMapScreenSlot(renderer);
             if (materialIndex < 0)
                 return false;
 
@@ -316,54 +321,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         // Confident secondary screen slot on Cube.001: the non-map Unlit screen
         // material. A high score floor keeps this away from the HDRP/Lit bezel slot.
+        private static readonly Func<string, bool> IsCctvMaterialName =
+            name => name.IndexOf("_LethalCCTV_", StringComparison.Ordinal) >= 0;
+
         private static int ResolveCubeSecondaryScreenIndex(MeshRenderer renderer)
         {
             if (renderer == null)
                 return -1;
 
-            Material[] materials;
-            try { materials = renderer.sharedMaterials; }
-            catch { return -1; }
-
-            if (materials.Length < 3)
-                return -1;
-
+            // Raw slot: -1 when the map screen draws on another renderer, so slot 1 is not excluded.
             int mapIndex = StartOfRound.Instance?.mapScreen != null && StartOfRound.Instance.mapScreen.mesh == renderer
                 ? StartOfRound.Instance.mapScreen.materialIndex
                 : -1;
             int leftIndex = _lowerLeftBinding.Renderer == renderer ? _lowerLeftBinding.MaterialIndex : -1;
 
-            int bestIndex = -1;
-            int bestScore = 199;
-            for (int i = 0; i < materials.Length; i++)
-            {
-                if (i == mapIndex || i == leftIndex)
-                    continue;
-
-                Material material = materials[i];
-                if (material == null)
-                    continue;
-                if (material.name != null && material.name.IndexOf("_LethalCCTV_", StringComparison.Ordinal) >= 0)
-                    continue;
-
-                int score = 0;
-                string shaderName = material.shader != null ? material.shader.name : string.Empty;
-                string name = material.name ?? string.Empty;
-                if (shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) >= 0) score += 250;
-                if (name.IndexOf("ShipScreen", StringComparison.OrdinalIgnoreCase) >= 0) score += 180;
-                if (name.IndexOf("Map", StringComparison.OrdinalIgnoreCase) >= 0) score -= 120;
-                if (material.HasProperty("_UnlitColorMap")) score += 120;
-                if (material.mainTexture is RenderTexture) score += 70;
-                if (shaderName.IndexOf("HDRP/Lit", StringComparison.OrdinalIgnoreCase) >= 0) score -= 180;
-
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestIndex = i;
-                }
-            }
-
-            return bestIndex;
+            ReadOnlySpan<int> excluded = stackalloc int[] { mapIndex, leftIndex };
+            return MonitorWallLookup.ResolveSecondaryScreenSlot(
+                renderer,
+                excluded,
+                IsCctvMaterialName,
+                MonitorWallSlotScoring.SecondaryScreenScoreFloor);
         }
 
         private static void DumpMonitorDiagnosticsOnce()
@@ -374,7 +351,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                GameObject wall = GameObject.Find("Environment/HangarShip/ShipModels2b/MonitorWall");
+                GameObject wall = MonitorWallLookup.FindWallRoot();
                 SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] --- monitor diagnostics (one-shot) ---");
                 if (wall != null)
                 {
@@ -421,7 +398,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     }
                 }
 
-                ManualCameraRenderer[] mcrs = UnityEngine.Object.FindObjectsOfType<ManualCameraRenderer>();
+                ManualCameraRenderer[] mcrs = GetDriverSnapshot();
                 for (int i = 0; i < mcrs.Length; i++)
                 {
                     ManualCameraRenderer mcr = mcrs[i];
@@ -438,178 +415,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        private static MeshRenderer FindLegacyRightMonitorRenderer()
-        {
-            GameObject exact = GameObject.Find(LowerLeftMonitorPath);
-            MeshRenderer exactRenderer = exact != null ? exact.GetComponent<MeshRenderer>() : null;
-            if (exactRenderer != null)
-                return exactRenderer;
-
-            Transform monitor = StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
-                ? StartOfRound.Instance.elevatorTransform.Find("ShipModels2b/MonitorWall/Cube.001")
-                : null;
-            if (monitor != null)
-            {
-                MeshRenderer renderer = monitor.GetComponent<MeshRenderer>();
-                if (renderer != null)
-                    return renderer;
-            }
-
-            // Last resort: the MCR that paints the lower-right feed knows its own mesh.
-            // Only accept it when the mesh actually lives under MonitorWall — the
-            // hydraulic door monitor is driven by an MCR too and must stay vanilla.
-            StartOfRound sor = StartOfRound.Instance;
-            MeshRenderer fromInside = MonitorWallScreenOrNull(sor != null ? sor.insideCameraScreen : null);
-            if (fromInside != null)
-                return fromInside;
-            return MonitorWallScreenOrNull(sor != null ? sor.securityCameraScreen : null);
-        }
-
-        private static MeshRenderer MonitorWallScreenOrNull(ManualCameraRenderer driver)
-        {
-            MeshRenderer renderer = driver != null ? driver.mesh : null;
-            if (renderer == null)
-                return null;
-
-            MeshRenderer left = FindMonitorWallRenderer();
-            if (renderer == left)
-                return null;
-
-            string name = renderer.gameObject.name ?? string.Empty;
-            if (name.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                name.IndexOf("Door", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return null;
-            }
-
-            Transform parent = renderer.transform.parent;
-            return parent != null && parent.name == "MonitorWall" ? renderer : null;
-        }
-
         private static MeshRenderer FindMonitorWallRenderer()
         {
-            GameObject exact = GameObject.Find(LowerLeftMonitorPath);
-            MeshRenderer exactRenderer = exact != null ? exact.GetComponent<MeshRenderer>() : null;
-            if (exactRenderer != null)
-                return exactRenderer;
-
-            Transform monitor = StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
-                ? StartOfRound.Instance.elevatorTransform.Find("ShipModels2b/MonitorWall/Cube.001")
-                : null;
-            return monitor != null ? monitor.GetComponent<MeshRenderer>() : null;
-        }
-
-        private static int ResolveLowerLeftMonitorMaterialIndex(MeshRenderer renderer)
-        {
-            if (renderer == null)
-                return -1;
-
-            Material[] materials;
-            try { materials = renderer.sharedMaterials; }
-            catch { return -1; }
-
-            // materialIndex is a slot index into mapScreen.mesh's material array, so it is
-            // only meaningful for THIS renderer when this renderer is that mesh. The check
-            // used to be missing, which was harmless while mapScreen.mesh was always
-            // Cube.001 — GeneralImprovements repoints it at its own BigMiddle frame, whose
-            // material array has a single entry, and the vanilla index would then either
-            // pick the wrong slot or walk off the end (#597).
-            ManualCameraRenderer mapScreen = StartOfRound.Instance != null ? StartOfRound.Instance.mapScreen : null;
-            int mapIndex = mapScreen != null && mapScreen.mesh == renderer
-                ? mapScreen.materialIndex
-                : -1;
-
-            if (mapIndex >= 0 && mapIndex < materials.Length)
-                return mapIndex;
-
-            return FallbackLowerLeftMaterialIndex >= 0 && FallbackLowerLeftMaterialIndex < materials.Length
-                ? FallbackLowerLeftMaterialIndex
-                : -1;
-        }
-
-        private static int ResolveRightMonitorMaterialIndex(MeshRenderer renderer)
-        {
-            if (renderer == null)
-                return -1;
-
-            Material[] materials;
-            try { materials = renderer.sharedMaterials; }
-            catch { return -1; }
-
-            if (materials.Length == 0)
-                return -1;
-            if (materials.Length == 1)
-                return 0;
-
-            // The MCR painting this mesh knows the screen's material slot exactly
-            // only when this renderer is the primary mesh; mesh2 still uses the
-            // primary mesh materialIndex.
-            ManualCameraRenderer driver = FindDriverForRenderer(renderer);
-            if (driver != null && driver.mesh == renderer && driver.materialIndex >= 0 && driver.materialIndex < materials.Length)
-                return driver.materialIndex;
-
-            int mapIndex = StartOfRound.Instance?.mapScreen != null && StartOfRound.Instance.mapScreen.mesh == renderer
-                ? StartOfRound.Instance.mapScreen.materialIndex
-                : -1;
-
-            int bestIndex = -1;
-            int bestScore = int.MinValue;
-            for (int i = 0; i < materials.Length; i++)
-            {
-                if (i == mapIndex)
-                    continue;
-
-                Material material = materials[i];
-                if (material == null)
-                    continue;
-
-                int score = 0;
-                string shaderName = material.shader != null ? material.shader.name : string.Empty;
-                string name = material.name ?? string.Empty;
-                if (shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) >= 0) score += 250;
-                if (name.IndexOf("ShipScreen", StringComparison.OrdinalIgnoreCase) >= 0) score += 180;
-                if (name.IndexOf("Map", StringComparison.OrdinalIgnoreCase) >= 0) score -= 120;
-                if (material.HasProperty("_UnlitColorMap")) score += 120;
-                if (material.HasProperty("_BaseColorMap")) score += 60;
-                if (material.mainTexture is RenderTexture) score += 70;
-                if (shaderName.IndexOf("HDRP/Lit", StringComparison.OrdinalIgnoreCase) >= 0) score -= 180;
-
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestIndex = i;
-                }
-            }
-
-            return bestIndex;
-        }
-
-        private static ManualCameraRenderer FindDriverForRenderer(MeshRenderer renderer)
-        {
-            if (renderer == null)
-                return null;
-
-            ManualCameraRenderer[] cameras;
-            try { cameras = UnityEngine.Object.FindObjectsOfType<ManualCameraRenderer>(); }
-            catch { return null; }
-
-            // Prefer a primary-mesh match: materialIndex always refers to the
-            // primary mesh's slots, so a mesh2-only match may carry a wrong index.
-            for (int i = 0; i < cameras.Length; i++)
-            {
-                ManualCameraRenderer camera = cameras[i];
-                if (camera != null && camera.mesh == renderer)
-                    return camera;
-            }
-
-            for (int i = 0; i < cameras.Length; i++)
-            {
-                ManualCameraRenderer camera = cameras[i];
-                if (camera != null && camera.mesh2 == renderer)
-                    return camera;
-            }
-
-            return null;
+            MeshRenderer exact = MonitorWallLookup.FindScreenRenderer(MonitorWallScreen.Cube001);
+            return exact != null ? exact : MonitorWallLookup.FindScreenRendererUnderShip(MonitorWallScreen.Cube001);
         }
 
     }

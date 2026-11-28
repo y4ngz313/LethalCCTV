@@ -14,15 +14,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
-        /// <summary>2026-08-06 steady-cost gate: the fast reassert touches a dozen native
-        /// Unity properties every frame (VideoPlayer enabled/isPlaying, MCR + two camera
-        /// enabled flags, the suppressed-graphics loop with a transform.name marshal per
-        /// entry, three binding ReassertFast driver sweeps) and profiled as part of the
-        /// ~0.8ms/frame steady SurveillanceBootstrap.LateUpdate cost. Every vanilla code
-        /// path that can steal the wall is Harmony-patched (CCTVMonitorModePatches) and
-        /// calls back with force:true immediately after it runs, so the polled pass only
-        /// needs a 0.1s safety cadence — same shape as the existing 0.2s
-        /// FullSuppression/FastMaterialVerify intervals.</summary>
+        /// <summary>The fast reassert touches a dozen native Unity properties every frame
+        /// (VideoPlayer enabled/isPlaying, MCR + two camera enabled flags, the
+        /// suppressed-graphics loop with a transform.name marshal per entry, three binding
+        /// ReassertFast driver sweeps), so it is the costliest steady part of
+        /// SurveillanceBootstrap.LateUpdate. Every vanilla code path that can steal the wall
+        /// is Harmony-patched (CCTVMonitorModePatches) and calls back with force:true
+        /// immediately after it runs, so the polled pass only needs a 0.1s safety cadence —
+        /// same shape as the existing 0.2s FullSuppression/FastMaterialVerify intervals.</summary>
         private const float FastReassertIntervalSeconds = 0.1f;
         private static float _nextFastReassertAt;
         private static bool _stoodDownForQuotaPresentation;
@@ -40,8 +39,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// True while ShipSystems' quota ceremony is allowed to hold this exact
         /// slot: the material in it is the ceremony's clone AND the presentation
         /// scope is open. The ceremony paints the interior-camera monitor's slot
-        /// for the scope's length and suspends its producer itself
-        /// (y4ngz313/Y4NGZCompany#564); every CCTV reassert path — the 0.1s fast
+        /// for the scope's length and suspends its producer itself; every CCTV reassert path — the 0.1s fast
         /// pass, the 1s Reassert, the 1s bind maintenance, and the event-driven
         /// post-vanilla-writer hook — funnels its material write through the
         /// ScreenBinding, so this per-slot check stands down exactly the slot the
@@ -55,9 +53,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (material == null)
                 return false;
 
-            string name;
-            try { name = material.name; }
-            catch { return false; }
+            string name = material.name;
             if (name == null || name.IndexOf(CeremonyCloneMarker, StringComparison.Ordinal) < 0)
                 return false;
 
@@ -164,7 +160,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #597 — one probe per frame for "GeneralImprovements' replacement monitor wall is
+        /// One probe per frame for "GeneralImprovements' replacement monitor wall is
         /// live". Every ownership path below asks this, several of them on the 0.1s fast
         /// reassert cadence, and the answer cannot change within a frame.
         /// </summary>
@@ -194,16 +190,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // The blanket mapScreen rule exists because on the vanilla wall the map screen
             // renderer IS the lower-left monitor CCTV paints.
             //
-            // #597 scoped it off under GeneralImprovements, because GI repoints
-            // mapScreen.mesh at its own BigMiddle frame and drives the visible MScreen
-            // surface from it — and back then CCTV lived on separate GI screens, so skipping
-            // vanilla's Update would have frozen a screen we did not own.
-            //
-            // #600 makes the map screen the DEFAULT CCTV feed target under GI, so the
-            // original reasoning applies again whenever we actually own it: we are painting
-            // that visible surface, and vanilla's map Update has nothing left to contribute.
-            // When we do not own it, keep falling through to the driver-identity check, which
-            // matches only the drivers this binding actually displaced.
+            // Under GeneralImprovements, GI repoints mapScreen.mesh at its own BigMiddle frame
+            // and drives the visible MScreen surface from it. Whenever we own that surface we
+            // are painting it, and vanilla's map Update has nothing left to contribute. When we
+            // do not own it, skipping vanilla's Update would freeze a screen we do not paint,
+            // so fall through to the driver-identity check, which matches only the drivers
+            // this binding actually displaced.
             if (sor != null && renderer == sor.mapScreen &&
                 (!IsGeneralImprovementsMonitorWallActive() || OwnsGeneralImprovementsMapScreen()))
             {
@@ -237,7 +229,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static bool IsCctvModeActive => _cctvModeActive;
 
         /// <summary>
-        /// #776. True when one of CCTV's screen bindings currently owns
+        /// True when one of CCTV's screen bindings currently owns
         /// <paramref name="renderer"/>'s material slot <paramref name="materialIndex"/>.
         /// OpenBodyCamsCompat asks before it "restores" OBC's original material into a
         /// slot, because under GeneralImprovements OBC's default screen is the same big
@@ -277,7 +269,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             string right = _rightRenderTexture != null ? $"{_rightRenderTexture.width}x{_rightRenderTexture.height}" : "<null>";
             return $"monitor compositor: active={_cctvModeActive} focusedPassiveInterval={FocusedCompositorPassiveIntervalSeconds:F3}s " +
                    $"focusedBurstInterval={FocusedCompositorInteractiveIntervalSeconds:F3}s " +
-                   $"visibleInterval={VisibleAmbientCompositorIntervalSeconds:F3}s hiddenInterval={HiddenAmbientCompositorIntervalSeconds:F3}s " +
+                   $"visibleInterval={VisibleAmbientCompositorIntervalSeconds:F3}s " +
                    $"rightFocusInterval={RightFocusedCompositorIntervalSeconds:F3}s rightIdleFocusInterval={RightFocusedIdleCompositorIntervalSeconds:F3}s " +
                    $"scale={MonitorRenderScale}x " +
                    $"leftRT={left} rightRT={right} " +
@@ -304,6 +296,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             else
             {
+                DropDriverRediscoveryBatch();
                 TickCctvTargetOutlines(active: false);
                 SetActive(false);
                 CCTVShipSystemsBridge.EndExternalMonitorTakeover();
@@ -323,6 +316,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!CCTVTerminalUnlockable.IsPurchased() || !_cctvModeActive || QuadMonitor.QuadRTs == null)
                 return;
 
+            EnsureDriverDiscoveryRound();
+            DropDriverRediscoveryBatch();
             EnsureRenderRig();
             if (_leftRenderTexture == null || _rightRenderTexture == null)
                 return;
@@ -351,19 +346,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (renderNow)
             {
-                // #1219 G4: queued, not rendered here. Both dirty flags are set, so the
-                // scheduler serves them on its capped bypass within the next frames and
-                // the render callbacks clear the flags.
+                // Queued, not rendered here. Both dirty flags are set, so the scheduler
+                // serves them on its capped bypass within the next frames (unfocused, they wait
+                // for the unfocused floor) and the render callbacks clear the flags.
                 _scheduledMonitorVisible = true;
                 _scheduledAllowRadarWork = true;
                 _rightCompositorDirty = true;
                 CctvRenderScheduler.Request(
                     CctvRenderClient.LeftCompositor,
-                    ResolveCompositorInterval(monitorVisible: true),
+                    ResolveCompositorInterval(),
                     bypassCadence: true);
                 CctvRenderScheduler.Request(
                     CctvRenderClient.RightCompositor,
-                    ResolveRightCompositorInterval(monitorVisible: true),
+                    ResolveRightCompositorInterval(),
                     bypassCadence: true);
             }
         }
@@ -371,8 +366,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void NotifyActiveFeedChanged()
         {
             // The visible station is the physical lower-left compositor. Feed
-            // selection must invalidate that live path immediately; the legacy
-            // MonitorFocus overlay is deliberately inactive in physical focus.
+            // selection must invalidate that live path immediately.
             SyncSlotTextures();
             RefreshLeftCameraLabel(Time.unscaledTime, monitorVisible: true);
             _compositorDirty = true;
@@ -384,7 +378,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_slotImages == null || slot < 0 || slot >= _slotImages.Length || _slotImages[slot] == null)
                 return;
 
-            // Facility slot 0 may continue baking while a bodycam/turret owns the
+            // Facility slot 0 may continue baking while a bodycam owns the
             // visible feed. Do not let that background notification replace the
             // selected source in the physical compositor.
             Texture visibleTexture = slot == 0 && !MonitorFocus.IsFacilityFeedActive
@@ -400,6 +394,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void Shutdown()
         {
             CancelCompositorRenders();
+            ClearRightHeatStripRefs();
             TickCctvTargetOutlines(active: false);
             if (_machineVisionFontMaterial != null) UnityEngine.Object.Destroy(_machineVisionFontMaterial);
             _machineVisionFontMaterial = null;
@@ -409,8 +404,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lowerRightAuxBinding.Restore();
             _lowerRightBinding.Restore();
             _lowerLeftBinding.Restore();
+            ResetDriverDiscovery();
+            _driverSnapshotRound = null;
             CCTVShipSystemsBridge.EndExternalMonitorTakeover();
 
+            // Colour only: the dimmed flag belongs to MonitorFocus, so a rebuild while the panel is
+            // still HUD-hosted re-applies the tint through RightScreenUi.
+            if (_lowerLeftImage != null)
+                _lowerLeftImage.color = Color.white;
             if (_lowerLeftRoot != null)
                 UnityEngine.Object.Destroy(_lowerLeftRoot);
             if (_rigRoot != null)
@@ -425,7 +426,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _slotImages = null;
             _rightRadarImage = null;
             _rightRadarLabel = null;
-            _rightRadarLegend = null;
             _lowerLeftRoot = null;
             _lowerLeftImage = null;
             _leftCameraLabel = null;
@@ -470,6 +470,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextBindMaintenanceSuppressionReportAt = 0f;
             _bindMaintenanceGateLogged = false;
             _bindMaintenanceResumeLogged = false;
+            _vanillaCameraGuardStartLogged = false;
             _powerBlanked = false;
             _diagnosticsDumped = false;
             _generalImprovementsWallSeen = false;
@@ -501,6 +502,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ShutdownRenderRigOnly()
         {
+            ClearRightHeatStripRefs();
             if (_rigRoot != null)
                 UnityEngine.Object.Destroy(_rigRoot);
             ReleaseRenderTexture(ref _leftRenderTexture);
@@ -511,7 +513,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _slotImages = null;
             _rightRadarImage = null;
             _rightRadarLabel = null;
-            _rightRadarLegend = null;
             _leftReticleRoot = null;
             _leftTerminalOverlayRoot = null;
             ClearLeftScreenFurnitureRefs();
@@ -581,11 +582,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Manually driven (enabled = false, rendered by CctvRenderScheduler through
             // Camera.Render()). Under HDRP a camera without HDAdditionalCameraData cannot
             // resolve into its assigned RenderTexture and instead stomps the backbuffer with
-            // its clear color. Mirrors ShipTurretController.Core.cs's manual-camera pattern.
+            // its clear color.
             HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
             hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
             hdrp.backgroundColorHDR = camera.backgroundColor;
-            // #1219 G4: the compositor draws one world-space UI canvas; the Core profile
+            // The compositor draws one world-space UI canvas; the Core profile
             // strips the post, lighting and custom-pass work HDRP would otherwise run for it.
             // The profile's registry entry dies with the camera, so teardown needs no release.
             CameraRenderProfile.ApplyProfile(camera, CameraRenderRole.UiCompositor);
@@ -645,16 +646,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         internal static void InvalidateMachineVisionUi() => _compositorDirty = true;
-
-        internal static Vector2 GetLowerLeftOverlayDockPosition()
-        {
-            return Vector2.zero;
-        }
-
-        internal static Vector2 GetLowerLeftOverlayDockSize()
-        {
-            return new Vector2(960f, 520f);
-        }
 
         internal static bool TryGetCctvPaneGeometry(out Vector2 center, out Vector2 size)
         {

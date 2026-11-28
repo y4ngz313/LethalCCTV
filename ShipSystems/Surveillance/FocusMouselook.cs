@@ -12,13 +12,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     // so sensitivity/flip/invert honor the player's settings automatically.
     // PlayerControllerB.disableLookInput gates the PLAYER's consumption of
     // that action, not the action's input pipeline, so the read here still
-    // produces deltas while disableLookInput=true. VERIFY-ON-FIRST-RUN per
-    // PLAN: if pans are dead in-game, fall back to Mouse.current.delta.
+    // produces deltas while disableLookInput=true. If the action cannot be
+    // resolved, mouselook is inert (see ResolveLookAction).
     //
     // Also owns the once-per-LateUpdate isPlayerDead poll that closes the
     // death-while-focused stuck-look bug. The check runs BEFORE the
     // empty-slot guard so a death coinciding with an unbound active slot
-    // still force-exits — explicit ordering per PLAN T5 confirmation.
+    // still force-exits.
     internal static class FocusMouselook
     {
         private const string LOOK_ACTION_NAME = "Look";
@@ -44,11 +44,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             // 1. Focus guard. Outside focus, nothing in this method should run.
             if (!MonitorFocus.IsFocused) return;
-            if (MonitorFocus.IsReviewMenuOpen) return;
-            if (MonitorFocus.IsStationEditMenuOpen && !MonitorFocus.IsStationEditThirdPersonDebugActive) return;
-            if (Y4NGZPlayerAnimationBridge.IsFirstPersonHandEditModeActive) return;
-            if (MonitorFocus.HackingOverlay != null && MonitorFocus.HackingOverlay.IsOpen) return;
-            if (MonitorFocus.MainframeOverlay != null && MonitorFocus.MainframeOverlay.IsOpen) return;
 
             // 2. Death check — BEFORE the empty-slot return so a death that
             //    coincides with an unbound active slot still force-exits.
@@ -72,29 +67,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             if (CctvDeviceCommandLine.ConsumesInput) return;
 
-            // F1/F2 station viewpoint tuning uses WASD/arrows and mouse hand motion.
-            // While that editor is active, the active CCTV camera must stay still so
-            // the user can tune the viewpoint without also steering the feed.
-            if (CCTVOperatorStation.IsDebugPlacementActive) return;
-
-            if (MonitorFocus.IsStationThirdPersonDebugViewActive)
-            {
-                if (TryReadLookDelta(out Vector2 orbitDelta))
-                {
-                    MonitorFocus.ApplyStationThirdPersonOrbitDelta(orbitDelta);
-                    MonitorFocus.NotifyCameraRotated(orbitDelta.magnitude);
-                }
-                return;
-            }
-
             if (!MonitorFocus.IsStationCameraControlActive) return;
-
-            if (MonitorFocus.IsTurretPageActive)
-            {
-                if (TryReadRawLook(out Vector2 turretRaw))
-                    ShipTurretController.ApplyLookDelta(turretRaw);
-                return;
-            }
 
             // 3. Only facility feeds accept mounted-camera mouselook.
             if (MonitorFocus.IsBodycamFeedActive) return;
@@ -110,13 +83,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             //    not yet resolved, in case the action asset was not ready
             //    at plugin Awake.
             if (!TryReadLookDelta(out Vector2 d)) return;
-            // Zero-delta early-return — skips the offset update and the
-            // ApplyOffsets transform write on idle frames. ASSUMES this is
-            // the sole writer of CCTVCamera.transform.localRotation after
-            // spawn (verified: spawner writes once, then never touches it).
-            // If a future feature adds a competing writer, drop this guard
-            // so ApplyOffsets re-asserts our state every frame.
-            
+            // An idle frame (delta inside the deadzone) returns above, which skips the offset
+            // update and the ApplyOffsets transform write. This ASSUMES this is the sole
+            // writer of CCTVCamera.transform.localRotation after spawn: the spawner writes it
+            // once. A competing writer would need this guard dropped so ApplyOffsets
+            // re-asserts our state every frame.
 
             // 5. Apply vanilla sensitivity + the per-client multiplier. The
             //    0.008f constant + lookSensitivity scaling matches
@@ -134,9 +105,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             holder.PitchOffsetDeg -= d.y;
 
             holder.YawOffsetDeg += d.x;
-            // Every spawned camera is a mounted interior camera, so the yaw arc
-            // is always clamped to the mount (the free-spin branch only ever
-            // applied to the deleted exterior page).
+            // The yaw arc is always clamped to the mount: every spawned camera is a
+            // mounted interior camera.
             float yawClamp = SurveillanceBootstrap.Config.YawClampDeg;
             holder.YawOffsetDeg = Mathf.Clamp(holder.YawOffsetDeg, -yawClamp, +yawClamp);
 

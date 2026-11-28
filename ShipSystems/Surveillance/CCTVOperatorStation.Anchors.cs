@@ -59,7 +59,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Failure backoff: the uncached resolve below walks every mesh index
             // (mesh.vertices allocates the full vertex array each call) and the
             // periodic anchor-aim caller fires every 0.5s, so a persistently
-            // failing resolve re-paid the 8-18ms scan plus GC pressure on every
+            // failing resolve would pay the 8-18ms scan plus GC pressure on every
             // tick. The monitor is static ship geometry; retrying every few
             // seconds is indistinguishable. A successful resolve caches and
             // never comes back through here.
@@ -84,7 +84,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #598 — the cached radar center is pinned to one renderer. GI rebuilding its
+        /// The cached radar center is pinned to one renderer. GI rebuilding its
         /// MonitorGroup destroys that renderer (caught by the null check), but a config
         /// change or a re-pick that lands the radar on a DIFFERENT, still-live GI screen
         /// would otherwise keep aiming at the old one. Only a live GI binding is compared;
@@ -110,14 +110,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Prefer the lit screen submesh, for the same reason
             // TryResolveMainMonitorScreenFrame does: renderer.bounds is the
             // whole-mesh world AABB, and on the shared multi-screen wall mesh
-            // its center is not on any one screen. Aiming the radar glance at
-            // that center put the viewpoint 152 degrees off the CCTV view in
-            // the 2026-07-31 run, which is what made the F1 radar editor
-            // unusable. The whole-renderer center stays as a last resort;
+            // its center is not on any one screen, so aiming the radar glance at
+            // that center would put the viewpoint far off the CCTV view. The
+            // whole-renderer center stays as a last resort;
             // AimRadarAnchorFromFocusDefault cone-checks whatever comes back.
             // A GeneralImprovements screen is its own single-material mesh, so there
             // the whole-mesh bounds are the screen and TryResolveScreenFaceBounds
-            // takes that path directly (#598).
+            // takes that path directly.
             if (TryResolveScreenFaceBounds(renderer, materialIndex, generalImprovementsScreen, out Bounds screenBounds))
             {
                 center = screenBounds.center;
@@ -140,24 +139,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (renderer == null)
                 return -1;
 
-            try
-            {
-                StartOfRound sor = StartOfRound.Instance;
-                if (sor == null)
-                    return -1;
+            StartOfRound sor = StartOfRound.Instance;
+            if (sor == null)
+                return -1;
 
-                int materialCount = renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0;
-                ManualCameraRenderer[] drivers = { sor.insideCameraScreen, sor.securityCameraScreen };
-                for (int i = 0; i < drivers.Length; i++)
-                {
-                    ManualCameraRenderer driver = drivers[i];
-                    if (driver == null || driver.mesh != renderer)
-                        continue;
-                    if (driver.materialIndex >= 0 && driver.materialIndex < materialCount)
-                        return driver.materialIndex;
-                }
+            int materialCount = renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0;
+            ManualCameraRenderer[] drivers = { sor.insideCameraScreen, sor.securityCameraScreen };
+            for (int i = 0; i < drivers.Length; i++)
+            {
+                ManualCameraRenderer driver = drivers[i];
+                if (driver == null || driver.mesh != renderer)
+                    continue;
+                if (driver.materialIndex >= 0 && driver.materialIndex < materialCount)
+                    return driver.materialIndex;
             }
-            catch { }
 
             return -1;
         }
@@ -188,7 +183,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             pose.transform.localRotation = Quaternion.Euler(OperatorPoseLocalEuler);
             _operatorPoseAnchor = pose.transform;
 
-            EnsureNoteAnchor();
+            CreateNoteAnchor();
 
             // Fresh anchors start from the code-authored station pose. Runtime
             // focus deliberately avoids local profile overrides for these anchors.
@@ -196,36 +191,38 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #582 — idempotent spawn pose for the CCTV sticky note, as a child of the
+        /// Idempotent spawn pose for the CCTV sticky note, as a child of the
         /// station root. It lives on the root rather than on the note itself because
-        /// the placement editor moves its target transform directly and
-        /// GrabbableObject.Update re-pins a settled prop every frame; an editor
-        /// driving the live note would simply fight vanilla. The root is re-derived
+        /// GrabbableObject.Update re-pins a settled prop every frame; a pose written
+        /// to the live note would simply fight vanilla. The root is re-derived
         /// from the monitor wall on every station spawn and parented to the
         /// elevator, so an authored anchor pose survives ship movement and reload.
-        /// Returns null until the station root exists.
+        /// Returns null until the station is published; the staged build's anchors
+        /// stage creates it on the unpublished root through CreateNoteAnchor.
         /// </summary>
         internal static Transform EnsureNoteAnchor()
+        {
+            return IsReady ? CreateNoteAnchor() : null;
+        }
+
+        private static Transform CreateNoteAnchor()
         {
             if (_root == null)
                 return null;
 
             if (_noteAnchor == null)
             {
+                long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                 GameObject note = new GameObject("CCTVStationNoteAnchor");
                 note.transform.SetParent(_root.transform, worldPositionStays: false);
                 _noteAnchor = note.transform;
                 ApplyNotePlacement(_noteAnchor);
+                RecordEnsureStep("CCTVOperatorStation.Ensure.CreateAnchors.NoteAnchor", startedAt);
             }
 
             return _noteAnchor;
         }
 
-        // Focus anchor placement relative to the resolved screen center: distance
-        // back from the screen along the wall normal, height below the screen center
-        // (so the camera looks slightly up and keeps desk/joystick in frame), and
-        // the aim point dropped slightly below center so the monitor sits a touch
-        // above frame center.
         private static bool _focusAnchorAimApplied;
         private static bool _radarAimRejectionLogged;
         private static MeshRenderer _radarScreenRenderer;
@@ -240,9 +237,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // is not the lower-right monitor at all.
         private const float RadarAimMaxAngleFromFocusDeg = 60f;
 
-        // The station placement editor and local placement profile own the focus
-        // anchor. Do not auto-recenter it from monitor bounds here; that overrides
-        // the authored/operator-tuned view and moves the player camera off target.
+        // The code-authored pose owns the focus anchor. Do not auto-recenter
+        // it from monitor bounds here; that overrides the authored view and moves
+        // the player camera off target.
         internal static void EnsureFocusAnchorAimed(bool force = false)
         {
             if (_root == null || _focusViewAnchor == null)
@@ -267,36 +264,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (_radarViewAnchor == null || _focusViewAnchor == null)
                 return;
-            if (IsEditingDebugPlacement("radar"))
-                return;
-            if (HasSavedPlacement("radar"))
-                return;
             if (!force && !_focusAnchorAimApplied)
                 return;
 
             AimRadarAnchorFromFocusDefault();
         }
 
-        // Place AND aim the default focus anchor from the lower-left (main CCTV)
-        // monitor's actual screen center, so the final viewport derives from the
-        // monitor itself — never from where the player stood when pressing E, and
-        // never from the desk-relative hand-tuned spot (which sat right of the
-        // screen). Only high-confidence center sources are used — the mapScreen
-        // submesh bounds or the screenLevelDescription rect; whole-renderer bounds
-        // span several monitors and historically pulled the view into the center
-        // divider. A user-saved focus placement always wins.
+        // Aim the radar anchor from the focus anchor: it takes the focus position
+        // and the authored offset rotation, then looks at the lower-right
+        // monitor's resolved screen center when that center is within
+        // RadarAimMaxAngleFromFocusDeg of the CCTV view.
         private static void AimRadarAnchorFromFocusDefault()
         {
-            if (_radarViewAnchor == null || _focusViewAnchor == null || HasSavedPlacement("radar"))
-                return;
-            if (IsEditingDebugPlacement("radar"))
+            if (_radarViewAnchor == null || _focusViewAnchor == null)
                 return;
 
             _radarViewAnchor.position = _focusViewAnchor.position;
             _radarViewAnchor.localScale = Vector3.one;
 
             // Authored offset first, so a rejected look-at still leaves a
-            // usable pose behind for the F1 editor to start from.
+            // usable pose behind.
             _radarViewAnchor.rotation = _focusViewAnchor.rotation * Quaternion.Euler(
                 RadarFocusLocalEuler.x - FocusLocalEuler.x,
                 RadarFocusLocalEuler.y - FocusLocalEuler.y,
@@ -327,8 +314,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // The radar monitor sits just off the main screen; the authored
             // design intent is a 28-degree glance. A resolved center that
             // demands a much bigger turn is not the lower-right monitor, and
-            // silently adopting it is what produced a viewpoint facing behind
-            // the operator. Keep the authored offset in that case.
+            // silently adopting it would turn the viewpoint to face behind the
+            // operator. Keep the authored offset in that case.
             float angleFromFocus = Vector3.Angle(focusForward.normalized, toRadar);
             if (angleFromFocus > RadarAimMaxAngleFromFocusDeg)
             {
@@ -409,8 +396,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             // The screenLevelDescription rect lives on the vanilla map-screen canvas, which
-            // GI hides along with the mesh behind it (#598). Under better monitors it is no
-            // more visible than Cube.001, so it is not a fallback — declining is.
+            // GI hides along with the mesh behind it. Under better monitors it is no
+            // more visible than Cube.001, so it is not a fallback: declining is.
             if (IsGeneralImprovementsWallVisible())
                 return false;
 
@@ -540,11 +527,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #598 — the main (CCTV feed) screen surface the player actually sees, plus the
+        /// The main (CCTV feed) screen surface the player actually sees, plus the
         /// material slot on it. Under GeneralImprovements' better monitors the display
         /// layer's bound GI screen is authoritative and the vanilla <c>Cube.001</c> is
         /// renderer- and collider-disabled; measuring it would frame a hidden mesh. With GI
-        /// absent (or better monitors off) this is exactly the pre-#598 vanilla resolve.
+        /// absent (or better monitors off) this is the plain vanilla resolve.
         /// </summary>
         private static bool TryResolveMainMonitorSurface(
             out MeshRenderer renderer,
@@ -579,7 +566,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return true;
         }
 
-        /// <summary>#598 — as <see cref="TryResolveMainMonitorSurface"/>, for the radar screen.</summary>
+        /// <summary>As <see cref="TryResolveMainMonitorSurface"/>, for the radar screen.</summary>
         private static bool TryResolveRadarMonitorSurface(
             out MeshRenderer renderer,
             out int materialIndex,
@@ -642,9 +629,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (renderer == null)
                 return false;
 
-            int slotCount;
-            try { slotCount = renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0; }
-            catch { slotCount = 0; }
+            int slotCount = renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0;
 
             if (slotCount > 1 &&
                 materialIndex >= 0 &&
@@ -661,11 +646,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return bounds.size.sqrMagnitude > 1e-6f;
         }
 
-        // #716 C5. EnsureFocusAnchorAimed runs every 5s and each pass re-ran the scene-wide
-        // GameObject.Find path walks below plus a FindObjectOfType<ShipTeleporter>, measured
-        // at 3.31ms on a zero-camera pass. All four targets are static ship geometry, so the
-        // resolved references are cached and only re-derived when the cache goes Unity-null
-        // (scene reload / ship rebuild).
+        // EnsureFocusAnchorAimed runs every 5s, and an uncached pass would re-run the
+        // scene-wide GameObject.Find path walks below plus a FindObjectOfType<ShipTeleporter>.
+        // All four targets are static ship geometry, so the resolved references are
+        // cached and only re-derived when the cache goes Unity-null (scene reload / ship
+        // rebuild).
         private static MeshRenderer _cachedLowerLeftMonitorRenderer;
         private static MeshRenderer _cachedLowerRightMonitorRenderer;
         private static ShipTeleporter _cachedShipTeleporter;
@@ -681,22 +666,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static MeshRenderer ResolveLowerLeftMonitorRendererUncached()
         {
-            try
-            {
-                Transform monitor = StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
-                    ? StartOfRound.Instance.elevatorTransform.Find("ShipModels2b/MonitorWall/Cube.001")
-                    : null;
-                if (monitor != null)
-                {
-                    MeshRenderer renderer = monitor.GetComponent<MeshRenderer>();
-                    if (renderer != null)
-                        return renderer;
-                }
-            }
-            catch { }
-
-            GameObject cube = GameObject.Find("Environment/HangarShip/ShipModels2b/MonitorWall/Cube.001");
-            return cube != null ? cube.GetComponent<MeshRenderer>() : null;
+            MeshRenderer renderer = MonitorWallLookup.FindScreenRendererUnderShip(MonitorWallScreen.Cube001);
+            return renderer != null ? renderer : MonitorWallLookup.FindScreenRenderer(MonitorWallScreen.Cube001);
         }
 
         private static MeshRenderer TryResolveLowerRightMonitorRenderer()
@@ -709,20 +680,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static MeshRenderer ResolveLowerRightMonitorRendererUncached()
         {
-            GameObject exact = GameObject.Find(LowerRightMonitorPath);
-            MeshRenderer exactRenderer = exact != null ? exact.GetComponent<MeshRenderer>() : null;
-            if (exactRenderer != null)
-                return exactRenderer;
+            MeshRenderer renderer = MonitorWallLookup.FindScreenRenderer(MonitorWallScreen.SingleScreen);
+            if (renderer != null)
+                return renderer;
 
-            Transform monitor = StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
-                ? StartOfRound.Instance.elevatorTransform.Find("ShipModels2b/MonitorWall/SingleScreen")
-                : null;
-            if (monitor != null)
-            {
-                MeshRenderer renderer = monitor.GetComponent<MeshRenderer>();
-                if (renderer != null)
-                    return renderer;
-            }
+            renderer = MonitorWallLookup.FindScreenRendererUnderShip(MonitorWallScreen.SingleScreen);
+            if (renderer != null)
+                return renderer;
 
             StartOfRound sor = StartOfRound.Instance;
             MeshRenderer fromInside = MonitorWallScreenOrNull(sor != null ? sor.insideCameraScreen : null);
@@ -746,56 +710,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 name.IndexOf("Door", StringComparison.OrdinalIgnoreCase) >= 0)
                 return null;
 
-            // Descendant, not direct child (#598): the vanilla screens hang straight off
+            // Descendant, not direct child: the vanilla screens hang straight off
             // MonitorWall, but GeneralImprovements' live screens sit at
             // MonitorWall/MonitorGroup(Clone)/Monitors/<group>/<screen>, and an exact
-            // parent-name test rejected every one of them. The hydraulic-door monitor,
+            // parent-name test would reject every one of them. The hydraulic-door monitor,
             // which this guard exists to exclude, is outside MonitorWall entirely.
-            return IsUnderMonitorWall(renderer.transform) ? renderer : null;
+            return MonitorWallLookup.IsUnderMonitorWall(renderer.transform, includeSelf: false, StringComparison.Ordinal)
+                ? renderer
+                : null;
         }
 
-        private static bool IsUnderMonitorWall(Transform transform)
-        {
-            for (Transform current = transform != null ? transform.parent : null;
-                 current != null;
-                 current = current.parent)
-            {
-                if (string.Equals(current.name, "MonitorWall", StringComparison.Ordinal))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static int ResolveLowerLeftMonitorMaterialIndex(MeshRenderer renderer)
-        {
-            int materialCount;
-            try { materialCount = renderer != null && renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0; }
-            catch { materialCount = 0; }
-
-            try
-            {
-                // mapScreen.materialIndex is a slot on mapScreen.mesh, so it only means
-                // anything for THIS renderer when this renderer IS that mesh.
-                // GeneralImprovements repoints mapScreen at its own single-material
-                // BigMiddle frame, where the vanilla index is both wrong and out of
-                // range (#598).
-                StartOfRound sor = StartOfRound.Instance;
-                ManualCameraRenderer mapScreen = sor != null ? sor.mapScreen : null;
-                if (mapScreen != null &&
-                    mapScreen.mesh == renderer &&
-                    mapScreen.materialIndex >= 0 &&
-                    mapScreen.materialIndex < materialCount)
-                {
-                    return mapScreen.materialIndex;
-                }
-            }
-            catch { }
-
-            // Vanilla Cube.001 screen slot. Declining beats indexing off the end of a
-            // mesh this constant was never measured against.
-            return materialCount > 1 ? 1 : -1;
-        }
+        private static int ResolveLowerLeftMonitorMaterialIndex(MeshRenderer renderer) =>
+            MonitorWallLookup.ResolveMapScreenSlot(renderer);
 
         private static bool TryResolveRendererSubmeshBounds(MeshRenderer renderer, int materialIndex, out Bounds bounds)
         {
@@ -810,15 +736,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!mesh.isReadable)
                 return false;
 
-            int[] indices;
-            try
-            {
-                indices = mesh.GetIndices(materialIndex);
-            }
-            catch
-            {
-                return false;
-            }
+            int[] indices = mesh.GetIndices(materialIndex);
 
             Vector3[] vertices = mesh.vertices;
             if (indices == null || indices.Length == 0 || vertices == null || vertices.Length == 0)
@@ -886,11 +804,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 // Anchor on the PROFIT rect, not the deadline rect: monitor-styling
                 // mods (Contracted) collapse the deadline rect onto the profit rect,
-                // and every authored station placement was tuned against the root
-                // that collapsed layout produced. Anchoring on profit yields that
-                // same root under both the collapsed and the pure-vanilla layout
-                // (vanilla's real 0.75m slot delta otherwise shifted the whole
-                // station 0.75m sideways on fresh installs, #569).
+                // and the station pose constants are tuned against the root that
+                // collapsed layout produces. Anchoring on profit yields that same
+                // root under both the collapsed and the pure-vanilla layout.
                 Vector3 monitorTarget = profitRect.position + slotDelta * StationSlotOffsetFromDeadline;
                 Vector3 inward = ResolveInteriorDirection(ship, monitorTarget, deadlineRect.forward);
                 Vector3 towardMonitor = -inward;
@@ -937,18 +853,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             normal.Normalize();
 
             Vector3 interiorReference = ship.position;
-            try
-            {
-                if (_cachedShipTeleporter == null)
-                    _cachedShipTeleporter = UnityEngine.Object.FindObjectOfType<ShipTeleporter>();
-                ShipTeleporter teleporter = _cachedShipTeleporter;
-                if (teleporter != null)
-                    interiorReference = teleporter.transform.position;
-            }
-            catch
-            {
-                interiorReference = ship.position;
-            }
+            if (_cachedShipTeleporter == null)
+                _cachedShipTeleporter = UnityEngine.Object.FindObjectOfType<ShipTeleporter>();
+            ShipTeleporter teleporter = _cachedShipTeleporter;
+            if (teleporter != null)
+                interiorReference = teleporter.transform.position;
 
             Vector3 toInterior = interiorReference - monitorTarget;
             toInterior.y = 0f;

@@ -29,7 +29,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (camera?.Cam == null || camera.IsSecurityBroken || !MonitorFocus.IsStationCameraControlActive) return false;
             TerminalAccessibleObject target = CctvDeviceCommands.Hover(camera.Cam);
             if (!CctvDeviceCommands.TryDescribe(target, out string label)) return false;
-            if (!CCTVShipSystemsBridge.CanUseRemoteOperations(out string reason)) { ShowStatus(reason); return true; }
             if (Keyboard.current == null) { ShowStatus("KEYBOARD UNAVAILABLE"); return true; }
             EnsureUi();
             if (_root == null) return true;

@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
+using Y4NGZCompany.Experience.Scan;
 using Y4NGZCompany.Facility.Interior;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
@@ -30,6 +33,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const string VanillaItemName = "Sticky note";
 
         /// <summary>
+        /// The note's DawnLib key. While LethalLib registered it, Dawn imported the note as
+        /// lethalcctv:cctv_controls (LethalLib's calling assembly "LethalCCTV" and the item name
+        /// "CCTV controls", normalised), and Dawn saves ship items by that key. It must stay
+        /// exactly this, whatever the display name becomes, so upgraded saves restore the note.
+        /// </summary>
+        private const string DawnItemNamespace = "lethalcctv";
+        private const string DawnItemKey = "cctv_controls";
+
+        /// <summary>
         /// The vanilla note's GameObject name in the ship scene. Decompiling the
         /// shipped Assembly-CSharp shows there is no StickyNoteItem class and no
         /// StartOfRound field pointing at the note: it is a plain
@@ -43,12 +55,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const string SourceShipHierarchy = "a ship-hierarchy object named 'StickyNoteItem'";
 
         /// <summary>
-        /// How often the per-frame ship step is allowed to sweep the scene while
-        /// no note is tracked. The sweep is a full FindObjectsByType, so running it
-        /// every frame on a client whose host never spawns a note would be a
-        /// permanent cost for nothing.
+        /// How often the per-frame ship step polls the NGO spawn list while no
+        /// note is tracked. The poll is the only thing that wakes a client's
+        /// inactive replica, so it has to keep repeating while nothing is tracked;
+        /// it is a walk of the spawned set, not a scene sweep (#1433).
         /// </summary>
         private const float ExistingScanIntervalSeconds = 0.25f;
+
+        /// <summary>
+        /// #1433 — how long after a StartOfRound appears a client waits for the
+        /// spawn-list poll before paying its one full object sweep. Matches the
+        /// host's settle window: by then any replicated note is in the spawn list.
+        /// </summary>
+        private const float ClientFullScanDelaySeconds = 3f;
+
+        /// <summary>
+        /// #1433 — how long the host waits after a failed note spawn before it
+        /// tries again. The once-per-round full sweep no longer adopts strays, so
+        /// without a backoff a persistent failure would spawn every frame, and a
+        /// note that did spawn but never got tracked needs a few quarter-second
+        /// polls to be adopted before the next attempt.
+        /// </summary>
+        private const float SpawnRetryBackoffSeconds = 2f;
 
         /// <summary>
         /// How often an unresolved binding is allowed to go looking for the vanilla
@@ -97,6 +125,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static float _nextResolveAttemptAt = -1f;
         private static bool _spawnPointWarned;
 
+        // The Resources safety sweep covers inactive, unparented, unspawned DontSave
+        // clones that neither the ship hierarchy nor NGO callbacks can observe. Those
+        // only come out of the saved-item load, so it runs once per StartOfRound and only
+        // when _sweepReason says the load may have produced one (#1498). It gets its own
+        // frame, separate from discovery/spawn.
+        private static bool _fullScanDoneThisRound;
+        private static bool _fullScanPending;
+        private static string _sweepReason;
+        private const string NoteShipReceipt = "ShipStage.NoteSafetyScan.Ship";
+        private const string NoteResourcesReceipt = "ShipStage.NoteSafetyScan.Resources";
+        private const string SavedShipItemIdsKey = "shipGrabbableItemIDs";
+        private static bool _spawnPending;
+        private static bool _spawnInProgress;
+        private static int _ensureFrame = -1;
+        private static float _clientFullScanAt = -1f;
+        private static readonly HashSet<CCTVStickyNoteProp> LiveNotes = new HashSet<CCTVStickyNoteProp>();
+        private static readonly List<CCTVStickyNoteProp> ShipNotes = new List<CCTVStickyNoteProp>(4);
+
         /// <summary>
         /// The vanilla note object the borrowed mesh and collider shape are read
         /// from, and the label of whichever source produced it. Cleared with the
@@ -112,6 +158,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// note vanilla restored for it.
         /// </summary>
         private static CCTVStickyNoteProp _trackedNote;
+        // #1498 B5 — a note adopted while the station is still building keeps its tracking
+        // and duplicate guard, but its one-shot rotation/parent repair waits until the build
+        // is no longer under way, so the unpublished (null) note anchor never reads as a
+        // missing one. Cleared by the repair, ResetSpawnState and UnregisterLiveNote.
+        private static CCTVStickyNoteProp _pendingPoseRepairNote;
 
         /// <summary>
         /// Identity of the StartOfRound the spawn state below belongs to. Loading
@@ -172,9 +223,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 prop.itemProperties = ItemProperties;
                 ItemProperties.spawnPrefab = Prefab;
 
-                // Fully qualified: Unity.Netcode also has a NetworkPrefabs type.
-                LethalLib.Modules.NetworkPrefabs.RegisterNetworkPrefab(Prefab);
-                LethalLib.Modules.Items.RegisterItem(ItemProperties);
+                DawnLibCompat.RegisterNetworkPrefab(Prefab);
+                DawnLibCompat.RegisterNamespacedItem(DawnItemNamespace, DawnItemKey, ItemProperties);
 
                 Registered = true;
                 SurveillanceBootstrap.Log?.LogInfo(
@@ -262,11 +312,95 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return root;
         }
 
+        /// <summary>
+        /// #1418 — the save load (vanilla's <c>StartOfRound.LoadShipGrabbableItems</c>
+        /// and DawnLib's replacement alike) clones <see cref="Item.spawnPrefab"/> and
+        /// spawns the clone. A clone of the inactive template resolves its NetworkObject
+        /// through GetComponentInParent, which skips inactive objects and lands on the
+        /// ship's already-spawned one, so the spawn throws and aborts the whole load.
+        /// The template is woken for that one call. Its hide flags are left alone: the
+        /// clone copies them and <see cref="NormalizeRestoredNote"/> clears them.
+        /// Returns true when the caller must hand the template back to
+        /// <see cref="EndVanillaItemLoad"/>.
+        /// </summary>
+        internal static bool BeginVanillaItemLoad(StartOfRound round)
+        {
+            // Reset for this round first so the sweep reason the probe records survives
+            // the later RegisterLoadedShipNotes/Ensure calls for the same round.
+            ResetSpawnState(round);
+            ProbeSavedNoteItem(round);
+
+            GameObject template = Prefab;
+            if (template == null || template.activeSelf)
+                return false;
+
+            template.SetActive(true);
+            SurveillanceBootstrap.Log?.LogDebug(
+                "[LethalCCTV] Woke the CCTV sticky note template for the saved ship item load.");
+            return true;
+        }
+
+        internal static void EndVanillaItemLoad(bool woke, bool faulted)
+        {
+            GameObject template = Prefab;
+            if (woke && template != null)
+                template.SetActive(false);
+            // A load that threw may have cloned the note and never spawned it: an orphan
+            // neither the ship hierarchy nor NGO can see.
+            if (faulted)
+                RequireSweep("LoadFaulted");
+        }
+
+        /// <summary>
+        /// #1498 — does the save list this note's item id? Vanilla re-creates every saved ship
+        /// item from <c>shipGrabbableItemIDs</c> (ids index <c>allItemsList.itemsList</c>), so a
+        /// save without our id cannot restore a note and the Resources sweep has nothing to look
+        /// for. An unreadable save keeps the sweep (conservative).
+        /// </summary>
+        private static void ProbeSavedNoteItem(StartOfRound round)
+        {
+            if (round == null || ItemProperties == null)
+                return;
+            try
+            {
+                string save = GameNetworkManager.Instance != null
+                    ? GameNetworkManager.Instance.currentSaveFileName
+                    : null;
+                if (string.IsNullOrEmpty(save) || !ES3.KeyExists(SavedShipItemIdsKey, save))
+                    return;
+
+                List<Item> items = round.allItemsList != null ? round.allItemsList.itemsList : null;
+                int noteId = items != null ? items.IndexOf(ItemProperties) : -1;
+                if (noteId < 0)
+                    return;
+
+                int[] ids = ES3.Load<int[]>(SavedShipItemIdsKey, save);
+                for (int i = 0; ids != null && i < ids.Length; i++)
+                {
+                    if (ids[i] != noteId)
+                        continue;
+                    RequireSweep("SaveListsNoteItem");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                RequireSweep("SaveUnreadable");
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV] Could not read the saved ship item ids for the sticky note probe: {ex.Message}");
+            }
+        }
+
+        private static void RequireSweep(string reason)
+        {
+            if (_sweepReason == null)
+                _sweepReason = reason;
+        }
+
         private static void BuildScanNode(GameObject root, BoxCollider pickupCollider)
         {
             var scanObject = new GameObject("ScanNode");
             scanObject.transform.SetParent(root.transform, false);
-            scanObject.layer = ResolveLayer("ScanNode", 22);
             scanObject.transform.localPosition = pickupCollider.center;
 
             BoxCollider scanCollider = scanObject.AddComponent<BoxCollider>();
@@ -274,14 +408,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             scanCollider.size = pickupCollider.size;
 
             ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ItemDisplayName;
-            scanNode.subText = "operator reference";
-            scanNode.maxRange = 12;
-            scanNode.minRange = 1;
-            scanNode.requiresLineOfSight = true;
-            scanNode.nodeType = 0;
-            scanNode.creatureScanID = -1;
             scanNode.scrapValue = 0;
+            ScanNodePolicy.Apply(scanNode, ScanNodeRole.Pickup, ScanNodePolicy.PointOfInterest, ItemDisplayName, "operator reference");
         }
 
         /// <summary>
@@ -415,7 +543,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             filter = null;
             renderer = null;
-            if (Time.realtimeSinceStartup < _nextResolveAttemptAt)
+            if (_spawnInProgress || Time.realtimeSinceStartup < _nextResolveAttemptAt)
                 return null;
             _nextResolveAttemptAt = Time.realtimeSinceStartup + ResolveRetryIntervalSeconds;
 
@@ -572,14 +700,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static void LateBind()
         {
-            if (_lateBound)
+            if (_lateBound || _spawnInProgress)
                 return;
 
+            // #1498 — VisualBind measured 19.9 ms in Test 3; the children say which part.
+            long childStartedAt = CctvChildTiming.Start();
             GameObject vanilla = FindVanillaPrefab(out MeshFilter filter, out MeshRenderer renderer);
+            childStartedAt = CctvChildTiming.Record("CCTVStickyNoteItem.VisualBind.FindVanillaPrefab", childStartedAt);
             if (vanilla == null)
                 return;
 
             Material rebuilt = BuildMaterial(renderer.sharedMaterial);
+            childStartedAt = CctvChildTiming.Record("CCTVStickyNoteItem.VisualBind.BuildMaterial", childStartedAt);
             if (rebuilt == null)
                 return;
 
@@ -593,6 +725,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _material = rebuilt;
 
             CopyVanillaItemPresentation(vanilla);
+            CctvChildTiming.Record("CCTVStickyNoteItem.VisualBind.CopyPresentation", childStartedAt);
             _lateBound = true;
             // Live notes watch this to re-arm their retry budget, so it has to be
             // bumped after the binding is complete, not before.
@@ -713,64 +846,235 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             StartOfRound round = StartOfRound.Instance;
-            if (round == null)
+            ResetSpawnState(round);
+            if (round == null || _ensureFrame == Time.frameCount)
                 return;
-
-            // Every latch below belongs to one StartOfRound. Loading a second save
-            // in the same session builds a new one, and without this reset the
-            // settle window would still be spent from the first load — the note
-            // would spawn before vanilla restored the saved one, duplicating it.
-            if (!ReferenceEquals(_spawnStateRound, round))
-            {
-                _spawnStateRound = round;
-                _settleAt = -1f;
-                _nextExistingScanAt = -1f;
-                _nextResolveAttemptAt = -1f;
-                _spawnLogged = false;
-                _spawnPointWarned = false;
-                _trackedNote = null;
-                // The borrowed source is a scene object; a new StartOfRound means
-                // a new ship scene, so the old one is gone.
-                _vanillaSource = null;
-            }
-
-            LateBind();
-
-            // Deliberately before the server gate. A note vanilla restored from the
-            // save is instantiated straight from Item.spawnPrefab by
-            // StartOfRound.LoadShipGrabbableItems, which never activates the clone
-            // — and our registered prefab is an inactive HideAndDontSave template,
-            // so the restored note arrives inactive and hidden on the host and on
-            // every client alike. An inactive object never runs Start, so it cannot
-            // repair itself; the repair has to come from here, on both sides.
-            if (_trackedNote == null && Time.realtimeSinceStartup >= _nextExistingScanAt)
-            {
-                _nextExistingScanAt = Time.realtimeSinceStartup + ExistingScanIntervalSeconds;
-                _trackedNote = FindExistingNote();
-            }
+            _ensureFrame = Time.frameCount;
 
             NetworkManager network = NetworkManager.Singleton;
-            if (network == null || !network.IsServer || !network.IsListening)
-                return;
+            bool isServer = network != null && network.IsServer && network.IsListening;
+            float now = Time.realtimeSinceStartup;
+            if (isServer && _settleAt < 0f)
+                _settleAt = now + 3f;
 
-            // Vanilla loads saved ship items during StartOfRound.Start. Spawning
-            // before that finishes would put a second note in every loaded save.
-            if (_settleAt < 0f)
-                _settleAt = Time.realtimeSinceStartup + 3f;
-            if (Time.realtimeSinceStartup < _settleAt)
+            // #1498 — the lookup is ordered cheapest first. The live-note registry and the NGO
+            // spawned set are read first; the ship-hierarchy scan (RegisterLoadedShipNotes, receipt
+            // ShipStage.NoteSafetyScan.Ship) ran just before this stage was armed. A note found
+            // by any of them proves a note exists. The Resources sweep (36-62 ms) is the last
+            // resort and runs only when a note may live outside the ship hierarchy
+            // (_sweepReason, set by the saved-item load path). A fresh ship, where the save never
+            // listed a note, skips it and goes straight to the host spawn. When it does run it is a
+            // ship-setup stage of its own, and another stage owning this frame defers it to the next
+            // one. No visual lookup, ship scan or Instantiate/Spawn shares the sweep's frame.
+            if (_fullScanPending)
+            {
+                long knownStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                _trackedNote = FindRegisteredNote() ?? FindSpawnedNote();
+                RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.SafetyScan.KnownNotes", knownStartedAt);
+                if (_trackedNote != null)
+                {
+                    _fullScanPending = false;
+                    _fullScanDoneThisRound = true;
+                    _spawnPending = false;
+                    return;
+                }
+                if (_sweepReason == null)
+                {
+                    _fullScanPending = false;
+                    _fullScanDoneThisRound = true;
+                    _spawnPending = isServer;
+                    if (SurveillanceBootstrap.PerformanceTimingEnabled)
+                    {
+                        SurveillanceBootstrap.LogAt(
+                            SurveillanceBootstrap.Log,
+                            CctvLogTier.Info,
+                            $"[LethalCCTV.Timing] {NoteResourcesReceipt} skipped; no saved note to look for " +
+                            $"(host={isServer}) (#1498)");
+                    }
+                    return;
+                }
+                if (!ShipStageGate.TryBegin(out long gateStartedAt))
+                    return;
+                _fullScanPending = false;
+                _fullScanDoneThisRound = true;
+                long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                long receiptStartedAt = CctvChildTiming.Start();
+                int swept = 0;
+                try { _trackedNote = FindExistingNote(out swept); }
+                finally
+                {
+                    RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.SafetyScan", startedAt);
+                    CctvChildTiming.RecordReceipt(
+                        NoteResourcesReceipt, receiptStartedAt, swept,
+                        $"reason={_sweepReason} found={_trackedNote != null}");
+                    ShipStageGate.End(ShipStageGate.NoteSafetyScan, gateStartedAt, didWork: true);
+                }
+                _spawnPending = _trackedNote == null && isServer;
                 return;
+            }
 
-            // The tracked reference is the duplicate guard, and the throttled sweep
-            // above is the only thing that fills it. Re-scanning here would put a
-            // full scene scan back on every frame — exactly the cost the throttle
-            // exists to remove — and it cannot be throttled independently either:
-            // the sweep above always consumes the shared window first, so a second
-            // throttled check would block the spawn forever. The sweep runs every
-            // quarter second while nothing is tracked, well inside the three-second
-            // settle window, so nothing restored by vanilla can slip past it.
+            if (_spawnPending && isServer && now >= _settleAt)
+            {
+                _spawnPending = false;
+                // Load/NGO registration cancels pending work if a note arrives
+                // between frames. No discovery or visual search runs here.
+                if (_trackedNote == null)
+                    SpawnNote(round);
+                return;
+            }
+            _spawnPending = false;
+
+            long visualStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!_lateBound && !_spawnInProgress)
+            {
+                // #1498: the one-shot vanilla-asset lookup is a heavy ship-setup stage of its own
+                // (11.7 ms measured). Another stage owning this frame defers it, and the rest of
+                // this pass with it, to the next frame. A lookup that finds nothing yet (vanilla
+                // prefab not loaded) hands the frame back, so a retrying bind never starves the
+                // stages behind it.
+                if (!ShipStageGate.TryBegin(out long gateStartedAt))
+                    return;
+                LateBind();
+                ShipStageGate.End(ShipStageGate.NoteVisualBind, gateStartedAt, didWork: _lateBound);
+            }
+            RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.VisualBind", visualStartedAt);
+
+            // Adoption stays before the host gate: inactive client replicas also
+            // need their inherited DontSave flags and saved pose repaired.
+            if (_trackedNote == null && now >= _nextExistingScanAt)
+            {
+                _nextExistingScanAt = now + ExistingScanIntervalSeconds;
+                long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                _trackedNote = FindRegisteredNote() ?? FindSpawnedNote();
+                RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.KnownNotes", startedAt);
+            }
+            if (_pendingPoseRepairNote != null && !CCTVOperatorStation.IsBuilding)
+                RunPendingPoseRepair();
             if (_trackedNote != null)
                 return;
 
+            if (isServer)
+            {
+                if (now < _settleAt)
+                    return;
+            }
+            else if (_fullScanDoneThisRound || now < _clientFullScanAt)
+            {
+                return;
+            }
+
+            RegisterLoadedShipNotes(round, recordReceipt: !_fullScanDoneThisRound);
+            _trackedNote = FindRegisteredNote();
+            if (_trackedNote != null)
+                return;
+
+            // Discovery, the optional safety sweep, and host construction each
+            // consume a different frame even if Ensure is called twice this frame.
+            if (!_fullScanDoneThisRound)
+                _fullScanPending = true;
+            else
+                _spawnPending = isServer;
+        }
+
+        private static void ResetSpawnState(StartOfRound round)
+        {
+            if (ReferenceEquals(_spawnStateRound, round))
+                return;
+            _spawnStateRound = round;
+            _settleAt = -1f;
+            _nextExistingScanAt = -1f;
+            _nextResolveAttemptAt = -1f;
+            _spawnLogged = false;
+            _spawnPointWarned = false;
+            _fullScanDoneThisRound = false;
+            _fullScanPending = false;
+            _sweepReason = null;
+            _spawnPending = false;
+            _ensureFrame = -1;
+            _clientFullScanAt = Time.realtimeSinceStartup + ClientFullScanDelaySeconds;
+            _trackedNote = null;
+            _pendingPoseRepairNote = null;
+            _vanillaSource = null;
+            LiveNotes.Clear();
+            ShipNotes.Clear();
+        }
+
+        internal static void RegisterLiveNote(CCTVStickyNoteProp note)
+        {
+            ResetSpawnState(StartOfRound.Instance);
+            if (_spawnStateRound != null)
+                AddLiveNote(note);
+        }
+
+        private static void AddLiveNote(CCTVStickyNoteProp note)
+        {
+            if (!IsExistingNoteCandidate(note) || !LiveNotes.Add(note))
+                return;
+            // A note restored after the decision must win over the pending spawn.
+            _spawnPending = false;
+            _fullScanPending = false;
+            RequireSweep("NoteRegistered");
+        }
+
+        internal static void UnregisterLiveNote(CCTVStickyNoteProp note)
+        {
+            LiveNotes.Remove(note);
+            if (ReferenceEquals(_trackedNote, note))
+                _trackedNote = null;
+            if (ReferenceEquals(_pendingPoseRepairNote, note))
+                _pendingPoseRepairNote = null;
+        }
+
+        internal static void RegisterLoadedShipNotes(StartOfRound round, bool recordReceipt = false)
+        {
+            ResetSpawnState(round);
+            if (round == null || round.elevatorTransform == null)
+                return;
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            long receiptStartedAt = recordReceipt ? CctvChildTiming.Start() : 0L;
+            int count = 0;
+            try
+            {
+                round.elevatorTransform.GetComponentsInChildren(true, ShipNotes);
+                count = ShipNotes.Count;
+                for (int i = 0; i < ShipNotes.Count; i++)
+                {
+                    CCTVStickyNoteProp note = ShipNotes[i];
+                    AddLiveNote(note);
+                }
+            }
+            finally
+            {
+                ShipNotes.Clear();
+                RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.ShipDiscovery", startedAt);
+                CctvChildTiming.RecordReceipt(NoteShipReceipt, receiptStartedAt, count, "ship hierarchy (elevatorTransform)");
+            }
+        }
+
+        private static CCTVStickyNoteProp FindRegisteredNote()
+        {
+            CCTVStickyNoteProp found = null;
+            foreach (CCTVStickyNoteProp note in LiveNotes)
+            {
+                if (!IsExistingNoteCandidate(note))
+                    continue;
+                found = note;
+                break;
+            }
+            // Activation/parenting may invoke callbacks that mutate LiveNotes.
+            if (found != null)
+                AdoptExistingNote(found);
+            return found;
+        }
+
+        private static void RecordNoteStep(string name, long startedAt)
+        {
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(
+                name, System.Diagnostics.Stopwatch.GetTimestamp() - startedAt);
+        }
+
+        private static void SpawnNote(StartOfRound round)
+        {
             Transform anchor = CCTVOperatorStation.EnsureNoteAnchor();
             Transform elevator = round.elevatorTransform;
             if (anchor == null || elevator == null)
@@ -789,12 +1093,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
+            GameObject note = null;
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _spawnInProgress = true;
             try
             {
                 // Parented at instantiate time, mirroring StartOfRound.LoadShipGrabbableItems:
                 // a ship item that is spawned unparented and re-parented afterwards has
                 // already replicated a world pose that vanilla later reads as elevator-local.
-                GameObject note = UnityEngine.Object.Instantiate(
+                note = UnityEngine.Object.Instantiate(
                     Prefab, anchor.position, anchor.rotation, elevator);
                 // The prefab is HideAndDontSave so it never shows in the hierarchy
                 // or gets swept by a scene unload; a live clone must be an ordinary
@@ -826,7 +1133,60 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to spawn the CCTV sticky note: {ex.Message}");
+
+                // #1433 — a clone that never reached Spawn() is not in the NGO
+                // spawn list, so no poll would ever adopt it; destroy it rather
+                // than leave an unregistered orphan. A spawned clone stays: it is
+                // live on every client and the spawn-list poll adopts it.
+                if (note != null)
+                {
+                    NetworkObject networkObject = note.GetComponent<NetworkObject>();
+                    if (networkObject == null || !networkObject.IsSpawned)
+                        UnityEngine.Object.Destroy(note);
+                }
+
+                // #1433 — back off through the settle gate so a persistent failure
+                // spawns at most once per window and the poll can adopt a note
+                // that spawned before the throw.
+                _settleAt = Time.realtimeSinceStartup + SpawnRetryBackoffSeconds;
             }
+            finally
+            {
+                _spawnInProgress = false;
+                RecordNoteStep("CCTVStickyNoteItem.EnsureSpawnedInShip.InstantiateAndSpawn", startedAt);
+            }
+        }
+
+        /// <summary>
+        /// #1433 — the cheap repeating probe. Walks the NGO spawned set, which holds
+        /// every note the host spawned or restored and every replica a client
+        /// received (including the inactive ones only <see cref="NormalizeRestoredNote"/>
+        /// wakes). The set is iterated with its struct enumerator, so the poll
+        /// allocates nothing.
+        /// </summary>
+        private static CCTVStickyNoteProp FindSpawnedNote()
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || network.SpawnManager == null)
+                return null;
+
+            CCTVStickyNoteProp found = null;
+            foreach (NetworkObject spawned in network.SpawnManager.SpawnedObjectsList)
+            {
+                if (spawned == null || !spawned.TryGetComponent(out CCTVStickyNoteProp candidate))
+                    continue;
+                if (IsExistingNoteCandidate(candidate))
+                {
+                    found = candidate;
+                    break;
+                }
+            }
+
+            // Adopted outside the loop: the repairs re-parent and re-activate the
+            // note, and nothing may touch the spawned set mid-enumeration.
+            if (found != null)
+                AdoptExistingNote(found);
+            return found;
         }
 
         /// <summary>
@@ -841,29 +1201,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// would never be re-activated, and the duplicate guard would be blind to
         /// it, so every save/load cycle would add another invisible note. The price
         /// is that FindObjectsOfTypeAll also returns prefabs and other non-scene
-        /// objects, which the scene check below filters out.
+        /// objects, which the scene check filters out, and a 20-30 ms sweep, which
+        /// is why it runs at most once per StartOfRound, and only when the saved-item load may
+        /// have produced a note outside the ship hierarchy (#1433, #1498).
+        /// <paramref name="swept"/> is the raw object count the sweep returned.
         /// </summary>
-        private static CCTVStickyNoteProp FindExistingNote()
+        private static CCTVStickyNoteProp FindExistingNote(out int swept)
         {
             CCTVStickyNoteProp[] found = Resources.FindObjectsOfTypeAll<CCTVStickyNoteProp>();
+            swept = found != null ? found.Length : 0;
             if (found == null)
                 return null;
 
             for (int i = 0; i < found.Length; i++)
             {
                 CCTVStickyNoteProp candidate = found[i];
-                // The disabled prefab template lives in the same object space and
-                // would otherwise read as an existing note forever.
-                if (candidate == null || Prefab != null && candidate.gameObject == Prefab)
+                if (!IsExistingNoteCandidate(candidate))
                     continue;
-                // Assets and prefab templates report an invalid or unloaded scene.
-                // Only something actually instantiated into the world counts as an
-                // existing note.
-                UnityEngine.SceneManagement.Scene scene = candidate.gameObject.scene;
-                if (!scene.IsValid() || !scene.isLoaded)
-                    continue;
-                NormalizeRestoredNote(candidate.gameObject);
-                RepairRestoredNoteRotation(candidate);
+                AdoptExistingNote(candidate);
                 return candidate;
             }
 
@@ -871,10 +1226,49 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Repairs a note that vanilla restored from the save. Vanilla clones
-        /// Item.spawnPrefab verbatim, so a clone of our inactive HideAndDontSave
-        /// template comes back inactive and flagged not-to-save: invisible, and
-        /// unable to run the Start that adopts the vanilla look.
+        /// The filter both probes share: only a note actually instantiated into
+        /// the world counts as an existing note.
+        /// </summary>
+        private static bool IsExistingNoteCandidate(CCTVStickyNoteProp candidate)
+        {
+            // The disabled prefab template lives in the same object space and
+            // would otherwise read as an existing note forever.
+            if (candidate == null || Prefab != null && candidate.gameObject == Prefab)
+                return false;
+            // Assets and prefab templates report an invalid or unloaded scene.
+            UnityEngine.SceneManagement.Scene scene = candidate.gameObject.scene;
+            return scene.IsValid() && scene.isLoaded;
+        }
+
+        private static void AdoptExistingNote(CCTVStickyNoteProp note)
+        {
+            RegisterLiveNote(note);
+            NormalizeRestoredNote(note.gameObject);
+            if (CCTVOperatorStation.IsBuilding)
+            {
+                _pendingPoseRepairNote = note;
+                return;
+            }
+            RepairRestoredNoteRotation(note);
+            RepairRestoredNoteParent(note);
+        }
+
+        private static void RunPendingPoseRepair()
+        {
+            CCTVStickyNoteProp note = _pendingPoseRepairNote;
+            _pendingPoseRepairNote = null;
+            if (note == null)
+                return;
+            RepairRestoredNoteRotation(note);
+            RepairRestoredNoteParent(note);
+        }
+
+        /// <summary>
+        /// Repairs a note restored from the save. The load clones Item.spawnPrefab
+        /// verbatim, so a clone of our HideAndDontSave template comes back flagged
+        /// not-to-save, and inactive wherever the template was not woken for the
+        /// clone (#1418): invisible, and unable to run the Start that adopts the
+        /// vanilla look.
         ///
         /// Only objects still carrying the template's hide flags are touched, so a
         /// note that is merely disabled because someone pocketed it is left alone.
@@ -889,7 +1283,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 note.SetActive(true);
 
             SurveillanceBootstrap.Log?.LogInfo(
-                "[LethalCCTV] Re-activated a save-restored CCTV sticky note that vanilla cloned from the inactive prefab template.");
+                "[LethalCCTV] Normalized a save-restored CCTV sticky note cloned from the prefab template.");
         }
 
         /// <summary>
@@ -932,6 +1326,67 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SurveillanceBootstrap.Log?.LogInfo(
                 "[LethalCCTV] Restored CCTV sticky note came back from the save with no rotation; re-applied the " +
                 (onAnchor ? "authored note anchor orientation." : "vanilla flat resting orientation."));
+        }
+
+        /// <summary>
+        /// #1418 — puts a save-restored note back under the ship. The loader
+        /// instantiates it under elevatorTransform, but NetworkObject.Spawn strips
+        /// that parent: with AutoObjectParentSync on and no network parent recorded,
+        /// NGO's spawn-time ApplyNetworkParenting detaches the object and keeps its
+        /// world pose (NetworkSpawnManager.SpawnNetworkObjectLocallyCommon). A fresh
+        /// note survives only because <see cref="PlaceAtAnchor"/> re-parents it
+        /// after Spawn; a restored note never went through it, so it stayed in world
+        /// space and was left behind when the ship flew.
+        ///
+        /// HangarShip carries a spawned scene NetworkObject, so this server-side
+        /// SetParent is accepted and replicated by NGO itself: a ParentSyncMessage
+        /// to connected peers and the parent in the spawn payload for late joiners,
+        /// exactly as for the fresh note.
+        ///
+        /// One-shot at adoption, after the rotation repair. The decision itself is
+        /// <see cref="CctvStickyNoteRestorePolicy.DecideParentRepair"/>.
+        /// </summary>
+        private static void RepairRestoredNoteParent(CCTVStickyNoteProp note)
+        {
+            Transform ship = StartOfRound.Instance != null ? StartOfRound.Instance.elevatorTransform : null;
+            if (note == null || ship == null)
+                return;
+
+            NetworkManager network = NetworkManager.Singleton;
+            bool isServer = network != null && network.IsServer && network.IsListening;
+            Transform priorParent = note.transform.parent;
+            Transform anchor = CCTVOperatorStation.NoteAnchor;
+            bool nearAnchor = anchor != null &&
+                              (anchor.position - note.transform.position).sqrMagnitude <=
+                              RestoredAnchorAdoptionRadius * RestoredAnchorAdoptionRadius;
+
+            switch (CctvStickyNoteRestorePolicy.DecideParentRepair(
+                        isServer, CanRepositionNote(note), priorParent == ship, nearAnchor))
+            {
+                case CctvStickyNoteRestorePolicy.ParentRepair.PlaceAtAnchor:
+                    PlaceAtAnchor(note.gameObject, anchor);
+                    break;
+                case CctvStickyNoteRestorePolicy.ParentRepair.SettleInPlace:
+                    note.transform.SetParent(ship, worldPositionStays: true);
+                    SettleOnShip(
+                        note,
+                        ship.InverseTransformPoint(note.transform.position),
+                        Mathf.RoundToInt(ToShipLocalRotation(ship, note.transform.rotation).eulerAngles.y));
+                    break;
+                default:
+                    return;
+            }
+
+            if (note.transform.parent != ship)
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    "[LethalCCTV] Restored CCTV sticky note could not be parented to the ship; it will not travel with it.");
+                return;
+            }
+
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV] Restored CCTV sticky note parent repaired: parent='{(priorParent != null ? priorParent.name : "null")}' " +
+                $"-> ship world={note.transform.position}");
         }
 
         /// <summary>
@@ -1010,9 +1465,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // The settle window is a first-load duplicate guard; it has long since
             // elapsed here, and the respawn must not wait it out again.
             _settleAt = 0f;
-            // Hold the existing-note sweep off for one interval so it cannot adopt
+            // Hold the existing-note poll off for one interval so it cannot adopt
             // the note that is still being destroyed at the end of this frame.
             _nextExistingScanAt = Time.realtimeSinceStartup + ExistingScanIntervalSeconds;
+            // The ship-scoped probe must not see the dying object either.
+            // Discovery resumes next frame, followed by a separate spawn frame.
+            _ensureFrame = Time.frameCount;
+            _fullScanDoneThisRound = true;
+            _fullScanPending = false;
+            _spawnPending = false;
             _spawnLogged = false;
 
             SurveillanceBootstrap.Log?.LogMessage(
@@ -1046,16 +1507,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (grabbable == null)
                 return;
 
-            Transform ship = StartOfRound.Instance != null ? StartOfRound.Instance.elevatorTransform : null;
-            // Re-parenting is a replicated operation (AutoObjectParentSync), so it
-            // is server-only, and it is skipped entirely when the note already
-            // hangs off the elevator — which is the normal case, since the spawn
-            // path parents at instantiate time.
-            NetworkManager network = NetworkManager.Singleton;
-            bool isServer = network != null && network.IsServer && network.IsListening;
-            if (isServer && ship != null && note.transform.parent != ship)
-                note.transform.SetParent(ship, worldPositionStays: true);
-
+            // Pose and scale go on before the parent so the ParentSyncMessage the
+            // re-parent below sends already carries them: clients apply that
+            // message's position, rotation and scale, and nothing else replicates a
+            // transform write on this note.
             note.transform.SetPositionAndRotation(anchor.position, anchor.rotation);
             // The station root and the elevator are both authored at unit scale, so
             // the anchor's local scale is already the note's scale in ship space.
@@ -1066,6 +1521,35 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             else
                 note.transform.localScale = anchor.localScale;
 
+            Transform ship = StartOfRound.Instance != null ? StartOfRound.Instance.elevatorTransform : null;
+            // Re-parenting is a replicated operation (AutoObjectParentSync), so it
+            // is server-only. It is needed on every spawn: Spawn() itself detaches
+            // the note from the instantiate-time elevator parent (#1418, see
+            // RepairRestoredNoteParent), and HangarShip's scene NetworkObject is what
+            // lets NGO accept and replicate this one.
+            NetworkManager network = NetworkManager.Singleton;
+            bool isServer = network != null && network.IsServer && network.IsListening;
+            if (isServer && ship != null && note.transform.parent != ship)
+                note.transform.SetParent(ship, worldPositionStays: true);
+
+            SettleOnShip(
+                grabbable,
+                ship != null ? ship.InverseTransformPoint(anchor.position) : note.transform.localPosition,
+                // Bookkeeping only: floorYRot is what vanilla's own save/drop paths
+                // read back as the item's settled yaw. The exact orientation is
+                // already on the transform from the SetPositionAndRotation above, and
+                // is NOT re-derived from this rounded degree value — doing so would
+                // quantise the authored pose for nothing.
+                Mathf.RoundToInt(ToShipLocalRotation(ship, anchor.rotation).eulerAngles.y));
+        }
+
+        /// <summary>
+        /// The vanilla "resting in the ship" state: in the ship room, not held, and
+        /// landed rather than falling. <paramref name="shipLocalPosition"/> must be
+        /// in elevator space, see <see cref="PlaceAtAnchor"/>.
+        /// </summary>
+        private static void SettleOnShip(GrabbableObject grabbable, Vector3 shipLocalPosition, int floorYRot)
+        {
             grabbable.isInShipRoom = true;
             grabbable.isInElevator = true;
             grabbable.isInFactory = false;
@@ -1081,17 +1565,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             grabbable.fallTime = 1f;
             grabbable.hasHitGround = true;
             grabbable.reachedFloorTarget = true;
-            grabbable.targetFloorPosition = ship != null
-                ? ship.InverseTransformPoint(anchor.position)
-                : note.transform.localPosition;
-            grabbable.startFallingPosition = grabbable.targetFloorPosition;
-
-            // Bookkeeping only: floorYRot is what vanilla's own save/drop paths read
-            // back as the item's settled yaw. The exact orientation is already on
-            // the transform from the SetPositionAndRotation above, and is NOT
-            // re-derived from this rounded degree value — doing so would quantise
-            // the authored pose for nothing.
-            grabbable.floorYRot = Mathf.RoundToInt(ToShipLocalRotation(ship, anchor.rotation).eulerAngles.y);
+            grabbable.targetFloorPosition = shipLocalPosition;
+            grabbable.startFallingPosition = shipLocalPosition;
+            grabbable.floorYRot = floorYRot;
         }
 
         private static Quaternion ToShipLocalRotation(Transform ship, Quaternion worldRotation)

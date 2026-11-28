@@ -1,12 +1,12 @@
 using System;
 using GameNetcodeStuff;
-using LethalNetworkAPI;
+using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    [Serializable]
     public sealed class CCTVFeedStateMessage
     {
         public byte Kind;
@@ -14,20 +14,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public byte FeedCctv;
         public int OperatorId;
         public int ActiveSlot = -1;
+
+        internal static void Write(FastBufferWriter writer, CCTVFeedStateMessage message)
+        {
+            writer.WriteValueSafe(message.Kind);
+            writer.WriteValueSafe(message.PlayerId);
+            writer.WriteValueSafe(message.FeedCctv);
+            writer.WriteValueSafe(message.OperatorId);
+            writer.WriteValueSafe(message.ActiveSlot);
+        }
+
+        internal static CCTVFeedStateMessage Read(FastBufferReader reader)
+        {
+            var message = new CCTVFeedStateMessage();
+            reader.ReadValueSafe(out message.Kind);
+            reader.ReadValueSafe(out message.PlayerId);
+            reader.ReadValueSafe(out message.FeedCctv);
+            reader.ReadValueSafe(out message.OperatorId);
+            reader.ReadValueSafe(out message.ActiveSlot);
+            return message;
+        }
     }
 
     /// <summary>
     /// Shared monitor feed state (vanilla map vs CCTV) plus the operator
-    /// occupancy lock, synced over LethalNetworkAPI with the same
+    /// occupancy lock, synced over a CCTV named-message channel with the same
     /// server-rebroadcast pattern as CCTVOperatorAnimSync.
     ///
-    /// Rules (2026-07-02 spec):
+    /// Rules:
     /// - The monitor shows the vanilla display until a player enters CCTV;
     ///   entering switches the shared feed to CCTV.
-    /// - Exiting leaves the CCTV feed up; the grey monitor button cycles
+    /// - Exiting leaves the CCTV feed up; the red bezel button toggles
     ///   vanilla&lt;-&gt;CCTV while nobody is operating.
-    /// - Only one operator at a time: entry is claim-based, and the grey
-    ///   button is inert while the claim is held.
+    /// - Only one operator at a time: entry is claim-based, and both bezel
+    ///   buttons are inert while the claim is held or pending.
     /// - Ship leave / orbit resets the feed to vanilla and clears the claim.
     ///
     /// Late-join needs no special handling: players can only join in orbit,
@@ -48,7 +68,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // of leaving the button dead.
         private const float ClaimTimeoutSeconds = 1.5f;
 
-        private static LNetworkMessage<CCTVFeedStateMessage> _message;
+        private static CctvMessageChannel<CCTVFeedStateMessage> _message;
         private static bool _initialized;
 
         // Client-visible applied state.
@@ -73,7 +93,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         // The operator's currently-selected quad slot, replicated so observer
         // clients know which facility camera to keep awake (CCTVCameraThrottle).
-        // It is retained after the operator releases the station (#562), so the
+        // It is retained after the operator releases the station, so the
         // wall keeps its last feed and CCTVCameraThrottle knows which single
         // camera to idle-render while unmanned. -1 = no known slot yet (fresh
         // round, orbit reset, or a claim whose operator has not reported one).
@@ -99,8 +119,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                _message = LNetworkMessage<CCTVFeedStateMessage>.Connect(
+                _message = new CctvMessageChannel<CCTVFeedStateMessage>(
                     CHANNEL,
+                    CCTVFeedStateMessage.Write,
+                    CCTVFeedStateMessage.Read,
                     onServerReceived: OnServerReceived,
                     onClientReceived: OnClientReceived);
                 SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV] Monitor feed sync channel '{CHANNEL}' connected.");
@@ -124,7 +146,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             CCTVStationEvents.ChairEntered -= OnLocalChairEntered;
             CCTVStationEvents.ChairExited -= OnLocalChairExited;
-            _message?.ClearSubscriptions();
+            _message?.Shutdown();
             _message = null;
             ResetLocal("shutdown");
         }
@@ -143,7 +165,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// True when the red monitor button should offer CCTV entry to the local player.
+        /// True when the access button or red bezel fallback should offer CCTV entry.
         /// </summary>
         internal static bool IsEntryAvailable(out string unavailableReason)
         {
@@ -173,9 +195,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// True when the grey monitor button should cycle the feed. Inert while
+        /// True when the red bezel button may toggle the feed. Inert while
         /// unpurchased, while an operator holds the claim, and in orbit (the
-        /// cameras despawn with the level, so there is nothing to cycle to).
+        /// cameras despawn with the level, so there is nothing to toggle to).
         /// </summary>
         internal static bool IsFeedToggleAvailable()
         {
@@ -265,7 +287,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        /// <summary>Grey button: cycle vanilla&lt;-&gt;CCTV while unoccupied.</summary>
+        /// <summary>Red bezel button: toggle vanilla&lt;-&gt;CCTV while unoccupied.</summary>
         internal static void RequestFeedToggle(PlayerControllerB player)
         {
             if (!IsFeedToggleAvailable())
@@ -299,8 +321,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnLocalChairEntered(PlayerControllerB player)
         {
             // Safety net for entry paths that bypass RequestEntry (debug tools,
-            // the standalone-terminal interactable): claim late so the grey
-            // button still locks and other clients still learn the feed state.
+            // the standalone-terminal interactable): claim late so the bezel
+            // buttons still lock and other clients still learn the feed state.
             int playerId = GetPlayerId(player);
             if (playerId < 0 || _operatorId == playerId) return;
 
@@ -347,7 +369,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Feed sync request stayed local: {ex.Message}");
-                // Fail open locally so solo/offline behaviour matches pre-lock behaviour.
+                // Fail open locally so solo/offline play is never locked out.
                 switch (message.Kind)
                 {
                     case KindRequestClaim:
@@ -387,7 +409,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case KindRequestRelease:
                     if (_serverOperatorId == data.PlayerId)
                     {
-                        // #562 — feed AND slot stay as-is per spec. The wall keeps
+                        // Feed AND slot stay as-is. The wall keeps
                         // showing the camera the last operator left on it, and the
                         // throttle keeps that one camera rendering at the unmanned
                         // idle rate instead of freezing on its final frame.
@@ -445,7 +467,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 _remoteActiveSlot = activeSlot.Value;
             }
-            // #562 — a valid slot with no operator is NOT "unmanned, nothing to
+            // A valid slot with no operator is NOT "unmanned, nothing to
             // show": it is "the last feed left on the display". Only the explicit
             // resets (orbit, new claim, local reset) clear the slot; consumers
             // that need "is somebody seated" must read HasOperator instead.

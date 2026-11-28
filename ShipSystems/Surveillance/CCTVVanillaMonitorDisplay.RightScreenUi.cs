@@ -7,6 +7,7 @@ using TMPro;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -19,11 +20,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             radarGo.transform.SetParent(canvas, worldPositionStays: false);
             SetLayerRecursive(radarGo, UiRenderLayer);
             RectTransform radarRt = radarGo.GetComponent<RectTransform>();
-            radarRt.anchorMin = new Vector2(0.5f, 0.5f);
-            radarRt.anchorMax = new Vector2(0.5f, 0.5f);
-            radarRt.pivot = new Vector2(0.5f, 0.5f);
-            radarRt.anchoredPosition = Vector2.zero;
-            radarRt.sizeDelta = new Vector2((MonitorWidth - 36f) * RadarImageScale, (MonitorHeight - 36f) * RadarImageScale);
+            radarRt.anchorMin = new Vector2(0.5f, 1f);
+            radarRt.anchorMax = new Vector2(0.5f, 1f);
+            radarRt.pivot = new Vector2(0.5f, 1f);
+            radarRt.anchoredPosition = new Vector2(0f, -18f);
+            radarRt.sizeDelta = new Vector2(RadarDisplayWidth, RadarDisplayHeight);
             radarRt.localEulerAngles = new Vector3(0f, 0f, RadarImageRotationDegrees);
             _rightRadarImage = radarGo.GetComponent<RawImage>();
             _rightRadarImage.texture = Texture2D.blackTexture;
@@ -34,10 +35,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _rightRadarLabel = CreateMachineVisionLabel(canvas, "RadarFloorLabel", Vector2.up,
                 new Vector2(24f, -14f), new Vector2(650f, 30f), 23f, TextAlignmentOptions.TopLeft);
             _rightRadarLabel.text = "RADAR / STANDBY";
-            _rightRadarLegend = CreateMachineVisionLabel(canvas, "RadarLegend", Vector2.zero,
-                new Vector2(24f, 6f), new Vector2(MonitorWidth - 48f, 25f), 18f, TextAlignmentOptions.MidlineLeft);
-            _rightRadarLegend.text = string.Empty;
-            _rightRadarLegend.richText = true;
+            // The floor tabs mark the selected floor with a colour tag.
+            _rightRadarLabel.richText = true;
+            CreateRightHeatStrip(canvas);
         }
 
         private static RawImage CreateSlotImage(RectTransform parent, int slot)
@@ -62,19 +62,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             image.color = Color.white;
             image.raycastTarget = false;
             return image;
-        }
-
-        private static void ApplySlotRect(RectTransform rt, int slot, float margin)
-        {
-            bool right = (slot % 2) == 1;
-            bool top = slot < 2;
-            rt.anchorMin = new Vector2(right ? 0.5f : 0f, top ? 0.5f : 0f);
-            rt.anchorMax = new Vector2(right ? 1f : 0.5f, top ? 1f : 0.5f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.offsetMin = new Vector2(right ? margin * 0.5f : margin, top ? margin * 0.5f : margin);
-            rt.offsetMax = new Vector2(right ? -margin : -margin * 0.5f, top ? -margin : -margin * 0.5f);
-            rt.localRotation = Quaternion.identity;
-            rt.localScale = Vector3.one;
         }
 
         private static void ApplySingleCameraRect(RectTransform rt, float margin)
@@ -160,9 +147,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static Texture ResolveLeftFeedTexture()
         {
-            if (MonitorFocus.IsTurretPageActive)
-                return ShipTurretController.ViewTexture ?? Texture2D.blackTexture;
-
             if (MonitorFocus.IsBodycamFeedActive)
             {
                 return OpenBodyCamsCompat.TryGetFocusTexture(out Texture bodycamTexture)
@@ -224,45 +208,48 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (_rightRadarLabel != null)
             {
-                string label = radarFeedLive
-                    ? VanillaRadarFeed.GetStatusLabel().Replace("RADAR MAP  ", "RADAR / ")
-                    : RadarOverlay.GetActiveInteriorFloorLabel();
+                string label;
+                if (radarFeedLive)
+                {
+                    long statusStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    string status = VanillaRadarFeed.GetStatusLabel();
+                    SurveillanceBootstrap.RecordLateUpdateNestedStep(
+                        "Radar.StatusLabel", System.Diagnostics.Stopwatch.GetTimestamp() - statusStartedAt);
+                    // The status strings are cached, so an unchanged one reuses its shortened form.
+                    if (!ReferenceEquals(status, _lastRadarStatus))
+                    {
+                        _lastRadarStatus = status;
+                        _lastRadarStatusLabel = status.Replace("RADAR MAP  ", "RADAR / ");
+                    }
+                    label = _lastRadarStatusLabel;
+                }
+                else
+                {
+                    label = RadarOverlay.GetActiveInteriorFloorLabel();
+                }
                 if (!string.Equals(_rightRadarLabel.text, label, System.StringComparison.Ordinal))
                 {
                     _rightRadarLabel.text = label;
                     _rightCompositorDirty = true;
                 }
             }
-
-            if (_rightRadarLegend != null)
-            {
-                // Blank rather than hidden: an empty string costs the same as a
-                // disabled component here and keeps the compositor's dirty
-                // tracking to the single string comparison it already does.
-                string legend = radarFeedLive ? VanillaRadarFeed.GetLegendLabel() : string.Empty;
-                if (!string.Equals(_rightRadarLegend.text, legend, System.StringComparison.Ordinal))
-                {
-                    _rightRadarLegend.text = legend;
-                    _rightCompositorDirty = true;
-                }
-            }
         }
 
-        private static float ResolveRightCompositorInterval(bool monitorVisible)
+        private static string _lastRadarStatus;
+        private static string _lastRadarStatusLabel;
+
+        private static float ResolveRightCompositorInterval()
         {
             if (MonitorFocus.IsFocused)
                 return MonitorFocus.IsStationRadarLookActive
                     ? RightFocusedCompositorIntervalSeconds
                     : RightFocusedIdleCompositorIntervalSeconds;
-            return monitorVisible
-                ? VisibleAmbientCompositorIntervalSeconds
-                : HiddenAmbientCompositorIntervalSeconds;
+            return VisibleAmbientCompositorIntervalSeconds;
         }
 
         /// <summary>
-        /// CctvRenderScheduler callback for <see cref="CctvRenderClient.LeftCompositor"/>
-        /// (#1219 G4). Runs the compositor pass work that used to sit beside the render in
-        /// Tick, so it keeps render cadence, then renders the lower-left compositor.
+        /// CctvRenderScheduler callback for <see cref="CctvRenderClient.LeftCompositor"/>.
+        /// Runs the compositor pass work at render cadence, then renders the lower-left compositor.
         /// </summary>
         internal static bool RenderScheduledLeftCompositor()
         {
@@ -270,14 +257,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return false;
 
             float now = Time.unscaledTime;
+            long stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             SyncRightMonitor(_scheduledAllowRadarWork);
+            RecordPumpStep("Pump.Left.SyncRightMonitor", ref stepStartedAt);
             RefreshLeftCameraLabel(now, _scheduledMonitorVisible);
+            RecordPumpStep("Pump.Left.Labels", ref stepStartedAt);
             try
             {
                 _leftCamera.Render();
             }
-            catch (Exception ex) { SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Lower-left CCTV monitor render failed: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                if (LogGate.Once("LethalCCTV.Monitor.leftCompositorRender", LogScope.Round))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Lower-left CCTV monitor render failed; the monitor can show a stale picture this round; check the Debug log for the exception.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Lower-left CCTV monitor render exception: {ex}");
+                }
+            }
+            RecordPumpStep("Pump.Left.Render", ref stepStartedAt);
             PinLowerLeftVideoTexture();
+            RecordPumpStep("Pump.Left.Blit", ref stepStartedAt);
             _compositorDirty = false;
             _lastCompositorRenderAt = now;
             return true;
@@ -289,13 +288,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_rightCamera == null || !_cctvModeActive)
                 return false;
 
+            long renderStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 _rightCamera.Render();
                 _rightCompositorDirty = false;
             }
-            catch (Exception ex) { SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Right CCTV monitor render failed: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                if (LogGate.Once("LethalCCTV.Monitor.rightCompositorRender", LogScope.Round))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Right CCTV monitor render failed; the monitor can show a stale picture this round; check the Debug log for the exception.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Right CCTV monitor render exception: {ex}");
+                }
+            }
+            RecordPumpStep("Pump.Right.Render", ref renderStartedAt);
             return true;
+        }
+
+        /// <summary>Records one compositor callback step on the LateUpdate Slow/EXTREME
+        /// line and restarts the step clock for the next one.</summary>
+        private static void RecordPumpStep(string stepName, ref long stepStartedAt)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(stepName, now - stepStartedAt);
+            stepStartedAt = now;
         }
 
     }

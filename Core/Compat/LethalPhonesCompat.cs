@@ -10,7 +10,7 @@ namespace Y4NGZCompany.Core.Compat
 {
     // Soft-dependency bridge for CassCoffey/Scoops "LethalPhones".
     //
-    // Why this exists (#601): the CCTV obstructor mask hides the local player's
+    // Why this exists: the CCTV obstructor mask hides the local player's
     // body and arm renderers for the duration of an operator focus session, but
     // LethalPhones draws the owner's phone from its own prefab clone parented
     // under the arms-only rig:
@@ -143,21 +143,21 @@ namespace Y4NGZCompany.Core.Compat
             {
                 Renderer renderer = _suppressedRenderers[i];
                 if (renderer == null) continue;
-                try { if (renderer.enabled) renderer.enabled = false; } catch { }
+                if (renderer.enabled) renderer.enabled = false;
             }
 
             for (int i = 0; i < _suppressedCanvases.Count; i++)
             {
                 Canvas canvas = _suppressedCanvases[i];
                 if (canvas == null) continue;
-                try { if (canvas.enabled) canvas.enabled = false; } catch { }
+                if (canvas.enabled) canvas.enabled = false;
             }
 
             for (int i = 0; i < _suppressedCharms.Count; i++)
             {
                 GameObject charm = _suppressedCharms[i];
                 if (charm == null) continue;
-                try { if (charm.activeSelf) charm.SetActive(false); } catch { }
+                if (charm.activeSelf) charm.SetActive(false);
             }
         }
 
@@ -255,8 +255,9 @@ namespace Y4NGZCompany.Core.Compat
 
                 return _handlerLocalPhoneField.GetValue(handler) as Component;
             }
-            catch
+            catch (Exception ex)
             {
+                ReadFailed("LethalPhones.PhoneNetworkHandler.localPhone", ex);
                 return null;
             }
         }
@@ -274,8 +275,9 @@ namespace Y4NGZCompany.Core.Compat
             {
                 return ReferenceEquals(_phonePlayerField.GetValue(phone), player);
             }
-            catch
+            catch (Exception ex)
             {
+                ReadFailed("LethalPhones PlayerPhone.player", ex);
                 return false;
             }
         }
@@ -288,8 +290,9 @@ namespace Y4NGZCompany.Core.Compat
             {
                 return field.GetValue(instance) as GameObject;
             }
-            catch
+            catch (Exception ex)
             {
+                ReadFailed("a LethalPhones phone model", ex);
                 return null;
             }
         }
@@ -297,8 +300,7 @@ namespace Y4NGZCompany.Core.Compat
         private static bool ReadModelVisible(GameObject model, string innerName)
         {
             Renderer main = FindRenderer(model, innerName);
-            try { return main != null && main.enabled; }
-            catch { return false; }
+            return main != null && main.enabled;
         }
 
         // Cache exactly the objects SetPhone*ModelActive drives, so the restore
@@ -334,16 +336,14 @@ namespace Y4NGZCompany.Core.Compat
         private static Renderer FindRenderer(GameObject model, string path)
         {
             Transform child = FindChild(model, path);
-            try { return child != null ? child.GetComponent<Renderer>() : null; }
-            catch { return null; }
+            return child != null ? child.GetComponent<Renderer>() : null;
         }
 
         private static Transform FindChild(GameObject model, string path)
         {
             if (model == null)
                 return null;
-            try { return model.transform.Find(path); }
-            catch { return null; }
+            return model.transform.Find(path);
         }
 
         private static void InvokeSetModelActive(MethodInfo method, object phone, bool active)
@@ -358,6 +358,14 @@ namespace Y4NGZCompany.Core.Compat
             _suppressedRenderers.Clear();
             _suppressedCanvases.Clear();
             _suppressedCharms.Clear();
+        }
+
+        // Per-frame callers reach these reads, so each failure logs once per round.
+        private static void ReadFailed(string what, Exception ex)
+        {
+            if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.LethalPhones.read." + what))
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][LethalPhones] Could not read {what}: {ex.GetType().Name}: {ex.Message}; the local phone may stay visible during focus.");
         }
 
         private static void Resolve()

@@ -2,23 +2,13 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCompany.Facility.Lockdown;
 namespace Y4NGZCompany.Facility.Security
 {
     internal static class MainframeProtocolDirector
     {
-        // Protocol events should read as rare facility color, not a cycle:
-        // the old deterministic scheduling re-fired each event every cooldown
-        // (3-5 min), stacking several drills into a single round. Each
-        // occurrence now waits a randomized multiple of the configured
-        // cooldown. The fire alarm test and camera calibration sweep were
-        // removed, so the lockdown drill is the only protocol event left and
-        // the old cross-event push-out has nothing left to push.
-        private const float IntervalJitterMinMultiplier = 2.5f;
-        private const float IntervalJitterMaxMultiplier = 4.5f;
-
         private static MainframeProtocolEvent _activeEvent;
         private static float _activeUntil;
-        private static float _nextLockdownAt;
         // True while the CCTV security alarm is holding the lockdown gates.
         // Engaged on the alarm's rising edge, released on its falling edge —
         // the alarm timer itself (refreshed by detection) is the duration.
@@ -39,11 +29,13 @@ namespace Y4NGZCompany.Facility.Security
         {
             _activeEvent = MainframeProtocolEvent.None;
             _activeUntil = 0f;
-            _nextLockdownAt = 0f;
             _alarmLockdownEngaged = false;
             _wavePulseVisualUntil = 0f;
-            CctvLockdownGateService.ResetRound();
-            CctvSecurityLightPulse.Restore();
+            LockdownGates.End();
+            // The lock's tile flicker and bar red end before the pulse restores, so
+            // neither restore meets the other's lights.
+            CctvTripTileReaction.ResetRound();
+            CctvSecurityLightPulse.ResetRound();
         }
 
         // Time-boxed alarm pulse for a Containment Breach wave start: the normal
@@ -66,25 +58,6 @@ namespace Y4NGZCompany.Facility.Security
                 return;
 
             UpdateAlarmLockdown();
-
-            if (!config.ProtocolEventsEnabled || CctvSecurityDirector.IsSecurityDisabled)
-                return;
-
-            if (_activeEvent != MainframeProtocolEvent.None && Time.unscaledTime >= _activeUntil)
-                EndActiveEvent();
-
-            if (_activeEvent != MainframeProtocolEvent.None)
-                return;
-
-            if (_nextLockdownAt <= 0f)
-            {
-                _nextLockdownAt = NextOccurrence(config.LockdownDrillCooldownSeconds);
-                CctvModuleConfig.Log?.LogInfo(
-                    $"[MoonContracts.CctvSecurity] PROTOCOL_SCHEDULE lockdown=+{_nextLockdownAt - Time.unscaledTime:0}s");
-            }
-
-            if (Time.unscaledTime >= _nextLockdownAt)
-                BeginEvent(MainframeProtocolEvent.LockdownDrill, 10f, config.LockdownDrillCooldownSeconds);
         }
 
         // Security containment: while the CCTV alarm runs, the lockdown gates
@@ -103,11 +76,11 @@ namespace Y4NGZCompany.Facility.Security
                 // Also covers a mid-alarm re-close: if another holder (contract
                 // completion) opened the shared gates while the alarm still
                 // runs, the doors come back down.
-                if (!CctvLockdownGateService.LockdownActive)
+                if (!LockdownGates.Active)
                 {
-                    CctvLockdownGateService.PrepareLockdownGates();
-                    CctvLockdownGateService.BeginLockdown();
-                    CctvLockdownGateService.PlayLockdownSlam();
+                    LockdownGates.Prepare();
+                    LockdownGates.Begin();
+                    LockdownGates.PlaySlam();
                     CctvModuleConfig.Log?.LogInfo(
                         $"[MoonContracts.CctvSecurity] ALARM_LOCKDOWN {(firstEdge ? "engaged" : "re-engaged")} (security alarm).");
                 }
@@ -117,7 +90,7 @@ namespace Y4NGZCompany.Facility.Security
                 _alarmLockdownEngaged = false;
                 if (_activeEvent != MainframeProtocolEvent.LockdownDrill && CanReleaseSharedGates())
                 {
-                    CctvLockdownGateService.EndLockdown();
+                    LockdownGates.End();
                     CctvModuleConfig.Log?.LogInfo("[MoonContracts.CctvSecurity] ALARM_LOCKDOWN released (alarm ended).");
                 }
             }
@@ -129,7 +102,7 @@ namespace Y4NGZCompany.Facility.Security
             _alarmLockdownEngaged = false;
             _wavePulseVisualUntil = 0f;
             if (holdingGates && CanReleaseSharedGates())
-                CctvLockdownGateService.EndLockdown();
+                LockdownGates.End();
 
             _activeEvent = MainframeProtocolEvent.None;
             _activeUntil = 0f;
@@ -138,11 +111,10 @@ namespace Y4NGZCompany.Facility.Security
 
         internal static bool BeginManualEvent(MainframeProtocolEvent evt)
         {
-            CctvSecurityConfig config = CctvSecurityConfig.Current;
             switch (evt)
             {
                 case MainframeProtocolEvent.LockdownDrill:
-                    BeginEvent(MainframeProtocolEvent.LockdownDrill, 10f, config.LockdownDrillCooldownSeconds);
+                    BeginEvent(MainframeProtocolEvent.LockdownDrill, 10f);
                     return true;
                 default:
                     return false;
@@ -152,7 +124,7 @@ namespace Y4NGZCompany.Facility.Security
         internal static bool EndManualEvent(MainframeProtocolEvent evt)
         {
             if (evt == MainframeProtocolEvent.LockdownDrill && CanReleaseSharedGates())
-                CctvLockdownGateService.EndLockdown();
+                LockdownGates.End();
 
             if (_activeEvent == evt || evt == MainframeProtocolEvent.None)
             {
@@ -164,37 +136,21 @@ namespace Y4NGZCompany.Facility.Security
 
             return false;
         }
-        private static void BeginEvent(MainframeProtocolEvent evt, float duration, float cooldown)
+        private static void BeginEvent(MainframeProtocolEvent evt, float duration)
         {
             _activeEvent = evt;
             _activeUntil = Time.unscaledTime + duration;
-            CctvSecurityLightPulse.StartPulse(Mathf.Max(CctvSecurityConfig.Current.ProtocolBlackoutSeconds, duration));
+            CctvSecurityLightPulse.StartPulse(duration);
             Announce(evt);
 
             switch (evt)
             {
                 case MainframeProtocolEvent.LockdownDrill:
-                    _nextLockdownAt = NextOccurrence(cooldown);
-                    CctvLockdownGateService.PrepareLockdownGates();
-                    CctvLockdownGateService.BeginLockdown();
-                    CctvLockdownGateService.PlayLockdownSlam();
+                    LockdownGates.Prepare();
+                    LockdownGates.Begin();
+                    LockdownGates.PlaySlam();
                     break;
             }
-        }
-
-        private static float NextOccurrence(float cooldownSeconds)
-        {
-            float multiplier = Random.Range(IntervalJitterMinMultiplier, IntervalJitterMaxMultiplier);
-            return Time.unscaledTime + Mathf.Max(5f, cooldownSeconds) * multiplier;
-        }
-
-        private static void EndActiveEvent()
-        {
-            if (_activeEvent == MainframeProtocolEvent.LockdownDrill && CanReleaseSharedGates())
-                CctvLockdownGateService.EndLockdown();
-
-            _activeEvent = MainframeProtocolEvent.None;
-            _activeUntil = 0f;
         }
 
         // The lockdown gates are shared: the drill, the CCTV alarm, and the

@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using DunGen;
 using UnityEngine;
@@ -5,10 +6,9 @@ using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.Facility.Cameras.Placement
 {
-    // 0.0.36 surface-mount placement — the real-surface candidate generator.
+    // Surface-mount placement — the real-surface candidate generator.
     //
-    // Replaced the legacy synthetic-AABB-corner scorer/aimer model (deleted
-    // 2026-08-05) with one that RAYCASTS against actual dungeon collision
+    // RAYCASTS against actual dungeon collision
     // geometry to find physical mount surfaces, then gates each candidate on
     // whether it is (a) physically supported, (b) not embedded in a collider,
     // and (c) shows a useful, non-void, non-near-wall default view. The
@@ -20,11 +20,11 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
     //   • No floating cameras — every candidate's anchor comes from a
     //     raycast hit on the MountMask and is inset a fixed small distance
     //     back along the surface normal into open air. No hit ⇒ no candidate.
-    //   • Flat structural surfaces only (#1313) — the hit must pass
+    //   • Flat structural surfaces only — the hit must pass
     //     IsStructuralPatch (a ~1.2 m coplanar patch on a large collider)
     //     before any gate or ranking; pipes, beams, rails and trim fail. A
     //     tile with no such surface gets no camera.
-    //   • No free-standing surfaces (#1367) — the hit must also pass
+    //   • No free-standing surfaces — the hit must also pass
     //     IsFreeStandingSurface: a room surface facing the same way just
     //     behind it, inside the tile, marks furniture or a partition.
     //   • No in-wall cameras — a CheckSphere on the SolidMask at the final
@@ -70,6 +70,9 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             public readonly float DoorwayVisibilityScore;
             public readonly float RoomFramingScore;
             public readonly string AimProfile;
+            // Doorway the wall aim was chosen for (TryChooseDoorwayAim, score above zero).
+            public readonly bool HasAimDoorway;
+            public readonly Vector3 AimDoorwayWorldPos;
 
             public Candidate(
                 Vector3 worldPos, Quaternion worldRot, Vector3 forward,
@@ -80,7 +83,9 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 int cornerId, float roomHeightM,
                 float doorwayVisibilityScore = 0f,
                 float roomFramingScore = 0f,
-                string aimProfile = "default")
+                string aimProfile = "default",
+                bool hasAimDoorway = false,
+                Vector3 aimDoorwayWorldPos = default)
             {
                 WorldPos = worldPos;
                 WorldRot = worldRot;
@@ -102,6 +107,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 DoorwayVisibilityScore = doorwayVisibilityScore;
                 RoomFramingScore = roomFramingScore;
                 AimProfile = string.IsNullOrEmpty(aimProfile) ? "default" : aimProfile;
+                HasAimDoorway = hasAimDoorway;
+                AimDoorwayWorldPos = aimDoorwayWorldPos;
             }
         }
 
@@ -136,8 +143,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // ---- surface classification ----------------------------------------
         // hit.normal.y < -CeilingNormalMinDownY  → ceiling (faces down into room)
         // |hit.normal.y| < WallNormalMaxAbsY      → wall (vertical-ish)
-        // hit.normal.y >  WallNormalMaxAbsY       → floor (rejected; this is the
-        //                                            "camera on the floor" bug)
+        // hit.normal.y >  WallNormalMaxAbsY       → floor (rejected)
         private const float CeilingNormalMinDownY = 0.5f;
         private const float WallNormalMaxAbsY = 0.5f;
 
@@ -151,7 +157,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         private const float MaxUpCastM = 22f;
         private const float HorizCastMarginM = 1.0f;
         private const float MountClearRadiusM = 0.16f; // embedding check radius
-        private static readonly Vector3 CameraBodyOverlapHalfExtentsM = new Vector3(0.22f, 0.18f, 0.30f);
+        internal static readonly Vector3 CameraBodyOverlapHalfExtentsM = new Vector3(0.22f, 0.18f, 0.30f);
         private const float CornerProbeM = 1.6f;       // perpendicular wall probe for corner-ness
         // The side wall's structural patch is evaluated on a hit taken
         // WallPatchHalfExtents.x + this further into the room than the mount,
@@ -159,7 +165,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // the mount wall's plane (see HasStructuralSideWall).
         private const float CornerSidePatchMarginM = 0.1f;
 
-        // ---- structural mount patch (#1313) --------------------------------
+        // ---- structural mount patch ----------------------------------------
         // Half-extents (tangent U, bitangent V) of the flat patch every wall
         // and ceiling mount must sit on: 1.2 m x 0.6 m on walls (U horizontal),
         // 1.2 m x 1.2 m on ceilings. Pipes, beams, rails and trim are narrower
@@ -174,21 +180,21 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // beyond tolerance is still measured (and named) rather than missed.
         private const float PatchProbeSlackM = 0.02f;
 
-        // ---- free-standing probe (#1367 D2) --------------------------------
+        // ---- free-standing probe -------------------------------------------
         // Scratch buffers for IsFreeStandingSurface, main thread only. 32 hits
         // inside 1.5 m would take 32 stacked surfaces behind one mount.
         private const int FreeStandingHitCapacity = 32;
         private static readonly RaycastHit[] s_freeStandingRayHits = new RaycastHit[FreeStandingHitCapacity];
         private static readonly FreeStandingProbeHit[] s_freeStandingProbeHits = new FreeStandingProbeHit[FreeStandingHitCapacity];
 
-        // ---- fixture-obstruction veto (#1367 P1) ---------------------------
+        // ---- fixture-obstruction veto --------------------------------------
         // Hierarchy accessors for StructuralPatchLogic.FirstFixtureTokenInChain,
         // cached so LooksLikeFixtureObstruction creates no delegate per call.
         private static readonly System.Func<Transform, Transform> s_fixtureParent = t => t.parent;
         private static readonly System.Func<Transform, string> s_fixtureName = t => t.name;
         private static readonly System.Func<Transform, bool> s_fixtureIsTileRoot = t => t.GetComponent<Tile>() != null;
 
-        // ---- clutter / structural-wall resolution (#645) -------------------
+        // ---- clutter / structural-wall resolution --------------------------
         // Wall-mounted pipe, duct, and clutter colliders live on the same
         // MountMask layers as structural walls, so the first raycast hit can
         // be a fixture standing proud of the visible wall — mounting there
@@ -228,8 +234,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
         // Extra wall-probe heights swept above the base probe. The wall hit
         // lands at the same Y as the probe origin, so without a sweep no
-        // candidate above the single probe height can ever exist — which is
-        // why cameras used to cluster at one height. Tiers whose origin
+        // candidate above the single probe height can ever exist and cameras
+        // would cluster at one height. Tiers whose origin
         // would sit inside/above the tile ceiling are skipped cheaply.
         private static readonly float[] RoomProbeHeightStepsM = { 0f, 0.9f, 1.8f };
         private static readonly float[] HallwayProbeHeightStepsM = { 0f, 0.8f };
@@ -265,7 +271,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // camera count — is identical on host and client regardless of each
         // player's local far-clip setting.
         private static float VoidProbeDistM => CameraPlacementSafety.ProbeDistance;
-        private const float HalfFovDeg = 37.5f;        // ~75° FOV default
 
         // ---- within-tile dedup (so the redundancy fallback list is diverse) -
         private const float DupPosM = 1.0f;
@@ -309,6 +314,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // diagonals at actual corners).
         // Returns local (unnormalized-ok) directions; caller normalizes.
 
+        // Ranked, deduplicated candidates for one tile; never null. Runs the
+        // ComputeBudgeted search to completion in one call.
         internal static List<Candidate> Compute(
             Tile tile,
             Bounds box,                 // tile-local AABB (rendered geometry, or capped LocalBounds)
@@ -320,9 +327,52 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             bool debug,
             StructuralPatchRejectTally patchRejects = null)
         {
+            ComputeResult output = s_syncComputeResult;
+            IEnumerator search = ComputeBudgeted(
+                tile, box, sortedIndex, p, masks, semantic, relaxed, debug, patchRejects, output, shouldYield: null);
+            while (search.MoveNext())
+            {
+            }
+            List<Candidate> candidates = output.Candidates;
+            output.Candidates = null;
+            return candidates;
+        }
+
+        // Compute's holder, reused so the synchronous path allocates no
+        // ComputeResult. Main thread only; ComputeBudgeted never re-enters Compute,
+        // and Compute clears it before returning so it never retains a list.
+        private static readonly ComputeResult s_syncComputeResult = new ComputeResult();
+
+        // Output of one ComputeBudgeted search: the ranked, deduplicated
+        // candidates, set when the search finishes (null until then).
+        internal sealed class ComputeResult
+        {
+            internal List<Candidate> Candidates;
+        }
+
+        // The Compute search as a resumable iterator. A non-null
+        // shouldYield is asked at the start of every origin, probe-height,
+        // direction and doorway-header iteration; true yields null so the
+        // caller can give the frame back. The checks change nothing that is
+        // computed or its order, so a sliced search ends with exactly what
+        // Compute returns. Inputs are by value: an iterator cannot take `in`.
+        internal static IEnumerator ComputeBudgeted(
+            Tile tile,
+            Bounds box,
+            int sortedIndex,
+            PlacementParams p,
+            PlacementMasks masks,
+            CameraSemanticContext semantic,
+            bool relaxed,
+            bool debug,
+            StructuralPatchRejectTally patchRejects,
+            ComputeResult output,
+            System.Func<bool> shouldYield)
+        {
+            output.Candidates = null;
             var result = new List<Candidate>(16);
-            if (tile == null || tile.Placement == null) return result;
-            if (box.size.sqrMagnitude < 1e-6f) return result;
+            if (tile == null || tile.Placement == null) { output.Candidates = result; yield break; }
+            if (box.size.sqrMagnitude < 1e-6f) { output.Candidates = result; yield break; }
 
             TilePlacementData placement = tile.Placement;
             Vector3 centerL = box.center;
@@ -367,6 +417,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
             for (int oi = 0; oi < originsXZ.Length; oi++)
             {
+                if (shouldYield != null && shouldYield()) yield return null;
                 // --- ceiling probe: up-cast from a low interior origin ------
                 Vector3 ceilOriginL = new Vector3(originsXZ[oi].x, dFloorY + CeilProbeHeightM, originsXZ[oi].y);
                 Vector3 ceilOriginW = ToWorld(placement, ceilOriginL);
@@ -405,6 +456,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 float[] probeSteps = hallwayShape ? HallwayProbeHeightStepsM : RoomProbeHeightStepsM;
                 for (int hi = 0; hi < probeSteps.Length; hi++)
                 {
+                    if (shouldYield != null && shouldYield()) yield return null;
                     float tierProbeHeightM = wallProbeHeightM + probeSteps[hi];
                     if (tierProbeHeightM > MaxMountHeightM) continue;
                     // Skip tiers whose origin would sit inside/above the ceiling.
@@ -416,6 +468,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
                     for (int di = 0; di < 8; di++)
                     {
+                        if (shouldYield != null && shouldYield()) yield return null;
                         Vector3 dirL = HorizontalDirLocal(di, ext);
                         Vector3 dirW = (placement.Rotation * dirL).normalized;
                         if (!Physics.Raycast(wallOriginW, dirW, out RaycastHit wHit, horizCast,
@@ -462,6 +515,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         SurfaceKind kind = isCorner ? SurfaceKind.Corner : SurfaceKind.Wall;
                         float aimScore;
                         string aimProfile;
+                        Vector3 aimDoorwayPos = Vector3.zero;
+                        bool hasAimDoorway = false;
 
                         // Aim: into the room (−normal) with a fixed downward pitch.
                         // Built component-wise (horizontal·cos + world-down·sin) so
@@ -472,7 +527,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         Vector3 lookDir;
                         if (!TryChooseFocusAim(mountPos, in semantic, in masks, out lookDir, out aimProfile, out aimScore) &&
                             !TryChooseHallwayAim(mountPos, kind, in semantic, out lookDir, out aimProfile, out aimScore) &&
-                            !TryChooseDoorwayAim(mountPos, in semantic, in masks, out lookDir, out aimScore))
+                            !TryChooseDoorwayAim(mountPos, in semantic, in masks, out lookDir, out aimScore, out aimDoorwayPos))
                         {
                             Vector3 intoRoom = -normalH;
                             float wallPitchRad = WallAimPitchDownDeg * Mathf.Deg2Rad;
@@ -483,6 +538,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         else if (string.IsNullOrEmpty(aimProfile))
                         {
                             aimProfile = "doorway";
+                            hasAimDoorway = aimScore > 0f;
                         }
 
                         TryAddCandidate(
@@ -490,18 +546,22 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                             kind, CameraMountMode.Wall,
                             worldFloorY, roomHeight, minUsefulCenter,
                             wHit.collider, oi, di, aimScore, aimProfile,
-                            in semantic, relaxed, debug, sortedIndex, tile);
+                            in semantic, relaxed, debug, sortedIndex, tile, hasAimDoorway, aimDoorwayPos);
                     }
                 }
             }
 
             // Hallway tiles additionally probe the wall header directly above
-            // each doorway — the deliberate hallway camera spot.
-            if (hallwayShape)
+            // each doorway — the deliberate hallway camera spot. With no
+            // doorways the header search adds and yields nothing, so skip
+            // creating its iterator.
+            if (hallwayShape && semantic.Doorways != null && semantic.Doorways.Count > 0)
             {
-                AddDoorwayHeaderCandidates(
+                IEnumerator headers = AddDoorwayHeaderCandidatesBudgeted(
                     result, tile, box, placement, worldFloorY, roomHeight, minUsefulCenter,
-                    in masks, in semantic, relaxed, debug, sortedIndex, patchRejects);
+                    masks, semantic, relaxed, debug, sortedIndex, patchRejects, shouldYield);
+                while (headers.MoveNext())
+                    yield return headers.Current;
             }
 
             // Rank best→worst, stable deterministic tiebreaks.
@@ -509,15 +569,15 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
             // Collapse near-identical candidates so the redundancy fallback
             // list offers genuinely different vantage points.
-            return Dedup(result);
+            output.Candidates = Dedup(result);
         }
 
         // Above-doorway hallway mounts: seat the camera on the wall header
         // over each doorway opening, aimed down the corridor. Mirrors the
         // interior alarm bar's above-opening logic, including the flush-
         // filler guard so a tall static door face is never mistaken for the
-        // header wall.
-        private static void AddDoorwayHeaderCandidates(
+        // header wall. Budget-checked like the ComputeBudgeted loops.
+        private static IEnumerator AddDoorwayHeaderCandidatesBudgeted(
             List<Candidate> outList,
             Tile tile,
             Bounds box,
@@ -525,19 +585,21 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             float worldFloorY,
             float roomHeight,
             float minUsefulCenter,
-            in PlacementMasks masks,
-            in CameraSemanticContext semantic,
+            PlacementMasks masks,
+            CameraSemanticContext semantic,
             bool relaxed,
             bool debug,
             int sortedIndex,
-            StructuralPatchRejectTally patchRejects)
+            StructuralPatchRejectTally patchRejects,
+            System.Func<bool> shouldYield)
         {
             IReadOnlyList<DoorwayFact> doorways = semantic.Doorways;
-            if (doorways == null) return;
+            if (doorways == null) yield break;
 
             int count = Mathf.Min(doorways.Count, 8);
             for (int i = 0; i < count; i++)
             {
+                if (shouldYield != null && shouldYield()) yield return null;
                 Vector3 doorPos = doorways[i].WorldPosition;
                 Vector3 intoTile = -doorways[i].WorldForward;
                 intoTile.y = 0f;
@@ -683,7 +745,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 c.FrustumHits, c.FrustumVoids, c.FrustumNearWall,
                 c.SupportNormal, c.HitName, c.HitLayer,
                 cornerId: 899, c.RoomHeightM,
-                c.DoorwayVisibilityScore, c.RoomFramingScore, "grand-room-overview");
+                c.DoorwayVisibilityScore, c.RoomFramingScore, "grand-room-overview",
+                c.HasAimDoorway, c.AimDoorwayWorldPos);
             return true;
         }
 
@@ -766,7 +829,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             Collider hitCol, int originIdx, int dirIdx,
             float doorwayScore, string aimProfile,
             in CameraSemanticContext semantic,
-            bool relaxed, bool debug, int sortedIndex, Tile tile)
+            bool relaxed, bool debug, int sortedIndex, Tile tile,
+            bool hasAimDoorway = false, Vector3 aimDoorwayWorldPos = default)
         {
             if (lookDir.sqrMagnitude < 1e-6f) return;
 
@@ -824,7 +888,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 gate.MountHeightAboveFloorM, gate.CenterUsefulDistM,
                 gate.FrustumHits, gate.FrustumVoids, gate.FrustumNearWall,
                 supportNormalWorld, hitName, hitLayer, cornerId, roomHeight,
-                doorwayScore, roomFramingScore, aimProfile));
+                doorwayScore, roomFramingScore, aimProfile, hasAimDoorway, aimDoorwayWorldPos));
         }
 
         private static bool TryEvaluateSafetyGates(
@@ -875,6 +939,15 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 return false;
             }
 
+            if (TileFixtureRendererCache.TryFindOverlap(tile, mountPos, rot, CameraBodyOverlapHalfExtentsM,
+                supportCollider, out string fixtureRenderer, out string fixtureToken))
+            {
+                PlacementGateTally.FixtureRenderer++;
+                if (debug) LogReject(sortedIndex, tile, kind,
+                    $"fixture-renderer renderer={fixtureRenderer} token={fixtureToken}", 0f, originIdx, dirIdx, supportCollider);
+                return false;
+            }
+
             // Pitch gate (positive = looking down).
             float pitchDeg = -Mathf.Asin(Mathf.Clamp(forward.y, -1f, 1f)) * Mathf.Rad2Deg;
             if (pitchDeg < -MaxPitchUpDeg || pitchDeg > MaxPitchDownDeg)
@@ -886,7 +959,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             // Center useful distance: how far the camera can see before the
             // default forward hits interior structure. SolidMask is deliberately
             // NOT used here: Terrain/Default can be the outside shell, and
-            // accepting those hits produced skybox-looking interior feeds.
+            // accepting those hits yields skybox-looking interior feeds.
             float centerDist;
             if (CameraPlacementSafety.Raycast(mountPos, forward, VoidProbeDistM, out RaycastHit cHit))
             {
@@ -928,7 +1001,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             return true;
         }
 
-        private static bool BodyOverlapsBlockedCollider(
+        internal static bool BodyOverlapsBlockedCollider(
             Vector3 mountPos, Quaternion rot, int mask, Collider supportCollider, out Collider blockingCollider)
         {
             blockingCollider = null;
@@ -950,7 +1023,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
         // Structural-patch gate shared by every procedural wall and ceiling
         // source: runs IsStructuralPatch with the extents for the surface kind,
-        // then the free-standing probe (#1367) against the tile-local box,
+        // then the free-standing probe against the tile-local box,
         // tallies the reject category for the tile and logs it as a
         // SURFACE_REJECT with reason patch:<reason>.
         private static bool PassesStructuralPatch(
@@ -977,7 +1050,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             return false;
         }
 
-        // Flat structural surface test (#1313). A wall or ceiling hit is a
+        // Flat structural surface test. A wall or ceiling hit is a
         // valid mount only when (1) the hit collider's bounds span at least
         // StructuralPatchLogic.MinColliderTangentExtentM along one patch axis
         // and (2) every probe of a grid over the patch (half-extents
@@ -1064,7 +1137,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             return StructuralPatchLogic.SampleOffsets(halfExtents.x, halfExtents.y);
         }
 
-        // Free-standing probe (#1367 D2). True when an accepted wall or ceiling
+        // Free-standing probe. True when an accepted wall or ceiling
         // hit is a free-standing surface (a shelf side, panel or partition
         // standing in the room): a ray cast straight into the surface (along
         // -normal, from StructuralPatchLogic.FreeStandingProbeStartM behind the
@@ -1187,16 +1260,19 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             in CameraSemanticContext semantic,
             in PlacementMasks masks,
             out Vector3 lookDir,
-            out float doorwayScore)
+            out float doorwayScore,
+            out Vector3 doorwayWorldPos)
         {
             lookDir = Vector3.zero;
             doorwayScore = 0f;
+            doorwayWorldPos = Vector3.zero;
             IReadOnlyList<DoorwayFact> doorways = semantic.Doorways;
             if (doorways == null || doorways.Count == 0) return false;
 
             bool found = false;
             float bestScore = float.NegativeInfinity;
             Vector3 bestDir = Vector3.zero;
+            Vector3 bestDoorway = Vector3.zero;
             for (int i = 0; i < doorways.Count; i++)
             {
                 Vector3 target = doorways[i].WorldPosition + Vector3.up * 1.25f;
@@ -1210,18 +1286,20 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 if (score <= bestScore) continue;
                 bestScore = score;
                 bestDir = delta / dist;
+                bestDoorway = doorways[i].WorldPosition;
                 found = true;
             }
 
             if (!found) return false;
             lookDir = bestDir;
             doorwayScore = bestScore;
+            doorwayWorldPos = bestDoorway;
             return true;
         }
 
         // A collider within 3.5 m is a fixture when its GameObject's name, or an
         // ancestor's name below the DunGen tile root, contains a
-        // StructuralPatchLogic.FixtureNameTokens fragment (#1367 P1). Ancestors
+        // StructuralPatchLogic.FixtureNameTokens fragment. Ancestors
         // count because some furniture keeps its colliders on generic children:
         // the Mansion CurvedShelf bookcase's BoxColliders are "Cube", "Cube (1)"
         // under "Colliders" under "CurvedShelf". The tile root and everything
@@ -1233,7 +1311,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 collider.transform, s_fixtureParent, s_fixtureName, s_fixtureIsTileRoot) != null;
         }
 
-        // Structural-wall resolution for an accepted wall hit (#645). The ray
+        // Structural-wall resolution for an accepted wall hit. The ray
         // continues past the first hit; only when a second wall-like surface
         // exists within ClutterDepthM AND the lateral vote (majority of the
         // four offset rays answering at the second surface's depth) proves
@@ -1320,7 +1398,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 $"depth={structuralHit.distance:F2}");
         }
 
-        // Corner-ness (#1367 D3): the mount wall already passed the patch and
+        // Corner-ness: the mount wall already passed the patch and
         // the free-standing probe; a Corner also needs a structural side wall,
         // tried on the left (+tangent) first and on the right only when the
         // left has none.

@@ -4,34 +4,26 @@ using Y4NGZCompany.Core.Compat;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// The vanilla monitor power toggle is removed entirely (2026-07-02 spec):
-    /// the red bezel button is the CCTV entry point and there is no reason to
-    /// ever power the map monitor off. The button's serialized onInteract call
-    /// is disabled by CCTVVanillaMonitorButtons; this prefix is defense in
-    /// depth for anything else that invokes SwitchScreenButton on the map
-    /// screen (other mods, the window before the takeover probe runs).
+    /// After purchase, the red bezel button controls the CCTV feed or entry
+    /// fallback rather than map power. Unpurchased, unowned maps retain vanilla power.
+    /// The serialized onInteract event is retained by CCTVVanillaMonitorButtons;
+    /// this prefix is defense in depth for anything else that invokes
+    /// SwitchScreenButton on the map screen (other mods, the window before the
+    /// takeover probe runs).
     /// SwitchScreenOn(true) is untouched, so vanilla code paths that force the
     /// screen back on (radar target switch) keep working.
     ///
-    /// #597 scoped this cancellation to the vanilla monitor wall. With
-    /// GeneralImprovements' UseBetterMonitors the map-screen power toggle is no
-    /// longer "the lower-left monitor's power": GI's SwitchScreenOn prefix turns
-    /// it into the power switch for the entire replacement monitor group
-    /// (SyncExtraMonitorsPower, on by default) and repaints its own visible
-    /// BigMiddle map surface from it. While CCTV lived on unrelated GI screens,
-    /// swallowing the call would have stranded every GI screen in whatever power
-    /// state it happened to be in.
-    ///
-    /// #600 changes the ownership picture: the CCTV feed now takes GI's MAP
-    /// surface (Monitors/BigMiddle/MScreen) by default, which is exactly what
-    /// GI's SwitchScreenOn prefix repaints through Monitors.UpdateMapMaterial.
-    /// Letting the press through there would blank our live feed to GI's
-    /// offScreenMat (and re-blank it on every subsequent press) until a reassert
-    /// pass clawed it back — a visible flicker at best. So the semantics are
-    /// vanilla parity: while CCTV owns the map screen the red bezel button is the
-    /// CCTV control and the vanilla/GI power toggle is swallowed; when it does
-    /// not (feed left on the vanilla wall, or a configured GI index that is not
-    /// the map screen), GI keeps full control of monitor power.
+    /// The cancellation applies only while CCTV owns the map screen. With
+    /// GeneralImprovements' UseBetterMonitors the map-screen power toggle is the power
+    /// switch for the entire replacement monitor group (SyncExtraMonitorsPower, on by
+    /// default): GI's SwitchScreenOn prefix repaints its BigMiddle map surface
+    /// (Monitors/BigMiddle/MScreen) through Monitors.UpdateMapMaterial. The CCTV feed
+    /// takes that surface by default, so letting the press through would blank the live
+    /// feed to GI's offScreenMat (and re-blank it on every subsequent press) until a
+    /// reassert pass restored it. So while CCTV owns the map screen the red bezel button
+    /// is the CCTV control and the vanilla/GI power toggle is swallowed; when it does not
+    /// (feed left on the vanilla wall, or a configured GI index that is not the map
+    /// screen), GI keeps full control of monitor power.
     ///
     /// Priority note: GI patches ManualCameraRenderer.SwitchScreenOn, not
     /// SwitchScreenButton, so cancelling here already means SwitchScreenOn — and
@@ -47,6 +39,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             StartOfRound sor = StartOfRound.Instance;
             if (sor == null || __instance != sor.mapScreen)
+                return true;
+
+            // Entitlement can clear before display teardown releases its bindings.
+            // Never let that short window power off a still-owned map surface.
+            if (!CCTVTerminalUnlockable.IsPurchased() &&
+                !CCTVVanillaMonitorDisplay.OwnsGeneralImprovementsMapScreen() &&
+                !CCTVVanillaMonitorDisplay.TryDescribeOwnedScreenSlot(__instance.mesh, __instance.materialIndex, out _))
                 return true;
 
             if (CCTVVanillaMonitorDisplay.IsGeneralImprovementsMonitorWallActive() &&

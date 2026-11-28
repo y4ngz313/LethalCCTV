@@ -8,6 +8,7 @@ using Unity.Netcode;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 namespace Y4NGZCompany.Facility.Mainframe
 {
     internal static class MainframeSpawnDiagnostics
@@ -82,7 +83,7 @@ namespace Y4NGZCompany.Facility.Mainframe
             }
         }
 
-        internal static void LogRawBundlePrefab(string assetName, GameObject prefab, string context)
+        internal static void LogPreparedPrefab(string assetName, GameObject prefab)
         {
             if (!DiagnosticsEnabled)
                 return;
@@ -90,18 +91,7 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (!IsMainframeAsset(assetName, prefab))
                 return;
 
-            DumpHierarchyOnce("raw-bundle-prefab", prefab, $"assetName={assetName} context={context}", "raw-bundle-prefab:" + context);
-        }
-
-        internal static void LogPreparedPrefab(string assetName, GameObject prefab, string context)
-        {
-            if (!DiagnosticsEnabled)
-                return;
-
-            if (!IsMainframeAsset(assetName, prefab))
-                return;
-
-            DumpHierarchyOnce("prepared-prefab", prefab, $"assetName={assetName} context={context}", "prepared-prefab:" + context);
+            DumpHierarchyOnce("prepared-prefab", prefab, $"assetName={assetName}", "prepared-prefab");
         }
 
         internal static void ScheduleLiveInstanceDump(GameObject root, string context)
@@ -202,14 +192,8 @@ namespace Y4NGZCompany.Facility.Mainframe
                 if (renderer == null)
                     continue;
 
-                try
-                {
-                    Bounds local = ConvertWorldBoundsToLocal(root, renderer.bounds);
-                    bounds = bounds.HasValue ? Encapsulate(bounds.Value, local) : local;
-                }
-                catch
-                {
-                }
+                Bounds local = ConvertWorldBoundsToLocal(root, renderer.bounds);
+                bounds = bounds.HasValue ? Encapsulate(bounds.Value, local) : local;
             }
 
             return bounds;
@@ -224,14 +208,8 @@ namespace Y4NGZCompany.Facility.Mainframe
                 if (collider == null)
                     continue;
 
-                try
-                {
-                    Bounds local = ConvertWorldBoundsToLocal(root, collider.bounds);
-                    bounds = bounds.HasValue ? Encapsulate(bounds.Value, local) : local;
-                }
-                catch
-                {
-                }
+                Bounds local = ConvertWorldBoundsToLocal(root, collider.bounds);
+                bounds = bounds.HasValue ? Encapsulate(bounds.Value, local) : local;
             }
 
             return bounds;
@@ -288,36 +266,21 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (renderer == null)
                 return "none";
 
-            string worldBounds = "unavailable";
-            string localBounds = "unavailable";
-            try
-            {
-                Bounds bounds = renderer.bounds;
-                worldBounds = FormatBounds(bounds);
-                localBounds = FormatBounds(ConvertWorldBoundsToLocal(node, bounds));
-            }
-            catch
-            {
-            }
+            Bounds bounds = renderer.bounds;
+            string worldBounds = FormatBounds(bounds);
+            string localBounds = FormatBounds(ConvertWorldBoundsToLocal(node, bounds));
 
             return $"type={renderer.GetType().Name},enabled={renderer.enabled},forceOff={renderer.forceRenderingOff},mesh={FormatMesh(renderer, meshFilter)},boundsWorld={worldBounds},boundsLocal={localBounds},materials={FormatMaterials(renderer)}";
         }
 
         private static string FormatMesh(Renderer renderer, MeshFilter meshFilter)
         {
-            try
-            {
-                SkinnedMeshRenderer skinned = renderer as SkinnedMeshRenderer;
-                if (skinned != null && skinned.sharedMesh != null)
-                    return $"{skinned.sharedMesh.name}(vertices={skinned.sharedMesh.vertexCount})";
+            SkinnedMeshRenderer skinned = renderer as SkinnedMeshRenderer;
+            if (skinned != null && skinned.sharedMesh != null)
+                return $"{skinned.sharedMesh.name}(vertices={skinned.sharedMesh.vertexCount})";
 
-                if (meshFilter != null && meshFilter.sharedMesh != null)
-                    return $"{meshFilter.sharedMesh.name}(vertices={meshFilter.sharedMesh.vertexCount})";
-            }
-            catch
-            {
-                return "unavailable";
-            }
+            if (meshFilter != null && meshFilter.sharedMesh != null)
+                return $"{meshFilter.sharedMesh.name}(vertices={meshFilter.sharedMesh.vertexCount})";
 
             return "none";
         }
@@ -327,32 +290,25 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (renderer == null)
                 return "none";
 
-            try
-            {
-                Material[] materials = renderer.sharedMaterials;
-                if (materials == null || materials.Length == 0)
-                    return "none";
+            Material[] materials = renderer.sharedMaterials;
+            if (materials == null || materials.Length == 0)
+                return "none";
 
-                string[] formatted = materials
-                    .Take(MaxMaterialsPerRenderer)
-                    .Select(material =>
-                    {
-                        if (material == null)
-                            return "null|shader=null";
-                        string shaderName = material.shader != null ? material.shader.name : "null";
-                        return material.name + "|shader=" + shaderName;
-                    })
-                    .ToArray();
+            string[] formatted = materials
+                .Take(MaxMaterialsPerRenderer)
+                .Select(material =>
+                {
+                    if (material == null)
+                        return "null|shader=null";
+                    string shaderName = material.shader != null ? material.shader.name : "null";
+                    return material.name + "|shader=" + shaderName;
+                })
+                .ToArray();
 
-                string suffix = materials.Length > MaxMaterialsPerRenderer
-                    ? ",+" + (materials.Length - MaxMaterialsPerRenderer)
-                    : string.Empty;
-                return string.Join(",", formatted) + suffix;
-            }
-            catch
-            {
-                return "unavailable";
-            }
+            string suffix = materials.Length > MaxMaterialsPerRenderer
+                ? ",+" + (materials.Length - MaxMaterialsPerRenderer)
+                : string.Empty;
+            return string.Join(",", formatted) + suffix;
         }
 
         private static string FormatCollider(Collider collider, Transform node)
@@ -360,17 +316,9 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (collider == null)
                 return "none";
 
-            string worldBounds = "unavailable";
-            string localBounds = "unavailable";
-            try
-            {
-                Bounds bounds = collider.bounds;
-                worldBounds = FormatBounds(bounds);
-                localBounds = FormatBounds(ConvertWorldBoundsToLocal(node, bounds));
-            }
-            catch
-            {
-            }
+            Bounds bounds = collider.bounds;
+            string worldBounds = FormatBounds(bounds);
+            string localBounds = FormatBounds(ConvertWorldBoundsToLocal(node, bounds));
 
             return $"type={collider.GetType().Name},enabled={collider.enabled},trigger={collider.isTrigger},boundsWorld={worldBounds},boundsLocal={localBounds}";
         }
@@ -406,8 +354,10 @@ namespace Y4NGZCompany.Facility.Mainframe
                     return value != null ? value.ToString() : "null";
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (LogGate.Once("LethalCCTV.MainframeDiag.networkObjectHash"))
+                    CctvModuleConfig.Log?.LogWarning($"{HierarchyPrefix} NetworkObject hash read failed: {ex.Message}");
             }
 
             return "unavailable";
@@ -433,14 +383,7 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (root == null)
                 return "<null>";
 
-            try
-            {
-                return root.scene.IsValid() ? root.scene.name : "<invalid>";
-            }
-            catch
-            {
-                return "<unavailable>";
-            }
+            return root.scene.IsValid() ? root.scene.name : "<invalid>";
         }
 
         private static string SafeTag(GameObject go)
@@ -448,14 +391,7 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (go == null)
                 return "null";
 
-            try
-            {
-                return go.tag;
-            }
-            catch
-            {
-                return "unavailable";
-            }
+            return go.tag;
         }
 
         private static string GetHierarchyPath(Transform transform)

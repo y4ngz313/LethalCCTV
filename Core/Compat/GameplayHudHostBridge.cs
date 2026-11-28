@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
 
@@ -35,6 +36,9 @@ namespace Y4NGZCompany.Core.Compat
         private static PropertyInfo _sourceCanvasProperty;
         private static PropertyInfo _edgeAlertLayerProperty;
         private static PropertyInfo _isVisibleProperty;
+        private static bool _readReported;
+
+        private const string ArcsEffect = "CCTV spotting arcs draw on vanilla's HUD canvas instead of the shared HUD layer for the session";
 
         /// <summary>
         /// The themed HUD canvas when the contracts plugin is present and has built one,
@@ -52,8 +56,9 @@ namespace Y4NGZCompany.Core.Compat
                 {
                     return _sourceCanvasProperty.GetValue(host) as Canvas;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ReadFailed(_sourceCanvasProperty, ex, ArcsEffect);
                     return null;
                 }
             }
@@ -75,8 +80,9 @@ namespace Y4NGZCompany.Core.Compat
                 {
                     return _edgeAlertLayerProperty.GetValue(host) as Transform;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ReadFailed(_edgeAlertLayerProperty, ex, ArcsEffect);
                     return null;
                 }
             }
@@ -98,8 +104,9 @@ namespace Y4NGZCompany.Core.Compat
                 {
                     return !(_isVisibleProperty.GetValue(null) is bool visible) || visible;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    ReadFailed(_isVisibleProperty, ex, "CCTV overlays ignore the gameplay-HUD visibility gate for the session");
                     _isVisibleProperty = null;
                     return true;
                 }
@@ -119,11 +126,28 @@ namespace Y4NGZCompany.Core.Compat
                 var instance = _instanceProperty.GetValue(null) as UnityEngine.Object;
                 return instance != null ? instance : null;
             }
-            catch
+            catch (Exception ex)
             {
+                ReadFailed(_instanceProperty, ex, ArcsEffect);
                 _instanceProperty = null;
                 return null;
             }
+        }
+
+        // One line per session: the failed reads here repeat per frame, so the latch comes first and
+        // nothing is built after the first failure.
+        private static void ReadFailed(MemberInfo property, Exception ex, string effect)
+        {
+            if (_readReported)
+                return;
+            _readReported = true;
+
+            Exception cause = ex.InnerException ?? ex;
+            BridgeShapeWarnings.Report(
+                nameof(GameplayHudHostBridge),
+                CompanyAssemblyBridge.UI_PLUGIN_GUID,
+                $"a working {property.DeclaringType?.Name}.{property.Name} ({cause.GetType().Name}: {cause.Message})",
+                effect);
         }
 
         private static void Resolve()
@@ -137,29 +161,41 @@ namespace Y4NGZCompany.Core.Compat
             const BindingFlags InstanceMembers =
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
+            var missing = new List<string>();
             try
             {
                 Type hostType = CompanyAssemblyBridge.ResolveUiType(UiHostTypeName)
                     ?? CompanyAssemblyBridge.ResolveContractedType(HostTypeName);
-                if (hostType != null)
+                if (hostType == null)
                 {
-                    _instanceProperty = hostType.GetProperty("Instance", StaticMembers);
-                    _sourceCanvasProperty = hostType.GetProperty("SourceCanvas", InstanceMembers);
-                    _edgeAlertLayerProperty = hostType.GetProperty("EdgeAlertLayer", InstanceMembers);
+                    missing.Add(UiHostTypeName);
+                }
+                else
+                {
+                    _instanceProperty = CompanyAssemblyBridge.Found(hostType.GetProperty("Instance", StaticMembers), "GameplayHudHost.Instance", missing);
+                    _sourceCanvasProperty = CompanyAssemblyBridge.Found(hostType.GetProperty("SourceCanvas", InstanceMembers), "GameplayHudHost.SourceCanvas", missing);
+                    _edgeAlertLayerProperty = CompanyAssemblyBridge.Found(hostType.GetProperty("EdgeAlertLayer", InstanceMembers), "GameplayHudHost.EdgeAlertLayer", missing);
                 }
 
                 Type visibilityType = CompanyAssemblyBridge.ResolveUiType(UiVisibilityTypeName)
                     ?? CompanyAssemblyBridge.ResolveContractedType(VisibilityTypeName);
-                if (visibilityType != null)
-                    _isVisibleProperty = visibilityType.GetProperty("IsVisible", StaticMembers);
+                if (visibilityType == null)
+                    missing.Add(UiVisibilityTypeName);
+                else
+                    _isVisibleProperty = CompanyAssemblyBridge.Found(visibilityType.GetProperty("IsVisible", StaticMembers), "GameplayUiVisibility.IsVisible", missing);
             }
-            catch
+            catch (Exception ex)
             {
                 _instanceProperty = null;
                 _sourceCanvasProperty = null;
                 _edgeAlertLayerProperty = null;
                 _isVisibleProperty = null;
+                Exception cause = ex.InnerException ?? ex;
+                missing.Add($"the HUD host types ({cause.GetType().Name}: {cause.Message})");
             }
+
+            if (missing.Count != 0)
+                BridgeShapeWarnings.Report(nameof(GameplayHudHostBridge), CompanyAssemblyBridge.UI_PLUGIN_GUID, string.Join(", ", missing), ArcsEffect);
         }
     }
 }

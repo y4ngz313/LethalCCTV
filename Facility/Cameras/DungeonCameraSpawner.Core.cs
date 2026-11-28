@@ -30,11 +30,45 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private static bool s_spawnPipelineRunning;
 
-        /// <summary>True while the placement pass runs. #1283: the pass completes inside the
-        /// dungeon-finished event, so only code it calls (the CamerasReady handlers) can see
-        /// true. Anything that snapshots the live CCTVCamera set to derive a free camera index
-        /// (see InteriorSupportCameraInjector) consults this to avoid racing the pipeline.</summary>
+        /// <summary>True from the start of the placement pass until CamerasReady has been raised
+        /// and returned. #1516: placement and camera index assignment still complete inside the
+        /// dungeon-finished event, but the physical props are then built a budgeted slice per frame
+        /// (StepStagedPropPass) and the flag stays set until that staged pass raises CamerasReady.
+        /// Anything that snapshots the live CCTVCamera set to derive a free camera index or
+        /// registers a supplementary camera (see InteriorSupportCameraInjector) consults this to
+        /// avoid racing the pipeline, and CCTVCameraVisual leaves its LateUpdate retry to the
+        /// staged pass while it is set.</summary>
         public static bool SpawnPipelineInProgress => s_spawnPipelineRunning;
+
+        // #1516: the staged prop pass. Its queue is _spawnedCameras itself, in camera order from
+        // this cursor, so it can never hold a camera the pass did not place; a regenerated or
+        // vanished dungeon cancels it and the pending builds go with it. The arming frame is the
+        // dungeon-finished event's; the first slice runs on the frame after it. 3 ms is the slice
+        // the other round-start passes use (InteriorAlarmSpawner, RadarOverlay prewarm).
+        private const double StagedPropFrameBudgetMilliseconds = 3.0;
+        private static readonly long StagedPropFrameBudgetTicks =
+            (long)(StagedPropFrameBudgetMilliseconds * Stopwatch.Frequency / 1000.0);
+        private bool _stagedPropPassPending;
+        private int _stagedPropCursor;
+        private int _stagedPropArmedFrame;
+        private Dungeon _stagedPropDungeon;
+
+        // #1516: one id per camera pass, advanced when a pass starts or a staged one is cancelled.
+        // The CamerasReady follow-ups capture it and stop once it moves on, because the next pass
+        // refills _spawnedCameras, the list they were handed, with its own holders.
+        private int _passGeneration;
+
+        // #1516: stage timers behind the one camera-spawn line, in Stopwatch ticks. The props
+        // stage is the sum of its per-frame slices; _placementStartedAt is stamped by
+        // RunSpawnPipeline where selection ends and placement begins.
+        private long _physicsSyncTicks;
+        private long _selectionTicks;
+        private long _placementTicks;
+        private long _placementStartedAt;
+        private long _propTicks;
+        private long _propWorstSliceTicks;
+        private int _propFrames;
+        private long _camerasReadyTicks;
 
         // MAIN entrance (entranceId == 0) captured during BuildEntranceTileSets:
         // the promotion pass guarantees this tile a camera and the mount pass
@@ -65,6 +99,15 @@ namespace Y4NGZCompany.Facility.Cameras
         public IReadOnlyList<CCTVCamera> SpawnedCameras => _spawnedCameras;
         public event Action<IReadOnlyList<CCTVCamera>> CamerasReady;
 
+        /// <summary>#1516: the current camera pass's id. It changes when a pass starts or a staged
+        /// pass is cancelled.</summary>
+        internal int PassGeneration => _passGeneration;
+
+        /// <summary>#1516: raised when a camera pass starts or a staged one is cancelled. The
+        /// previous pass's CamerasReady follow-ups must stop: its holders are about to go, and the
+        /// camera list it was handed is reused by the next pass.</summary>
+        internal event Action PassSuperseded;
+
         public void Subscribe(RoundManager roundManager)
         {
             if (roundManager == null) return;
@@ -85,10 +128,12 @@ namespace Y4NGZCompany.Facility.Cameras
 
         // #1283. Raised inside vanilla RoundManager.FinishGeneratingLevel, after the NavMesh
         // bake and before FinishedGeneratingLevelServerRpc: under the loading screen and before
-        // "Players finished generating the new floor". The whole pass (placement, props,
-        // CamerasReady and its inline follow-ups) completes inside this call, so its cost lands
-        // in the loading freeze instead of a hitch after it. Nothing may escape: an exception
-        // here would skip the ServerRpc and hang the level load for every player.
+        // "Players finished generating the new floor". Selection, placement, camera index
+        // assignment and the host reservations complete inside this call, so their cost lands in
+        // the loading freeze instead of a hitch after it. #1516: the physical props are then
+        // built a budgeted slice per frame and CamerasReady follows the last one. Nothing may
+        // escape: an exception here would skip the ServerRpc and hang the level load for every
+        // player.
         private void OnDungeonFinished()
         {
             try
@@ -101,37 +146,212 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
-        // Runs the pass to completion. An exception inside it is logged once and ends the pass
-        // without CamerasReady; the in-progress flag, the perf line and the authored placement
-        // report complete either way.
+        // Runs the synchronous part of the pass and stages its props. An exception inside it is
+        // logged once and ends the pass without CamerasReady; the in-progress flag, the perf line
+        // and the authored placement report complete either way.
         private void RunSpawnPipelineSafe()
         {
+            // #1516: a pass still building the previous dungeon's props is dropped first, so its
+            // pending builds never reach this pass, and the previous pass's CamerasReady follow-ups
+            // stop; ClearPriorRunIfAny then destroys its cameras, built or not.
+            CancelStagedPropPass("regen");
+            SupersedePreviousPass();
+            ResetStageTimers();
+
             // #1271: the pass raycasts inside this frame, before a physics step would sync the
             // transforms of objects moved or spawned since the last one.
+            long syncStartedAt = Stopwatch.GetTimestamp();
             Physics.SyncTransforms();
-            Stopwatch total = Stopwatch.StartNew();
+            long passStartedAt = Stopwatch.GetTimestamp();
+            _physicsSyncTicks = passStartedAt - syncStartedAt;
             s_spawnPipelineRunning = true;
+            bool placed = false;
             try
             {
                 RunSpawnPipeline();
+                placed = true;
             }
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log.LogError($"[LethalCCTV] DungeonCameraSpawner threw: {ex}");
             }
-            finally
+
+            long passEndedAt = Stopwatch.GetTimestamp();
+            long placementStartedAt = _placementStartedAt != 0L ? _placementStartedAt : passEndedAt;
+            _selectionTicks = placementStartedAt - passStartedAt;
+            _placementTicks = passEndedAt - placementStartedAt;
+
+            if (placed)
+                BeginStagedPropPass();
+            else
+                FinishSpawnPass();
+        }
+
+        // #1516: stages the props of the cameras this pass placed. With nothing to build (no
+        // cameras, or physical visuals off) the pass completes here, inside the event, as before.
+        private void BeginStagedPropPass()
+        {
+            _stagedPropCursor = 0;
+            _stagedPropDungeon = ResolveDungeonOrNull();
+            if (_stagedPropDungeon == null || !AnyPropBuildPending())
             {
-                s_spawnPipelineRunning = false;
+                CompleteSpawnPass();
+                return;
             }
 
-            // #716 — one Info line per round. The total includes the CamerasReady follow-ups
-            // that run inside the pass.
-            total.Stop();
-            SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV.Perf] camera-spawn total={total.Elapsed.TotalMilliseconds:0.00}ms " +
-                $"cameras={_spawnedCameras.Count} mode=load");
+            _stagedPropArmedFrame = Time.frameCount;
+            _stagedPropPassPending = true;
+        }
+
+        private bool AnyPropBuildPending()
+        {
+            for (int i = 0; i < _spawnedCameras.Count; i++)
+            {
+                if (CCTVCameraVisual.IsBuildPending(_spawnedCameras[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>#1516: one budgeted slice of the staged prop pass. SurveillanceBootstrap's
+        /// LateUpdate calls it while <see cref="SpawnPipelineInProgress"/>; the arming frame is
+        /// skipped so the dungeon-finished event carries none of the prop work. Props are built in
+        /// camera order, at least one per slice, until the next build would cross the budget at
+        /// the pass's mean build cost; the slice that builds the last one raises CamerasReady.
+        /// Building a prop never touches a camera's index, label, pose or list position. The
+        /// pending flag is this continuation's token: every cancel clears it before the pass id
+        /// moves on, so a slice only ever runs for the pass that armed it.</summary>
+        internal void StepStagedPropPass()
+        {
+            if (!_stagedPropPassPending || Time.frameCount == _stagedPropArmedFrame) return;
+
+            // A dungeon that went away (scene unload, disconnect) takes its cameras with it.
+            Dungeon dungeon = ResolveDungeonOrNull();
+            if (dungeon == null || !ReferenceEquals(dungeon, _stagedPropDungeon))
+            {
+                CancelStagedPropPass("dungeon-changed");
+                return;
+            }
+
+            long sliceStartedAt = Stopwatch.GetTimestamp();
+            long deadline = sliceStartedAt + StagedPropFrameBudgetTicks;
+            int count = _spawnedCameras.Count;
+            bool builtThisSlice = false;
+            while (_stagedPropCursor < count)
+            {
+                if (builtThisSlice)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    long meanBuildTicks = (_propTicks + now - sliceStartedAt) / _stagedPropCursor;
+                    if (now + meanBuildTicks > deadline) break;
+                }
+
+                CCTVCameraVisual.BuildNow(_spawnedCameras[_stagedPropCursor++]);
+                builtThisSlice = true;
+            }
+
+            long sliceTicks = Stopwatch.GetTimestamp() - sliceStartedAt;
+            _propTicks += sliceTicks;
+            _propFrames++;
+            if (sliceTicks > _propWorstSliceTicks) _propWorstSliceTicks = sliceTicks;
+
+            if (_stagedPropCursor >= count)
+                CompleteSpawnPass();
+        }
+
+        /// <summary>#1516: drops a staged prop pass that has not raised CamerasReady: a newer
+        /// dungeon (regen), a vanished one, the round reset, or the bootstrap going down. Its
+        /// unbuilt props are discarded with it (their visuals disabled, so the LateUpdate retry
+        /// does not build them all in one frame either), nothing is raised, the in-progress flag
+        /// clears and the pass id moves on.</summary>
+        internal void CancelStagedPropPass(string reason)
+        {
+            if (!_stagedPropPassPending) return;
+
+            _stagedPropPassPending = false;
+            _stagedPropDungeon = null;
+            s_spawnPipelineRunning = false;
+            for (int i = _stagedPropCursor; i < _spawnedCameras.Count; i++)
+                CCTVCameraVisual.DiscardPendingBuild(_spawnedCameras[i]);
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV.Perf] camera-spawn cancelled reason={reason} cameras={_spawnedCameras.Count} " +
+                $"propsDone={_stagedPropCursor} propFrames={_propFrames}");
+            SupersedePreviousPass();
+        }
+
+        private void SupersedePreviousPass()
+        {
+            _passGeneration++;
+            try
+            {
+                PassSuperseded?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogError($"[LethalCCTV] DungeonCameraSpawner PassSuperseded handler threw: {ex}");
+            }
+        }
+
+        // CamerasReady is raised while SpawnPipelineInProgress is still set; the flag clears once
+        // the handlers have returned (or thrown).
+        private void CompleteSpawnPass()
+        {
+            _stagedPropPassPending = false;
+            _stagedPropDungeon = null;
+            long startedAt = Stopwatch.GetTimestamp();
+            try
+            {
+                CamerasReady?.Invoke(_spawnedCameras);
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogError($"[LethalCCTV] DungeonCameraSpawner CamerasReady handler threw: {ex}");
+            }
+            _camerasReadyTicks = Stopwatch.GetTimestamp() - startedAt;
+            FinishSpawnPass();
+        }
+
+        private void FinishSpawnPass()
+        {
+            s_spawnPipelineRunning = false;
+
+            // #716 — one line per round; #1516 splits it by stage. total is the CCTV main-thread
+            // work of the pass: the in-event stages, the prop slices over propFrames frames, and
+            // the CamerasReady follow-ups that run inside the raise. #1405: Info only above
+            // 20 ms; a healthy round is Debug.
+            double physicsSync = TicksToMilliseconds(_physicsSyncTicks);
+            double selection = TicksToMilliseconds(_selectionTicks);
+            double placement = TicksToMilliseconds(_placementTicks);
+            double props = TicksToMilliseconds(_propTicks);
+            double camerasReady = TicksToMilliseconds(_camerasReadyTicks);
+            double totalMilliseconds = physicsSync + selection + placement + props + camerasReady;
+            SurveillanceBootstrap.LogAt(
+                SurveillanceBootstrap.Log,
+                CctvDiagnosticLogPolicy.RoundReceipt(totalMilliseconds),
+                $"[LethalCCTV.Perf] camera-spawn total={totalMilliseconds:0.00}ms " +
+                $"cameras={_spawnedCameras.Count} mode=load physicsSync={physicsSync:0.00}ms " +
+                $"selection={selection:0.00}ms placement={placement:0.00}ms props={props:0.00}ms " +
+                $"propFrames={_propFrames} propWorstSlice={TicksToMilliseconds(_propWorstSliceTicks):0.00}ms " +
+                $"camerasReady={camerasReady:0.00}ms");
             AuthoredPlacementRoundReport.NotifyCameraPassComplete(
                 RoundManager.Instance != null && RoundManager.Instance.IsServer);
+        }
+
+        private void ResetStageTimers()
+        {
+            _physicsSyncTicks = 0L;
+            _selectionTicks = 0L;
+            _placementTicks = 0L;
+            _placementStartedAt = 0L;
+            _propTicks = 0L;
+            _propWorstSliceTicks = 0L;
+            _propFrames = 0;
+            _camerasReadyTicks = 0L;
+        }
+
+        private static double TicksToMilliseconds(long ticks)
+        {
+            return ticks * 1000.0 / Stopwatch.Frequency;
         }
 
         // #1283 — a dungeon-side EntranceTeleport's pad where its spawned prop will hold it.

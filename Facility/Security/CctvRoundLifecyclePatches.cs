@@ -1,5 +1,6 @@
 using HarmonyLib;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 using Y4NGZCompany.Facility.Interior;
 using Y4NGZCompany.Facility.Stash;
 
@@ -52,6 +53,16 @@ namespace Y4NGZCompany.Facility.Security
     [HarmonyPatch]
     internal static class CctvRoundLifecyclePatches
     {
+        // The host commits a landing only in ship phase. A debug security force set before this
+        // point belongs to this landing's roll; one set later waits for the next landing.
+        [HarmonyPatch(typeof(StartOfRound), "StartGame")]
+        [HarmonyPrefix]
+        private static void OnStartGame(StartOfRound __instance)
+        {
+            if (__instance.inShipPhase && CctvNetworkRole.IsServer())
+                SecurityTripDirector.ForcedSecurity.NoteLandingStarted();
+        }
+
         [HarmonyPatch(typeof(StartOfRound), "SetShipReadyToLand")]
         [HarmonyPostfix]
         private static void OnSetShipReadyToLand()
@@ -64,6 +75,9 @@ namespace Y4NGZCompany.Facility.Security
         private static void OnShipLeave()
         {
             ResetRound();
+            // A one-shot force ends with its landing, used or not; a sticky one stays.
+            if (CctvNetworkRole.IsServer())
+                SecurityTripDirector.ForcedSecurity.NoteShipLeft();
         }
 
         [HarmonyPatch(typeof(StartOfRound), "EndOfGameClientRpc")]
@@ -78,6 +92,9 @@ namespace Y4NGZCompany.Facility.Security
         private static void OnDisconnect()
         {
             ResetRound();
+            // Not host-gated: the netcode role may already be gone here, and only the host ever
+            // sets the force.
+            SecurityTripDirector.ForcedSecurity.Clear();
         }
 
         /// <summary>
@@ -93,11 +110,21 @@ namespace Y4NGZCompany.Facility.Security
         {
             try
             {
+                // #1516: first, so a camera pass still staging its props cannot raise CamerasReady
+                // later and refill the registry, shutdown state and alarms this reset clears.
+                SurveillanceBootstrap.CameraSpawner?.CancelStagedPropPass("round-reset");
                 CctvSupportState.ResetRunState();
-                CctvAlarmSystem.ResetRunState();
                 CctvSecurityDirector.ResetRound();
+                // #1741: the responses reset before the profile owner, so their resets still read
+                // this round's profile.
+                SecurityShutdownService.ResetRound();
+                SecurityMarkService.ResetRound();
+                SecurityTripDirector.ResetRound();
                 CctvSecurityCameraRegistry.ResetRound();
                 CctvCameraShutdownSync.ResetRound();
+                // #1525 S7b: ship hull feed holders outlive the round (facility holders die with the
+                // interior), so their disabled/broken latches go with the shutdown sets that set them.
+                LethalCCTV.Api.ShipCameraFeeds.ResetRoundState();
                 InteriorAlarmSpawner.ResetRound();
                 MainframeProtocolDirector.ResetRound();
                 // #716 G4: the keypad overlay is a static singleton holding a canvas parented to
@@ -123,6 +150,9 @@ namespace Y4NGZCompany.Facility.Security
                 // references early; a missed reset cannot serve last round's values.
                 Y4NGZCompany.Facility.Cameras.DungeonCameraSpawner.ResetTileAabbCache();
                 Y4NGZCompany.Facility.Cameras.Placement.PlacementMask.ResetRoundCache();
+                // #1741 X4: a live mainframe PA ends with the round (or the lobby): the operator here
+                // releases it for everyone and the voice forced 2D here goes back to vanilla.
+                Y4NGZCompany.Facility.Cameras.CctvIntercomPa.ResetRound();
             }
             catch (System.Exception ex)
             {

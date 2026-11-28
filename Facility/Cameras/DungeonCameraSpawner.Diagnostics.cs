@@ -13,10 +13,9 @@ namespace Y4NGZCompany.Facility.Cameras
 {
     public sealed partial class DungeonCameraSpawner
     {
-        // T5 — placement diagnostic report. Summary line is ALWAYS-ON
-        // (single line, low strip-debt at the eventual close-out).
-        // Verbose per-component and per-pick lines are gated behind
-        // placement debug logging per the signed-off verbosity decision.
+        // Placement diagnostic report. The summary line is always on (a single
+        // line); verbose per-component and per-pick lines are gated behind
+        // placement debug logging.
         private void EmitPlacementDiagnosticReport(
             IReadOnlyList<RoomComponent> components,
             IReadOnlyList<CameraPick> rawPicks,
@@ -75,8 +74,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     $"[LethalCCTV] Cap engaged: {(capEngaged ? "yes" : "no")}. Dropped: {droppedCount} picks (cap={cap}). Final count: {cappedCount}.");
             }
 
-            // Always-on summary line — survives the eventual diagnostic
-            // strip-out close-out.
+            // Always-on summary line.
             SurveillanceBootstrap.Log.LogInfo(
                 $"[LethalCCTV] PLACEMENT summary: {componentCount} components → {rawCount} proposed → {cappedCount} after cap " +
                 $"(capEngaged={capEngaged}, dropped={droppedCount}). Counts vary per dungeon roll — expected per SPEC " +
@@ -88,7 +86,7 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
-        // Phase 1.8 — Gate A. Per-tile room-vs-corridor verdict using the
+        // Gate A. Per-tile room-vs-corridor verdict using the
         // TileExclusionFilter.IsCorridor predicate, independent of any other
         // exclusion rules so the user sees the raw classification (a tile
         // excluded as "mineshaft" or "fire-exit" elsewhere still shows its
@@ -105,8 +103,8 @@ namespace Y4NGZCompany.Facility.Cameras
         //      "Cellar", "Storage", "Kitchen", "Dining", "Library",
         //      "Ballroom", "Office", "Bathroom"). A genuinely small room
         //      that fails both heuristic thresholds is exactly the kind of
-        //      blind spot the SPEC warned about — easier to spot in the
-        //      report than to discover as a coverage gap after deploy.
+        //      blind spot that is easier to spot in the report than to
+        //      discover as a coverage gap after deploy.
         private void EmitGateAClassificationReport(IReadOnlyList<Tile> allTiles)
         {
             int totalTiles = allTiles != null ? allTiles.Count : 0;
@@ -128,24 +126,18 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             }
 
-            // Phase 1.8 Gate 1 — DunGen doorway-graph probe. Logged before
-            // the per-tile verdict block so the data-soundness header is
-            // human-visible up front. We don't change the size-based
-            // classifier here; this is investigation-only instrumentation
-            // for verifying that connected-doorway degree is a usable
-            // signal for the Gate 2 revision (project lesson from the
-            // mineshaft tag-rebind: never trust a DunGen API surface
-            // without confirming the data is populated on the
-            // actually-instantiated dungeon under test).
+            // DunGen doorway-graph probe. Logged before the per-tile verdict
+            // block so the data-soundness header is human-visible up front.
+            // It does not change the size-based classifier. An API surface
+            // existing is not the same as its data being populated, so the
+            // probe confirms the doorway lists on the dungeon under test.
             //
-            // Static evidence (decompiled DunGen + vanilla LC usage):
             //   Tile.AllDoorways      : List<Doorway>  (every socket on the tile)
             //   Tile.UsedDoorways     : List<Doorway>  (connected subset)
             //   Doorway.ConnectedDoorway : Doorway     (nullable peer)
             // Vanilla code (RoundManager.cs ~918, AdjacentRoomCullingModified
             // ~396) iterates UsedDoorways inside the same post-generation
-            // event we hook, so connected degree == UsedDoorways.Count is
-            // the natural runtime signal. Probe confirms on this dungeon.
+            // event we hook, so connected degree == UsedDoorways.Count.
             int tilesWithAllDoorways = 0;
             int tilesWithUsedDoorways = 0;
             int tilesWithStaleConnection = 0;
@@ -193,10 +185,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     suspiciousDropped++;
                 }
 
-                // Gate 1 probe columns. -1 sentinel surfaces a null list
-                // (the failure mode the project's mineshaft incident
-                // taught us to catch — "API surface exists" is not the
-                // same as "data is populated").
+                // Gate 1 probe columns. -1 sentinel surfaces a null list.
                 int allDoorwayCount = -1;
                 int connectedDegree = -1;
                 int staleConn = 0;
@@ -271,14 +260,11 @@ namespace Y4NGZCompany.Facility.Cameras
                 SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] Gate A: no suspicious-dropped tiles (no room-named tile fell into the corridor bucket).");
             }
 
-            // Phase 1.8 Gate 1 — doorway-graph data-soundness + degree
+            // Gate 1 — doorway-graph data-soundness + degree
             // distribution. Reads the per-tile probe data accumulated in
-            // pass 1. The "stale" count is the data-trap-equivalent of
-            // the mineshaft tag-rebind: a UsedDoorways entry that exists
-            // but whose ConnectedDoorway is null means the list is not
-            // a reliable "connected peers" signal on this dungeon — if
-            // that count is non-zero the Gate 2 revision should fall
-            // back to a hybrid heuristic rather than trust the degree.
+            // pass 1. The "stale" count flags a UsedDoorways entry that
+            // exists but whose ConnectedDoorway is null: the list is then
+            // not a reliable "connected peers" signal on this dungeon.
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] ------------------------------------------------------------");
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] Gate 1 probe — DunGen doorway-graph readout:");
             SurveillanceBootstrap.Log.LogInfo(
@@ -341,21 +327,16 @@ namespace Y4NGZCompany.Facility.Cameras
             return false;
         }
 
-        // Phase 1.9 — full-coverage bounds probe. Three boxes per tile,
-        // because the Phase 1.9 corner placement read placement.LocalBounds
-        // (Cecil-confirmed tile-local AABB) while DunGen's tile.Bounds is
-        // frame-unspecified and may return the world AABB — back-solving
-        // observed manor localPos.y ≈ 15m against the 0.85 height fraction
-        // showed the actual box it read (LocalBounds) is ~17.6m tall, close
-        // to but not the same as the 20–24m tile.Bounds rows the prior
-        // probe logged. The geometry fix's safety property is
+        // Full-coverage bounds probe. Three boxes per tile:
+        // placement.LocalBounds is the Cecil-confirmed tile-local AABB, while
+        // DunGen's tile.Bounds is frame-unspecified and may return the world
+        // AABB (a manor's LocalBounds is ~17.6m tall against 20–24m for
+        // tile.Bounds). The safety property is
         // "facility worldAABB.y ≈ facility LocalBounds.y" (within a few
-        // cm); logging all three lets the next two rolls (facility +
-        // manor) certify that property cheaply before any code change.
+        // cm); logging all three lets a roll certify that property cheaply.
         // Per-tile in-set flags + the post-loop summary resolve whether
         // degenerate-worldAABB tiles overlap the existing entrance /
-        // fire-exit exclusion set — if degenerates are already excluded
-        // from placement, the §4 fallback is moot.
+        // fire-exit exclusion set.
         private static void LogTileBoundsProbe(
             IReadOnlyList<Tile> allTiles,
             HashSet<Tile> entranceTiles,
@@ -404,15 +385,12 @@ namespace Y4NGZCompany.Facility.Cameras
                 $"Decision rule: if facility worldAABB.y ≈ facility LocalBounds.y across rows, the Phase 1.9 fix is safe to swap LocalBounds→worldAABB. " +
                 $"If degenerate set overlaps entirely with E/F sets, the §4 fallback is moot (those tiles are already excluded from placement).");
 
-            // Phase 1.9b — shaft-tile entry-floor probe. For each tile
-            // that the Phase 1.9 corner placement routed to wall-mount (tile-local
-            // worldAABB.y > wallMountMinRoomHeightM), log the
-            // candidates for "the floor the wall camera SHOULD
+            // Shaft-tile entry-floor probe. For each tile routed to
+            // wall-mount (tile-local worldAABB.y > wallMountMinRoomHeightM),
+            // log the candidates for "the floor the wall camera should
             // reference":
-            //   - localAABB.y range — the CURRENT reference is min.y,
-            //     suspected wrong on multi-storey shafts because it
-            //     points at the bottom of the shaft, not the entry
-            //     floor.
+            //   - localAABB.y range — min.y points at the bottom of a
+            //     multi-storey shaft, not the entry floor.
             //   - Placement.Position.worldY — grounds local 0 against
             //     the world-Y values already shown by camera-instantiation
             //     log lines.
@@ -422,8 +400,8 @@ namespace Y4NGZCompany.Facility.Cameras
             //
             // Doorway tile-local Y is derived through the SAME
             // Placement-based TRS inverse used by ComputeWorldAabbLocal,
-            // not tile.transform.worldToLocalMatrix (which misaligned
-            // on rotated tiles in P1.9 Factory testing).
+            // not tile.transform.worldToLocalMatrix (which misaligns
+            // on rotated tiles).
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] ------------------------------------------------------------");
             SurveillanceBootstrap.Log.LogInfo(
                 $"[LethalCCTV] Shaft-tile entry-floor probe (P1.9b §3): tiles with tile-local worldAABB.y > {wallMountMinRoomHeightM:F1}m → wall-mount candidates. " +
@@ -471,7 +449,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 if (doorwayCount == 0) { shaftsWithNoDoorways++; doorwayBuf.Append("<none>"); }
                 // >1m vertical spread across this tile's connected doorways
                 // = "shaft connects on multiple floors" — the ambiguous case
-                // §3 calls out (fix needs a rule for which level to pick).
+                // (a rule is needed for which level to pick).
                 if (doorwayCount > 1 && (maxDwY - minDwY) > 1.0f) shaftsMultiLevel++;
 
                 SurveillanceBootstrap.Log.LogInfo(
@@ -503,29 +481,22 @@ namespace Y4NGZCompany.Facility.Cameras
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] ============================================================");
         }
 
-        // Phase 1.9 — tile-local twin of ComputeWorldAabb. Same mesh walk,
+        // Tile-local twin of ComputeWorldAabb. Same mesh walk,
         // only the starting matrix changes: compose tileWorldToLocal with
         // each MeshFilter's localToWorldMatrix BEFORE applying the
         // Σ|m_ij|·ext_j extent-expansion trick, so encapsulation happens
-        // in tile-local space from the start. Approach (a) per the P1.9
-        // diagnostic — never world-then-reaxis-into-local, because re-
-        // axis-alignment on rotated tiles inflates extents and reintroduces
-        // a smaller version of the bug this fix exists to kill.
+        // in tile-local space from the start — never world-then-reaxis-into-local,
+        // because re-axis-alignment on rotated tiles inflates extents.
         //
         // tileWorldToLocal is derived from tile.Placement (the DunGen
         // source-of-truth TRS): tile.transform.worldToLocalMatrix is NOT
-        // used here because it was observed to misalign on rotated tiles in
-        // Factory testing.
+        // used here because it misaligns on rotated tiles.
         //
         // Degenerate return matches ComputeWorldAabb: zero-size Bounds at
         // the origin (in tile-local that's Vector3.zero) when no child
         // MeshFilter exists or every sharedMesh is null. Callers check
         // size.sqrMagnitude and probe the tile's LocalBounds (FallbackBox)
         // instead in that case.
-        // Exposed as internal (was private) so Cameras/Probe/PlacementProbe
-        // can call the SAME tile-local AABB the P1.9 placement consumes —
-        // duplicating the implementation in the probe would risk drift on
-        // any future Approach-(a) refinement.
         internal static Bounds ComputeWorldAabbLocal(Tile tile)
         {
             if (tile == null || tile.Placement == null)
@@ -533,48 +504,72 @@ namespace Y4NGZCompany.Facility.Cameras
                 return new Bounds(Vector3.zero, Vector3.zero);
             }
 
-            // #1271: EntranceRoom.Pick, the promotions, each pick, the support-camera
-            // injector and the radar feeds all ask for the same tiles, and each call
-            // walked the tile with GetComponentsInChildren<MeshFilter>. The result is a
+            // EntranceRoom.Pick, the promotions, each pick, the support-camera
+            // injector and the radar feeds all ask for the same tiles, and walking a
+            // tile costs a GetComponentsInChildren<MeshFilter>. The result is a
             // function of the tile's Placement (fixed after generation) and the transforms
-            // under it, so it is reused until that hierarchy gains or loses a transform:
-            // hierarchyCount of the tile's root counts every transform under the dungeon
-            // root, so any object parented into (or out of) any tile - our camera holders,
-            // visuals, alarm bars - clears the whole cache, as does a new dungeon (new
-            // root). Not tracked: a child that moves in place (a sweeping camera head) or a
-            // MeshFilter whose mesh is swapped; neither happens to the tile's own geometry.
-            // Runtime callers after the pass (InteriorSupportCameraInjector,
-            // QuadCameraAssignment, PlacementProbe) therefore get the bounds first computed for a
-            // tile: moving children and mesh swaps that leave hierarchyCount unchanged never
-            // refresh them.
-            Transform root = tile.transform.root;
-            int hierarchyCount = root.hierarchyCount;
-            if (!ReferenceEquals(root, s_aabbCacheRoot) || hierarchyCount != s_aabbCacheHierarchyCount)
-            {
-                s_aabbCache.Clear();
-                s_aabbCacheRoot = root;
-                s_aabbCacheHierarchyCount = hierarchyCount;
-            }
+            // under it, so it is memoised per tile (TileAabbMemo):
+            // - a new dungeon (a different root) drops every entry;
+            // - a change to the tile's own direct child count (our camera holders, camera
+            //   props and alarm bars are all parented straight under the tile) recomputes
+            //   that tile only;
+            // - LethalCCTV code that adds, removes or moves mesh geometry deeper inside a
+            //   tile calls InvalidateTileAabb itself (camera prop build/teardown and its
+            //   holder following a move, alarm bars).
+            // Transforms added or removed anywhere else under the root (Blacksite soldiers,
+            // gibs, bullets, HUD) do not recompute anything.
+            // Not tracked: a child that moves or rotates in place (a sweeping camera head),
+            // a MeshFilter whose mesh is swapped, and other mods adding geometry below a
+            // tile's direct children; post-pass readers (InteriorSupportCameraInjector,
+            // QuadCameraAssignment, the radar feeds) get the bounds last
+            // computed for the tile in those cases.
+            Transform tileTransform = tile.transform;
+            Transform root = tileTransform.root;
+            var stamp = new TileAabbStamp(root.GetInstanceID(), root.hierarchyCount, tileTransform.childCount);
             int tileId = tile.GetInstanceID();
-            if (s_aabbCache.TryGetValue(tileId, out Bounds cached))
+            if (s_aabbMemo.TryGet(tileId, stamp, out Bounds cached))
             {
                 return cached;
             }
 
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             Bounds computed = ComputeWorldAabbLocalUncached(tile);
-            s_aabbCache[tileId] = computed;
+            TileAabbUncachedTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
+            s_aabbMemo.Store(tileId, stamp, computed);
             return computed;
         }
 
-        private static readonly Dictionary<int, Bounds> s_aabbCache = new Dictionary<int, Bounds>();
-        private static Transform s_aabbCacheRoot;
-        private static int s_aabbCacheHierarchyCount;
+        private static readonly TileAabbMemo<Bounds> s_aabbMemo = new TileAabbMemo<Bounds>();
+
+        /// <summary>#1433: monotonic count of uncached tile AABB walks (one per memo miss),
+        /// read by the LateUpdate Slow/EXTREME line.</summary>
+        internal static long TileAabbUncachedComputes => s_aabbMemo.Misses;
+        /// <summary>#1433: monotonic Stopwatch ticks spent in those walks.</summary>
+        internal static long TileAabbUncachedTicks { get; private set; }
+        /// <summary>#1433: monotonic memo hits the old whole-root key would have recomputed.</summary>
+        internal static long TileAabbChurnHits => s_aabbMemo.ChurnHits;
 
         internal static void ResetTileAabbCache()
         {
-            s_aabbCache.Clear();
-            s_aabbCacheRoot = null;
-            s_aabbCacheHierarchyCount = 0;
+            s_aabbMemo.Clear();
+        }
+
+        /// <summary>#1433: drops <paramref name="tile"/>'s memoised AABB. Call right after
+        /// adding, removing or moving mesh geometry inside a tile.</summary>
+        internal static void InvalidateTileAabb(Tile tile)
+        {
+            if (tile == null)
+                return;
+            s_aabbMemo.Invalidate(tile.GetInstanceID());
+        }
+
+        /// <summary>#1433: <see cref="InvalidateTileAabb"/> for the tile that contains
+        /// <paramref name="transform"/>, if any.</summary>
+        internal static void InvalidateContainingTileAabb(Transform transform)
+        {
+            if (transform == null)
+                return;
+            InvalidateTileAabb(transform.GetComponentInParent<Tile>(includeInactive: true));
         }
 
         private static Bounds ComputeWorldAabbLocalUncached(Tile tile)

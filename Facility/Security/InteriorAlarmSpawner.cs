@@ -34,7 +34,12 @@ namespace Y4NGZCompany.Facility.Security
         private static readonly List<Vector3> EntranceDoorPositions = new List<Vector3>();
         private static readonly List<Renderer> DoorRenderers = new List<Renderer>();
         private static InteriorAlarmSpawnRunner _deferredSpawnRunner;
+        // #1478 K3 — one poll instruction for the deferred wait; only one wait runs at a time
+        // (CancelDeferredSpawn stops the previous one), and the wait resets it before first use.
+        private static readonly WaitForSecondsRealtime DeferredTeleportPoll =
+            new WaitForSecondsRealtime(DeferredTeleportPollIntervalSeconds);
         private static int _spawnGeneration;
+        private static bool _hasInitializedFixture;
 
 #if DEBUG
         internal static System.Action<Doorway, GameObject, Vector3, float, string> PlacementProbe;
@@ -46,18 +51,27 @@ namespace Y4NGZCompany.Facility.Security
             for (int i = 0; i < SpawnedAlarms.Count; i++)
             {
                 if (SpawnedAlarms[i] != null)
+                {
                     Object.Destroy(SpawnedAlarms[i]);
+                    // #1433: the bar's meshes leave its tile; a respawn on the same doorway
+                    // must not find the old tile bounds still memoised. The invalidation runs before
+                    // the deferred Destroy, so it relies on the bar being a direct tile child (the
+                    // end-of-frame child-count drop forces the recompute).
+                    Y4NGZCompany.Facility.Cameras.DungeonCameraSpawner.InvalidateContainingTileAabb(SpawnedAlarms[i].transform);
+                }
             }
             SpawnedAlarms.Clear();
             EntranceDoorPositions.Clear();
+            _hasInitializedFixture = false;
         }
 
-        /// <summary>Spawns the alarm fixtures for this round's registered cameras. #1283: called
-        /// from the CamerasReady follow-ups inside the dungeon-finished event, before vanilla
-        /// spawns the dungeon-side teleports. The whole pass runs inside this call only when an
-        /// inside teleport already exists; otherwise, on every round, it waits for the
-        /// network-spawned inside teleports first, because the entrance-door exclusion and the
-        /// junction reachability check need their positions.</summary>
+        /// <summary>Spawns the alarm fixtures for this round's registered cameras. Called from the
+        /// CamerasReady follow-ups. #1516: those run when the camera pass's staged props finish,
+        /// a few frames after the dungeon-finished event, by which time the dungeon-side teleports
+        /// may exist; when an inside teleport already exists, the fixture pass runs at once on the
+        /// same 3 ms-sliced runner as the deferred pass instead of inline in that frame. Otherwise,
+        /// on every round, it waits for the network-spawned inside teleports first, because the
+        /// entrance-door exclusion and the junction reachability check need their positions.</summary>
         public static void SpawnForRegisteredCameras()
         {
             ResetRound();
@@ -80,9 +94,9 @@ namespace Y4NGZCompany.Facility.Security
                 return;
             }
 
-            if (FireExitLightBarLocator.HasAnyInsideTeleport(out int totalCount, out int insideCount))
+            if (FireExitLightBarLocator.HasAnyInsideTeleport(allowSceneScan: true, out int totalCount, out int insideCount))
             {
-                DrainSpawnRoutine();
+                SpawnForRegisteredCamerasNow();
                 return;
             }
 
@@ -94,10 +108,10 @@ namespace Y4NGZCompany.Facility.Security
         /// the same way in a profile capture.</summary>
         private const double SpawnFrameBudgetMilliseconds = 3.0;
 
-        /// <summary>#716 A6. The deferred alarm pass (after the inside-teleport wait) runs on a
-        /// host runner and yields whenever the current frame's share exceeds the budget above.
-        /// Ordering is unchanged: camera tiles in registry order, then the expansion pass, then
-        /// the summary line.</summary>
+        /// <summary>#716 A6. The alarm pass (#1516: at once when an inside teleport exists at
+        /// CamerasReady, else after the inside-teleport wait) runs on a host runner and yields
+        /// whenever the current frame's share exceeds the budget above. Ordering is unchanged:
+        /// camera tiles in registry order, then the expansion pass, then the summary line.</summary>
         private static void SpawnForRegisteredCamerasNow()
         {
             InteriorAlarmSpawnRunner runner = EnsureSpawnRunner();
@@ -125,6 +139,10 @@ namespace Y4NGZCompany.Facility.Security
             {
                 CctvModuleConfig.Log?.LogError($"[MoonContracts.CctvSecurity] Alarm fixture pass threw: {ex}");
             }
+            finally
+            {
+                (inline as System.IDisposable)?.Dispose();
+            }
         }
 
         private static InteriorAlarmSpawnRunner EnsureSpawnRunner()
@@ -147,63 +165,110 @@ namespace Y4NGZCompany.Facility.Security
 
         private static IEnumerator SpawnForRegisteredCamerasRoutine()
         {
+            int generation = _spawnGeneration;
             System.Diagnostics.Stopwatch frame = System.Diagnostics.Stopwatch.StartNew();
-            FireExitLightBarLocator.ResetRound();
+            long startedAt = CctvChildTiming.Start();
             BuildEntranceDoorPositions();
-            // #1271: the entrance cache and the expansion pass are slices of their own on the
-            if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+            CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.EntrancesNavMesh", startedAt, EntranceDoorPositions.Count);
+            yield return null;
+            if (generation != _spawnGeneration) yield break;
+            // #1498 B7: the cold stock-lamp scan (15.81 ms in Playtest 6) runs a 3 ms slice per
+            // frame; a cache hit or a finished lookup yields nothing here.
+            IEnumerator prescan = FireExitLightBarLocator.PrescanStockLightBar(SpawnFrameBudgetMilliseconds);
+            while (prescan.MoveNext())
             {
                 yield return null;
-                frame.Restart();
+                if (generation != _spawnGeneration) yield break;
             }
+            startedAt = CctvChildTiming.Start();
+            FireExitLightBarLocator.TryGetTemplate();
+            // #1498 B5 - a receipt, not a threshold record: the cross-round cache hit logs its
+            // (small) cost too, so a capture proves the hit instead of inferring it from silence.
+            CctvChildTiming.RecordReceipt("InteriorAlarmSpawner.Spawn.Template", startedAt, -1, FireExitLightBarLocator.LastTemplateSource);
+            yield return null;
+            if (generation != _spawnGeneration) yield break;
+            if (!FireExitLightBarLocator.CloneWarmed)
+            {
+                // #1498 B7: the first tile's mount (18.62 ms in Playtest 6) paid the first clone's
+                // one-time cost; a throwaway clone on its own frame pays it instead.
+                startedAt = CctvChildTiming.Start();
+                FireExitLightBarLocator.WarmCloneAndFrame();
+                CctvChildTiming.RecordReceipt("InteriorAlarmSpawner.Spawn.TemplateWarm", startedAt, -1, "throwaway clone");
+                yield return null;
+                if (generation != _spawnGeneration) yield break;
+            }
+            frame.Restart();
             IReadOnlyList<CctvSecurityCameraState> cameras = CctvSecurityCameraRegistry.RegisteredCameras;
             if (cameras == null) yield break;
 
             var servedTiles = new HashSet<Tile>();
-            // servedTiles means "processed"; only these tiles actually hold a spawned bar.
-            // The distinction lets a later tile be served by a neighbour's existing
-            // fixture instead of failing out of hostile security (#706).
+            // Processed tiles and tiles actually holding bars remain distinct (#706).
             var fixtureTiles = new HashSet<Tile>();
             int spawned = 0;
             for (int i = 0; i < cameras.Count; i++)
             {
-                CctvSecurityCameraState state = cameras[i];
-                Tile tile = state?.CameraComponent != null ? ReadOwningTile(state.CameraComponent) : null;
-                if (tile == null || servedTiles.Contains(tile)) continue;
-                servedTiles.Add(tile);
-
-                if (TrySpawnForTile(tile, out GameObject alarm))
-                    fixtureTiles.Add(tile);
-                else if (!TrySpawnForNeighborTile(tile, servedTiles, fixtureTiles, out alarm))
-                {
-                    MarkTileCameras(tile, hasAlarmFixture: false);
-                    CctvModuleConfig.Log?.LogWarning($"[MoonContracts.CctvSecurity] No valid {AlarmPlacementRole} mount in camera tile '{tile.name}' or its neighbors; tile cameras excluded from hostile security.");
-                    continue;
-                }
-
-                if (alarm != null)
-                {
-                    SpawnedAlarms.Add(alarm);
-                    spawned++;
-                }
-
-                MarkTileCameras(tile, hasAlarmFixture: true);
-
+                // Check both edges, including failed/skipped camera tiles. A failed placement
+                // must not fall through a continue and consume the next tile's budget.
                 if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
                 {
                     yield return null;
-                    frame.Reset();
-                    frame.Start();
+                    frame.Restart();
+                }
+                if (generation != _spawnGeneration) yield break;
+                startedAt = CctvChildTiming.Start();
+                CctvSecurityCameraState state = cameras[i];
+                Tile tile = state?.CameraComponent != null ? ReadOwningTile(state.CameraComponent) : null;
+                if (tile != null && servedTiles.Add(tile))
+                {
+                    bool served = TrySpawnForTile(tile, out GameObject alarm);
+                    if (served) fixtureTiles.Add(tile);
+                    else served = TrySpawnForNeighborTile(tile, servedTiles, fixtureTiles, out alarm);
+                    if (served)
+                    {
+                        if (alarm != null)
+                        {
+                            SpawnedAlarms.Add(alarm);
+                            spawned++;
+                        }
+                        MarkTileCameras(tile, hasAlarmFixture: true);
+                    }
+                    else
+                    {
+                        MarkTileCameras(tile, hasAlarmFixture: false);
+                        CctvModuleConfig.Log?.LogWarning($"[MoonContracts.CctvSecurity] No valid {AlarmPlacementRole} mount in camera tile '{tile.name}' or its neighbors; tile cameras excluded from hostile security.");
+                    }
+                    CctvChildTiming.Record(served ? "InteriorAlarmSpawner.Spawn.CameraTile.Success"
+                        : "InteriorAlarmSpawner.Spawn.CameraTile.Failed", startedAt, 1);
+                }
+                if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    frame.Restart();
                 }
             }
+            if (generation != _spawnGeneration) yield break;
 
-            if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+            int beforeExpansion = SpawnedAlarms.Count;
+            IEnumerator expansion = SpawnExpansionAlarms(servedTiles, frame, generation);
+            try
             {
-                yield return null;
-                frame.Restart();
+                // Forward each yield, rather than yielding the nested IEnumerator: the inline
+                // fallback drains this exact same work as the Unity runner.
+                while (true)
+                {
+                    startedAt = CctvChildTiming.Start();
+                    bool pending = expansion.MoveNext();
+                    CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion", startedAt);
+                    if (!pending) break;
+                    yield return expansion.Current;
+                }
             }
-
-            int expansionSpawned = SpawnExpansionAlarms(servedTiles);
+            finally
+            {
+                (expansion as System.IDisposable)?.Dispose();
+            }
+            if (generation != _spawnGeneration) yield break;
+            int expansionSpawned = SpawnedAlarms.Count - beforeExpansion;
             CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] Spawned {spawned} alarm light bar(s) for {servedTiles.Count} camera tile(s) + {expansionSpawned} expansion fixture(s) (objective/junction tiles).");
         }
 
@@ -220,21 +285,29 @@ namespace Y4NGZCompany.Facility.Security
 
         private static IEnumerator WaitForInsideTeleports(int generation)
         {
+            DeferredTeleportPoll.Reset();
             float elapsed = 0f;
+            // #1478 K3: the first poll may confirm a registry miss with one scene scan; later polls
+            // read the registry only, so a poll with nothing new allocates nothing.
+            bool allowSceneScan = true;
             while (elapsed < DeferredTeleportTimeoutSeconds)
             {
-                yield return new WaitForSecondsRealtime(DeferredTeleportPollIntervalSeconds);
+                yield return DeferredTeleportPoll;
                 if (generation != _spawnGeneration)
                     yield break;
 
                 elapsed = Mathf.Min(
                     DeferredTeleportTimeoutSeconds,
                     elapsed + DeferredTeleportPollIntervalSeconds);
-                if (!FireExitLightBarLocator.HasAnyInsideTeleport(out int totalCount, out int insideCount))
+                bool found = FireExitLightBarLocator.HasAnyInsideTeleport(allowSceneScan, out int totalCount, out int insideCount);
+                allowSceneScan = false;
+                if (!found)
                     continue;
 
                 CctvModuleConfig.Log?.LogInfo(
                     $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_DEFER inside teleports appeared after {elapsed:0.0}s totalTeleports={totalCount} inside={insideCount}; running alarm spawn pass.");
+                // #1478 K3: the pass starts on the next frame, never on the poll's.
+                yield return null;
                 CompleteDeferredSpawn(generation);
                 yield break;
             }
@@ -277,103 +350,132 @@ namespace Y4NGZCompany.Facility.Security
         // the routes players actually take. Fixtures are purely local
         // (light + audio driven by the global alarm state), so this needs
         // no registry entry and no server gating.
-        private static int SpawnExpansionAlarms(HashSet<Tile> servedTiles)
+        private static IEnumerator SpawnExpansionAlarms(HashSet<Tile> servedTiles,
+            System.Diagnostics.Stopwatch frame, int generation)
         {
             IReadOnlyList<Tile> allTiles = ReadDungeonTiles();
-            if (allTiles == null || allTiles.Count == 0) return 0;
+            if (allTiles == null || allTiles.Count == 0) yield break;
 
-            int spawned = 0;
-
-            // Objective tiles. Containment only, with a small closest-point
-            // tolerance — contracts can also place exterior objectives, and
-            // an unconditional closest-tile fallback would drag those onto
-            // an arbitrary interior tile.
-            // Read through the CCTV-side reflective snapshot rather than the contracts
-            // plugin's own type (#393): objective markers only exist when Y4NGZCompany is
-            // installed, and an empty list is the correct answer when it is not.
-            IReadOnlyList<ContractObjectiveProvider.MarkerSnapshot> markers =
-                ContractObjectiveProvider.GetMarkers();
-            if (markers != null)
+            // Share the budgeted provider with radar prewarm. Keep a private value snapshot:
+            // normal radar ticks can refresh the provider while this expansion yields.
+            while (!ContractObjectiveProvider.StepRefreshMarkers(System.Diagnostics.Stopwatch.GetTimestamp()
+                + (long)(System.Math.Max(0.0, SpawnFrameBudgetMilliseconds - frame.Elapsed.TotalMilliseconds)
+                    * System.Diagnostics.Stopwatch.Frequency / 1000.0)))
             {
-                for (int i = 0; i < markers.Count; i++)
+                yield return null;
+                frame.Restart();
+                if (generation != _spawnGeneration) yield break;
+            }
+            long startedAt = CctvChildTiming.Start();
+            IReadOnlyList<ContractObjectiveProvider.MarkerSnapshot> snapshot = ContractObjectiveProvider.CachedMarkers;
+            var markers = new List<ContractObjectiveProvider.MarkerSnapshot>(snapshot.Count);
+            for (int i = 0; i < snapshot.Count; i++) markers.Add(snapshot[i]);
+            CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.ObjectiveSnapshot", startedAt, markers.Count);
+            for (int i = 0; i < markers.Count; i++)
+            {
+                ContractObjectiveProvider.MarkerSnapshot marker = markers[i];
+                if (marker.IsComplete) continue;
+                Tile tile = null;
+                float bestSqrDistance = ObjectiveTileToleranceM * ObjectiveTileToleranceM;
+                // First containment wins; otherwise retain the first strictly nearest tile
+                // inside the original two-metre tolerance. Each candidate is a cursor unit.
+                for (int candidateIndex = 0; candidateIndex < allTiles.Count; candidateIndex++)
                 {
-                    ContractObjectiveProvider.MarkerSnapshot marker = markers[i];
-                    if (marker.IsComplete) continue;
-                    if (!TryFindOwningTile(allTiles, marker.Position, out Tile tile)) continue;
-                    if (!servedTiles.Add(tile)) continue;
-
-                    // Expansion fixtures are decorative coverage, not eligibility:
-                    // only a doorway with a structural header receives one.
-                    if (TrySpawnDoorwayLightBar(tile, out GameObject alarm))
+                    if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
                     {
-                        SpawnedAlarms.Add(alarm);
-                        spawned++;
-                        CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] ALARM_EXPANSION objective='{marker.Label}' tile='{tile.name}'.");
+                        yield return null;
+                        frame.Restart();
                     }
+                    if (generation != _spawnGeneration) yield break;
+                    startedAt = CctvChildTiming.Start();
+                    Tile candidate = allTiles[candidateIndex];
+                    bool contains = candidate != null && candidate.Bounds.Contains(marker.Position);
+                    if (contains) tile = candidate;
+                    else if (candidate != null)
+                    {
+                        float distance = Vector3.SqrMagnitude(candidate.Bounds.ClosestPoint(marker.Position) - marker.Position);
+                        if (distance < bestSqrDistance)
+                        {
+                            bestSqrDistance = distance;
+                            tile = candidate;
+                        }
+                    }
+                    CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.ObjectiveTile", startedAt, 1);
+                    if (contains) break;
                 }
+                if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    frame.Restart();
+                }
+                if (generation != _spawnGeneration) yield break;
+                if (tile == null || !servedTiles.Add(tile)) continue;
+                startedAt = CctvChildTiming.Start();
+                if (TrySpawnDoorwayLightBar(tile, out GameObject alarm))
+                {
+                    SpawnedAlarms.Add(alarm);
+                    CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] ALARM_EXPANSION objective='{marker.Label}' tile='{tile.name}'.");
+                }
+                CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.ObjectiveSpawn", startedAt, 1);
             }
 
-            // Junction tiles: highest doorway degree first, srcIndex as the
-            // deterministic tiebreaker (AllTiles order is canonical across
-            // host and clients), capped so corridor-heavy interiors don't
-            // fill with sirens.
+            if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+            {
+                yield return null;
+                frame.Restart();
+            }
+            if (generation != _spawnGeneration) yield break;
             var junctions = new List<(int Degree, int SrcIndex, Tile Tile)>();
+            startedAt = CctvChildTiming.Start();
             List<Vector3> junctionEntrances = InteriorAnchorService.GetInteriorEntrancePositions();
+            CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.EntrancesNavMesh", startedAt, junctionEntrances.Count);
             for (int i = 0; i < allTiles.Count; i++)
             {
+                if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    frame.Restart();
+                }
+                if (generation != _spawnGeneration) yield break;
                 Tile tile = allTiles[i];
                 if (tile == null || servedTiles.Contains(tile)) continue;
                 int degree = tile.UsedDoorways != null ? tile.UsedDoorways.Count : 0;
                 if (degree < JunctionAlarmMinDegree) continue;
-                // #550: expansion coverage exists so the alarm is audible along the routes the
-                // crew actually takes. A tile sealed off from the entrance is on no route, and a
-                // siren there is spent fixture budget nobody will ever hear. Degree is checked
-                // first because it is a list count and the verdict can cost a path query.
-                if (!InteriorAnchorService.IsTileReachableFromEntrance(tile, junctionEntrances)) continue;
-                junctions.Add((degree, i, tile));
+                startedAt = CctvChildTiming.Start();
+                bool reachable = InteriorAnchorService.IsTileReachableFromEntrance(tile, junctionEntrances);
+                CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.JunctionReachability", startedAt, 1);
+                if (reachable) junctions.Add((degree, i, tile));
+                // A failed path query pays the same budget as a successful one.
+                if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    frame.Restart();
+                }
             }
+            if (generation != _spawnGeneration) yield break;
+            startedAt = CctvChildTiming.Start();
             junctions.Sort((a, b) => a.Degree != b.Degree ? b.Degree.CompareTo(a.Degree) : a.SrcIndex.CompareTo(b.SrcIndex));
-
+            CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.JunctionSort", startedAt, junctions.Count);
             int junctionSpawned = 0;
             for (int i = 0; i < junctions.Count && junctionSpawned < MaxJunctionAlarms; i++)
             {
+                if (frame.Elapsed.TotalMilliseconds >= SpawnFrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    frame.Restart();
+                }
+                if (generation != _spawnGeneration) yield break;
                 Tile tile = junctions[i].Tile;
                 if (!servedTiles.Add(tile)) continue;
-
+                startedAt = CctvChildTiming.Start();
                 if (TrySpawnDoorwayLightBar(tile, out GameObject alarm))
                 {
                     SpawnedAlarms.Add(alarm);
-                    spawned++;
                     junctionSpawned++;
                     CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] ALARM_EXPANSION junction degree={junctions[i].Degree} tile='{tile.name}'.");
                 }
+                CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.Expansion.JunctionSpawn", startedAt, 1);
             }
-
-            return spawned;
-        }
-
-        private static bool TryFindOwningTile(IReadOnlyList<Tile> allTiles, Vector3 position, out Tile tile)
-        {
-            tile = null;
-            float bestSqrDistance = ObjectiveTileToleranceM * ObjectiveTileToleranceM;
-            for (int i = 0; i < allTiles.Count; i++)
-            {
-                Tile candidate = allTiles[i];
-                if (candidate == null) continue;
-                if (candidate.Bounds.Contains(position))
-                {
-                    tile = candidate;
-                    return true;
-                }
-
-                float sqrDistance = Vector3.SqrMagnitude(candidate.Bounds.ClosestPoint(position) - position);
-                if (sqrDistance < bestSqrDistance)
-                {
-                    bestSqrDistance = sqrDistance;
-                    tile = candidate;
-                }
-            }
-            return tile != null;
         }
 
         private static IReadOnlyList<Tile> ReadDungeonTiles()
@@ -814,8 +916,17 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             // Clearance and exclusions used this same visual centre before cloning.
+            long initializeStartedAt = !_hasInitializedFixture ? CctvChildTiming.Start() : 0L;
             var fixture = root.AddComponent<InteriorAlarmFixture>();
             fixture.Initialize(repairImportedMaterials: false, scaleNativeEmissive: true);
+            if (!_hasInitializedFixture)
+            {
+                _hasInitializedFixture = true;
+                CctvChildTiming.Record("InteriorAlarmSpawner.Spawn.FirstFixtureInit", initializeStartedAt, 1);
+            }
+            // #1433: Initialize may add fallback meshes below the bar root; the tile's
+            // memoised AABB must see the finished bar.
+            Y4NGZCompany.Facility.Cameras.DungeonCameraSpawner.InvalidateTileAabb(tile);
             reason = "accepted";
             return root;
         }

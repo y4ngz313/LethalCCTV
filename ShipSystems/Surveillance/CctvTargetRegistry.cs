@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Facility.Stash;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
@@ -33,6 +34,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal int Count => _items.Count;
             internal T this[int index] => _items[index];
 
+            /// <summary>#1478 K6b. Bumped on every add, removal and clear, so a reader that caches
+            /// a derived snapshot can tell the set changed without re-reading it.</summary>
+            internal int Version { get; private set; }
+
             internal void Add(T item)
             {
                 if (item == null)
@@ -42,6 +47,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return;
                 _indexById[id] = _items.Count;
                 _items.Add(item);
+                Version++;
             }
 
             internal void Remove(T item)
@@ -81,6 +87,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 _items.Clear();
                 _indexById.Clear();
+                Version++;
             }
 
             private void RemoveAt(int index)
@@ -96,6 +103,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
                 _items.RemoveAt(last);
                 _indexById.Remove(removed.GetInstanceID());
+                Version++;
             }
         }
 
@@ -104,10 +112,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static readonly RegistrySet<EntranceTeleport> Entrances = new RegistrySet<EntranceTeleport>(16);
         internal static readonly RegistrySet<TerminalAccessibleObject> Devices = new RegistrySet<TerminalAccessibleObject>(64);
         internal static readonly RegistrySet<CompanyStashController> Stashes = new RegistrySet<CompanyStashController>(4);
+        internal static readonly RegistrySet<MainframeSupport> Mainframes = new RegistrySet<MainframeSupport>(4);
 
         private static bool _seeded;
         private static bool _sceneHooked;
         private static readonly List<NetworkBehaviour> _scratchBehaviours = new List<NetworkBehaviour>(16);
+
+        /// <summary>#1478 K6b. True once <see cref="SeedExisting"/> has run, after which the
+        /// lifecycle patches alone keep every set current.</summary>
+        internal static bool IsSeeded => _seeded;
 
         /// <summary>
         /// The interior main entrance (<c>entranceId == 0</c>), else the first interior
@@ -165,6 +178,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Devices.Add(device);
             foreach (CompanyStashController stash in Object.FindObjectsByType<CompanyStashController>(FindObjectsInactive.Include, FindObjectsSortMode.None))
                 Stashes.Add(stash);
+            foreach (MainframeSupport mainframe in Object.FindObjectsByType<MainframeSupport>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                Mainframes.Add(mainframe);
         }
 
         /// <summary>Registers (or, on despawn, drops) every tracked behaviour on a network
@@ -195,6 +210,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Entrances.Prune();
             Devices.Prune();
             Stashes.Prune();
+            Mainframes.Prune();
         }
 
         private static void OnSceneUnloaded(Scene scene) => PruneAll();
@@ -208,6 +224,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case EntranceTeleport entrance: Entrances.Add(entrance); break;
                 case TerminalAccessibleObject device: Devices.Add(device); break;
                 case CompanyStashController stash: Stashes.Add(stash); break;
+                case MainframeSupport mainframe: Mainframes.Add(mainframe); break;
             }
         }
 
@@ -220,6 +237,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case EntranceTeleport entrance: Entrances.Remove(entrance); break;
                 case TerminalAccessibleObject device: Devices.Remove(device); break;
                 case CompanyStashController stash: Stashes.Remove(stash); break;
+                case MainframeSupport mainframe: Mainframes.Remove(mainframe); break;
             }
         }
 
@@ -231,6 +249,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Entrances.Clear();
             Devices.Clear();
             Stashes.Clear();
+            Mainframes.Clear();
             _seeded = false;
         }
     }

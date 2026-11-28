@@ -2,10 +2,9 @@ using Unity.Netcode;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Facility.Security;
 namespace Y4NGZCompany.Facility.Mainframe
 {
-    public sealed class MainframeSupport : CctvCommandableFixture
+    public sealed partial class MainframeSupport : NetworkBehaviour
     {
         public static MainframeSupport Active { get; private set; }
 
@@ -13,7 +12,6 @@ namespace Y4NGZCompany.Facility.Mainframe
         // this serialized identity from that prefab, never from their local config.
         [SerializeField] private bool _isPhysicalMainframe = true;
         public bool IsPhysicalMainframe => _isPhysicalMainframe;
-        public override bool IsCctvTargetAvailable => IsPhysicalMainframe && base.IsCctvTargetAvailable;
 
         internal void ConfigureAsAlarmOwner()
         {
@@ -25,9 +23,9 @@ namespace Y4NGZCompany.Facility.Mainframe
         private NetworkVariable<float> _lockoutEndTime = new NetworkVariable<float>(0f,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
 
-        // Alarm state was previously owned by AlarmBoxSupport; consolidated here so the
-        // mainframe is the single fixture (no separate alarm box asset). CctvAlarmSystem
-        // and CctvSupportApi.IsAlarmActive read MainframeSupport.Active.IsAlarmOn.
+        // The mainframe is the single alarm fixture (no separate alarm box asset).
+        // CctvSecurityDirector and CctvSupportApi.IsAlarmActive read
+        // MainframeSupport.Active.IsAlarmOn.
         private NetworkVariable<bool> _alarmOn = new NetworkVariable<bool>(false,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private NetworkVariable<float> _securityAlarmEndTime = new NetworkVariable<float>(0f,
@@ -45,85 +43,52 @@ namespace Y4NGZCompany.Facility.Mainframe
             "SECURITY EVENT",
         };
 
-        public override string CctvDisplayName => "MAINFRAME";
-        public override string CctvCommandHint => "hack";
-        public override Vector3 CctvFocusPosition => transform.position + Vector3.up * 0.6f;
-        public override float CctvFocusRadius => 1.1f;
-
         public bool IsHacked => _isHacked.Value;
-        public bool IsLockedOut => Time.unscaledTime < _lockoutEndTime.Value && !IsHacked;
-        public float LockoutRemaining => Mathf.Max(0f, _lockoutEndTime.Value - Time.unscaledTime);
+        public bool IsLockedOut => SecurityTimeSeconds() < _lockoutEndTime.Value;
+        public float LockoutRemaining => Mathf.Max(0f, _lockoutEndTime.Value - SecurityTimeSeconds());
         public bool IsAlarmOn => _alarmOn.Value;
         public bool IsSecurityAlarmActive => _securityAlarmEndTime.Value > 0f && SecurityTimeSeconds() < _securityAlarmEndTime.Value;
         public float SecurityAlarmRemaining => Mathf.Max(0f, _securityAlarmEndTime.Value - SecurityTimeSeconds());
         public string SecurityAlarmReason => DecodeSecurityAlarmReason(_securityAlarmReasonCode.Value);
 
-        protected override void OnEnable()
+        private void OnEnable()
         {
-            if (IsPhysicalMainframe)
-                base.OnEnable();
             if (Active == null) Active = this;
         }
 
-        protected override void OnDisable()
+        private void OnDisable()
         {
             if (Active == this) Active = null;
-            base.OnDisable();
         }
 
         public override void OnNetworkSpawn()
         {
             base.OnNetworkSpawn();
             if (Active == null) Active = this;
+            OnActionsNetworkSpawn();
         }
 
         public override void OnNetworkDespawn()
         {
+            OnActionsNetworkDespawn();
             base.OnNetworkDespawn();
             if (Active == this) Active = null;
         }
 
-        public override CctvCommandExecutionResult ExecuteCctvCommand(string command)
-        {
-            if (!IsPhysicalMainframe)
-                return CctvCommandExecutionResult.Fail("TARGET UNAVAILABLE");
+        partial void OnActionsNetworkSpawn();
+        partial void OnActionsNetworkDespawn();
 
-            string normalized = (command ?? string.Empty).Trim().ToLowerInvariant();
-            if (normalized != "hack")
-                return CctvCommandExecutionResult.Fail("USE HACK");
-
-            if (IsHacked)
-                return CctvCommandExecutionResult.Succeed("ALREADY HACKED");
-            if (IsLockedOut)
-                return CctvCommandExecutionResult.Fail($"LOCKOUT {LockoutRemaining:0}s");
-
-            return CctvCommandExecutionResult.Succeed("HACK STARTED");
-        }
-
+        // The splice overlay's entry point. The host accepts it only from a player at this
+        // physical mainframe and runs the Login action's success path
+        // (MainframeSupport.Actions.cs).
         [ServerRpc(RequireOwnership = false)]
         public void MarkHackedServerRpc(ServerRpcParams rpcParams = default)
         {
             if (!IsServer || !IsPhysicalMainframe) return;
-            if (SurveillanceBootstrap.Config != null && !SurveillanceBootstrap.Config.AllowRemoteHacking.Value)
-                return;
-            _isHacked.Value = true;
-            _lockoutEndTime.Value = 0f;
-            Y4NGZCompany.Facility.Security.CctvSecurityDirector.OnMainframeHacked();
+            HandleLegacyHackResultServer(rpcParams);
         }
 
-        [ServerRpc(RequireOwnership = false)]
-        public void MarkLockoutServerRpc(float seconds = CctvSupportState.MainframeLockoutSeconds, ServerRpcParams rpcParams = default)
-        {
-            if (!IsServer || !IsPhysicalMainframe || _isHacked.Value) return;
-
-            float duration = seconds > 0f ? seconds : CctvSupportState.MainframeLockoutSeconds;
-            _lockoutEndTime.Value = Mathf.Max(_lockoutEndTime.Value, Time.unscaledTime + duration);
-
-            // Failed/locked-out hack trips the consolidated mainframe alarm.
-            Y4NGZCompany.Facility.Security.CctvSecurityDirector.ReleaseMainframeAlarmOwnership();
-            _alarmOn.Value = true;
-            CctvModuleConfig.Log?.LogInfo($"[MoonContracts] MAINFRAME_ALARM toggled on=true via lockout (lockout {duration:0}s).");
-        }
+        partial void HandleLegacyHackResultServer(ServerRpcParams rpcParams);
 
         [ServerRpc(RequireOwnership = false)]
         public void SetAlarmServerRpc(bool on, ServerRpcParams rpcParams = default)

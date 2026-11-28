@@ -17,18 +17,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // Lower-left large monitor: Cube.001 slot 1, driven by StartOfRound.mapScreen.
         // Lower-right large monitor: Cube.001 slot 2. The separate SingleScreen mesh
         // is the small hydraulics/power monitor above the door controls and must stay vanilla.
-        private const string LowerLeftMonitorPath = "Environment/HangarShip/ShipModels2b/MonitorWall/Cube.001";
-        private const int FallbackLowerLeftMaterialIndex = 1;
+
         private const int UiRenderLayer = 31;
         private const int MonitorWidth = 768;
-        // Match the 4:3 feed and vanilla monitor face; the old 16:9 canvas
-        // compressed the typography horizontally when mapped onto this screen.
+        // Matches the 4:3 feed and the vanilla monitor face, so the typography is not
+        // compressed horizontally.
         private const int MonitorHeight = 576;
         private const int MonitorRenderScale = 2;
         private const int MonitorRenderWidth = MonitorWidth * MonitorRenderScale;
         private const int MonitorRenderHeight = MonitorHeight * MonitorRenderScale;
         private const float RadarImageRotationDegrees = 0f;
         private const float RadarImageScale = 1.0f;
+        // The radar RawImage's logical size on the right monitor. The layout and the operator's
+        // directional pick both read it, so the pick measures angles and distances as the player sees them.
+        internal const float RadarDisplayHeight = (MonitorHeight - 18f - HeatStripBottom - HeatStripHeight - 6f) * RadarImageScale;
+        internal const float RadarDisplayWidth =
+            (MonitorHeight - 18f - HeatStripBottom - HeatStripHeight - 6f) * (MonitorWidth - 36f) / (MonitorHeight - 36f) * RadarImageScale;
         private const float ProbeIntervalSeconds = 1.0f;
 
         private static GameObject _rigRoot;
@@ -39,10 +43,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static RawImage[] _slotImages;
         private static RawImage _rightRadarImage;
         private static TextMeshProUGUI _rightRadarLabel;
-        // #542 — the shape/colour key along the bottom edge of the radar screen.
-        // Only shown while the marker-drawing radar feed is the thing on screen;
-        // the legacy schematic fallback draws none of the classes it names.
-        private static TextMeshProUGUI _rightRadarLegend;
+        private static Image _rightHeatStrip;
+        private static TextMeshProUGUI _rightHeatStateLabel;
+        private static Image[] _rightHeatPips;
+        private static Image[] _rightHeatPipEdges;
+        private static bool _rightHeatStripSubscribed;
 
         private static GameObject _lowerLeftRoot;
         private static RawImage _lowerLeftImage;
@@ -103,7 +108,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // these cadences. Maintenance = scene lookups / binding / suppression;
         // compositor = the two rig camera renders + blit (a CCTV-monitor refresh
         // rate, intentionally well below the game framerate), paced and bounded by
-        // CctvRenderScheduler (#1219 G4).
+        // CctvRenderScheduler.
         private const float BindMaintenanceIntervalSeconds = 1.0f;
         private const float DriverRediscoveryIntervalSeconds = 30f;
         private const float FocusedCompositorPassiveIntervalSeconds = 1f / 24f;
@@ -111,7 +116,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float RightFocusedCompositorIntervalSeconds = 0.25f;
         private const float RightFocusedIdleCompositorIntervalSeconds = 0.5f;
         private const float VisibleAmbientCompositorIntervalSeconds = 0.5f;
-        private const float HiddenAmbientCompositorIntervalSeconds = 1.0f;
         // Cheap ownership reassertion must run every frame. The vanilla lower-left
         // monitor UI can repaint in Update, and leaving even a short gap lets the
         // map/video feed flash over CCTV. Expensive compositor renders stay on the
@@ -120,6 +124,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float FullSuppressionIntervalSeconds = 0.20f;
         private const float FastMaterialVerifyIntervalSeconds = 0.20f;
         private static float _nextBindMaintenanceAt;
+        private static StartOfRound _driverSnapshotRound;
+        // The round-owned driver registry. Every ManualCameraRenderer the bindings can
+        // match, in InstanceID order (the first match wins when several drivers match). Built
+        // once per round on a ship-stage gate frame (or on first need), refreshed only by the
+        // events that can create a driver, and rescanned natively only when a cached reference
+        // is genuinely lost. Arrays are replaced, never edited, so a pending rediscovery batch
+        // that still holds the previous array stays valid.
+        private static ManualCameraRenderer[] _driverRegistry = Array.Empty<ManualCameraRenderer>();
+        private static bool _driverRegistryBuilt;
+        private static bool _driverScanPending;
+        private static bool _driverScanIsFallback;
+        private static int _driverScanNotBeforeFrame;
+        private static bool _driverRegistryWasObservable;
+        private static int _driverRegistryGateWaitFrames;
+        // The fallback is rate limited so an empty or churning ship cannot rescan every frame.
+        private const float DriverFallbackMinIntervalSeconds = 5f;
+        // Longest the bind maintenance waits for a free ship-stage gate frame before the first
+        // need builds the registry itself.
+        private const int DriverRegistryGateWaitFramesMax = 90;
+        private static int _driverRegistryLastStepFrame = -1;
+        // Next time the registry is diffed against the scene so a newly created or activated
+        // driver is reached; set by every native scan (30 s).
+        private static float _driverSafetyScanAt;
+        private const float DriverSafetyScanIntervalSeconds = 30f;
+        // The DriverSnapshot.Query / DriverRegistry.Rebuild receipts' query number and
+        // the time of the previous native query (also paces the lost-reference fallback).
+        // Process-wide and never reset, so the gap spans rounds.
+        private static int _driverSnapshotQueryNumber;
+        private static float _driverSnapshotLastQueryAt = -1f;
+        private static ManualCameraRenderer[] _rediscoverySnapshot;
+        private static int _driverRediscoveryMask;
+        private static int _driverRediscoveryFrame = -1;
+        private static float _driverRediscoveryStartedAt;
         // Tick's view of the frame that last requested a compositor render; the render
         // callbacks run later in the frame (CctvRenderScheduler.Pump) and read these.
         private static bool _scheduledMonitorVisible;
@@ -137,10 +174,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static float _nextBindMaintenanceSuppressionReportAt;
         private static bool _bindMaintenanceGateLogged;
         private static bool _bindMaintenanceResumeLogged;
-        // Proof the observability gate in ShouldRequestCompositor actually fires. A fix in
-        // this area already shipped once as a silent no-op that looked correct in review,
-        // so this one reports itself: a nonzero count is the repaints that used to run
-        // where nobody could see them.
+        // Proof the observability gate in ShouldRequestCompositor fires: a nonzero count is
+        // the repaints that would have run where nobody could see them.
         private static long _suppressedUnobservedRepaints;
         private static float _nextSuppressionReportAt;
         private const float SuppressionReportIntervalSeconds = 30f;
@@ -156,11 +191,337 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float LeftSwitchFlashDurationSeconds = 0.075f;
         private const float LeftSwitchTotalDurationSeconds = 0.18f;
 
+        private static void ResetDriverDiscovery()
+        {
+            _driverRegistry = Array.Empty<ManualCameraRenderer>();
+            _driverRegistryBuilt = false;
+            _driverScanPending = false;
+            _driverScanIsFallback = false;
+            _driverScanNotBeforeFrame = 0;
+            _driverRegistryWasObservable = false;
+            _driverRegistryGateWaitFrames = 0;
+            _rediscoverySnapshot = null;
+            _driverRediscoveryMask = 0;
+            _driverRediscoveryFrame = -1;
+            _driverRediscoveryStartedAt = 0f;
+        }
+
+        private static void EnsureDriverDiscoveryRound()
+        {
+            StartOfRound round = StartOfRound.Instance;
+            if (ReferenceEquals(_driverSnapshotRound, round))
+                return;
+            _driverSnapshotRound = round;
+            ResetDriverDiscovery();
+            _lowerLeftBinding.Restore();
+            _lowerRightBinding.Restore();
+            _lowerRightAuxBinding.Restore();
+            _nextBindMaintenanceAt = 0f;
+        }
+
+        /// <summary>Drops the in-flight rediscovery batch; the registry itself is untouched.</summary>
+        private static void DropDriverRediscoveryBatch()
+        {
+            _rediscoverySnapshot = null;
+            _driverRediscoveryMask = 0;
+            _driverRediscoveryStartedAt = 0f;
+        }
+
+        private enum DriverScanKind
+        {
+            /// <summary>The once-per-round build on a free ship-stage gate frame.</summary>
+            Build,
+            /// <summary>A caller needed the registry before the build stage ran.</summary>
+            FirstNeed,
+            /// <summary>A GI wall rebuild repointed a driver under a binding.</summary>
+            Event,
+            /// <summary>A cached driver reference was lost (destroyed) or the registry is empty.</summary>
+            Fallback,
+        }
+
+        /// <summary>
+        /// The drivers the bindings can match, in InstanceID order. No scene scan on this path
+        /// once the round's registry is built; a lost reference only schedules the fallback scan
+        /// for a later frame (see <see cref="StepDriverRegistry"/>) and the lost entries are
+        /// pruned from what this call returns.
+        /// </summary>
+        private static ManualCameraRenderer[] GetDriverSnapshot()
+        {
+            EnsureDriverDiscoveryRound();
+            if (!_driverRegistryBuilt)
+            {
+                ScanDriverRegistry(DriverScanKind.FirstNeed);
+                return _driverRegistry;
+            }
+
+            ManualCameraRenderer[] registry = _driverRegistry;
+            if (registry.Length == 0)
+            {
+                NoteDriverLost();
+                return registry;
+            }
+
+            for (int i = 0; i < registry.Length; i++)
+            {
+                if (registry[i] != null)
+                    continue;
+                PruneLostDrivers();
+                NoteDriverLost();
+                break;
+            }
+            return _driverRegistry;
+        }
+
+        private static void PruneLostDrivers()
+        {
+            ManualCameraRenderer[] registry = _driverRegistry;
+            int alive = 0;
+            for (int i = 0; i < registry.Length; i++)
+            {
+                if (registry[i] != null)
+                    alive++;
+            }
+
+            if (alive == registry.Length)
+                return;
+
+            var pruned = new ManualCameraRenderer[alive];
+            int at = 0;
+            for (int i = 0; i < registry.Length; i++)
+            {
+                if (registry[i] != null)
+                    pruned[at++] = registry[i];
+            }
+            _driverRegistry = pruned;
+        }
+
+        private static void ScheduleDriverScan(bool fallback)
+        {
+            if (!_driverRegistryBuilt)
+                return; // The build stage or the first need scans anyway.
+            _driverScanPending = true;
+            _driverScanIsFallback |= fallback;
+            // Never the frame that noticed it: that may be the first visible compositor frame.
+            int notBefore = Time.frameCount + 1;
+            if (notBefore > _driverScanNotBeforeFrame)
+                _driverScanNotBeforeFrame = notBefore;
+        }
+
+        private static void NoteDriverLost() => ScheduleDriverScan(fallback: true);
+
+        /// <summary>
+        /// A GI wall rebuild repointed a driver under a binding: put the known driver in the
+        /// registry now (no scan) and rebuild the registry on a later hidden gate frame.
+        /// </summary>
+        private static void NoteDriverRepointed(ManualCameraRenderer driver)
+        {
+            if (!_driverRegistryBuilt || driver == null)
+                return;
+            RegisterKnownDriver(driver);
+            ScheduleDriverScan(fallback: false);
+        }
+
+        private static void RegisterKnownDriver(ManualCameraRenderer driver)
+        {
+            if (driver == null || !driver.gameObject.activeInHierarchy)
+                return;
+
+            ManualCameraRenderer[] registry = _driverRegistry;
+            int id = driver.GetInstanceID();
+            int insertAt = registry.Length;
+            for (int i = 0; i < registry.Length; i++)
+            {
+                ManualCameraRenderer known = registry[i];
+                if (known == null)
+                    continue;
+                if (ReferenceEquals(known, driver))
+                    return;
+                if (insertAt == registry.Length && known.GetInstanceID() > id)
+                    insertAt = i;
+            }
+
+            var grown = new ManualCameraRenderer[registry.Length + 1];
+            Array.Copy(registry, 0, grown, 0, insertAt);
+            grown[insertAt] = driver;
+            Array.Copy(registry, insertAt, grown, insertAt + 1, registry.Length - insertAt);
+            _driverRegistry = grown;
+        }
+
+        /// <summary>
+        /// The one native scene query. InstanceID order decides which driver wins when
+        /// several match.
+        /// </summary>
+        private static void ScanDriverRegistry(DriverScanKind kind)
+        {
+            bool fallback = kind == DriverScanKind.Fallback;
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            long receiptStartedAt = CctvChildTiming.Start();
+            ManualCameraRenderer[] found;
+            try
+            {
+                found = UnityEngine.Object.FindObjectsByType<ManualCameraRenderer>(
+                    FindObjectsInactive.Exclude, FindObjectsSortMode.InstanceID);
+            }
+            catch { found = Array.Empty<ManualCameraRenderer>(); }
+            if (fallback)
+            {
+                RecordBindMaintenanceStep(
+                    "CCTVVanillaMonitorDisplay.BindMaintenance.DriverSnapshot", startedAt);
+            }
+
+            bool membershipChanged = _driverRegistryBuilt && !SameDrivers(_driverRegistry, found);
+            int frame = Time.frameCount;
+            _driverRegistry = found;
+            _driverRegistryBuilt = true;
+            _driverScanPending = false;
+            _driverScanIsFallback = false;
+            _driverRegistryGateWaitFrames = 0;
+            // One receipt per native query (elapsed, driver count, query number, gap
+            // since the previous query), so a capture can prove how rarely the scene is scanned.
+            _driverSnapshotQueryNumber++;
+            float now = Time.unscaledTime;
+            if (receiptStartedAt != 0L)
+            {
+                string sinceLast = _driverSnapshotLastQueryAt < 0f
+                    ? "first"
+                    : $"{now - _driverSnapshotLastQueryAt:0.0}s";
+                if (fallback)
+                {
+                    CctvChildTiming.RecordReceipt(
+                        "CCTVVanillaMonitorDisplay.DriverSnapshot.Query", receiptStartedAt, found.Length,
+                        $"batch={_driverSnapshotQueryNumber} frame={frame} sinceLast={sinceLast}");
+                }
+                else
+                {
+                    CctvChildTiming.RecordReceipt(
+                        "CCTVVanillaMonitorDisplay.DriverRegistry.Rebuild", receiptStartedAt, found.Length,
+                        $"reason={kind} batch={_driverSnapshotQueryNumber} frame={frame} sinceLast={sinceLast}");
+                }
+            }
+            _driverSnapshotLastQueryAt = now;
+            _driverSafetyScanAt = now + DriverSafetyScanIntervalSeconds;
+
+            // A driver the bindings have not seen yet: let the next maintenance pass match it
+            // instead of waiting out the 30 s rediscovery cadence.
+            if (membershipChanged)
+            {
+                _lowerLeftBinding.MarkDriverRediscoveryDue();
+                _lowerRightBinding.MarkDriverRediscoveryDue();
+                _lowerRightAuxBinding.MarkDriverRediscoveryDue();
+                _nextBindMaintenanceAt = 0f;
+            }
+        }
+
+        private static bool SameDrivers(ManualCameraRenderer[] a, ManualCameraRenderer[] b)
+        {
+            if (a.Length != b.Length)
+                return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (!ReferenceEquals(a[i], b[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool TryRunDriverScanStage(DriverScanKind kind)
+        {
+            if (!ShipStageGate.TryBegin(out long gateStartedAt))
+                return false;
+            ScanDriverRegistry(kind);
+            ShipStageGate.End(ShipStageGate.DriverRegistry, gateStartedAt, didWork: true);
+            return true;
+        }
+
+        /// <summary>
+        /// Per-tick registry upkeep, before the bind maintenance. Builds the round's registry on
+        /// its own ship-stage gate frame; runs a pending rebuild or fallback on a later gate frame
+        /// and never on the first observable frame. Returns whether the bind maintenance may run
+        /// this frame (it waits out the build frame and, up to a cap, a busy gate).
+        /// </summary>
+        private static bool StepDriverRegistry(bool observable)
+        {
+            // Any frame after one that did not step the registry (power blackout, purchase loss,
+            // CCTV mode off, early return in Tick) counts as first observable too: the cached
+            // observation from before the gap says nothing about the frame the player sees next.
+            bool steppedLastFrame = _driverRegistryLastStepFrame == Time.frameCount - 1;
+            _driverRegistryLastStepFrame = Time.frameCount;
+            bool firstObservable = observable && (!_driverRegistryWasObservable || !steppedLastFrame);
+            _driverRegistryWasObservable = observable;
+
+            if (!_driverRegistryBuilt)
+            {
+                if (TryRunDriverScanStage(DriverScanKind.Build))
+                    return false;
+                // Gate busy with another ship stage; past the cap the first need builds it.
+                return ++_driverRegistryGateWaitFrames > DriverRegistryGateWaitFramesMax;
+            }
+
+            // Safety diff scan: a driver created or activated after the build is in no
+            // cache, so the registry rescans on a 30 s cadence, on a gate frame that is not
+            // the first observable one, and the scan's diff makes the bindings match any newcomer.
+            if (!_driverScanPending && Time.unscaledTime >= _driverSafetyScanAt)
+                ScheduleDriverScan(fallback: false);
+
+            if (!_driverScanPending ||
+                firstObservable ||
+                Time.frameCount < _driverScanNotBeforeFrame)
+                return true;
+
+            if (_driverScanIsFallback &&
+                _driverSnapshotLastQueryAt >= 0f &&
+                Time.unscaledTime - _driverSnapshotLastQueryAt < DriverFallbackMinIntervalSeconds)
+                return true;
+
+            return !TryRunDriverScanStage(
+                _driverScanIsFallback ? DriverScanKind.Fallback : DriverScanKind.Event);
+        }
+
+        private static void QueueDriverRediscovery(float now)
+        {
+            // Keep a pending batch's snapshot through look-away frames. When any
+            // screen is due, rediscover every bound screen from one fresh scene snapshot.
+            if (_driverRediscoveryMask != 0 ||
+                (!_lowerLeftBinding.IsDriverRediscoveryDue(now) &&
+                 !_lowerRightBinding.IsDriverRediscoveryDue(now) &&
+                 !_lowerRightAuxBinding.IsDriverRediscoveryDue(now)))
+                return;
+
+            // Registry lookups only: the scene is never scanned here.
+            _rediscoverySnapshot = GetDriverSnapshot();
+            _driverRediscoveryStartedAt = now;
+            _driverRediscoveryMask =
+                (_lowerLeftBinding.IsBound ? 1 : 0) |
+                (_lowerRightBinding.IsBound ? 2 : 0) |
+                (_lowerRightAuxBinding.IsBound ? 4 : 0);
+        }
+
+        private static bool StepDriverRediscovery()
+        {
+            if (_driverRediscoveryMask == 0 || _driverRediscoveryFrame == Time.frameCount)
+                return false;
+            _driverRediscoveryFrame = Time.frameCount;
+            int bit = (_driverRediscoveryMask & 1) != 0 ? 1 :
+                (_driverRediscoveryMask & 2) != 0 ? 2 : 4;
+            ScreenBinding binding = bit == 1 ? _lowerLeftBinding :
+                bit == 2 ? _lowerRightBinding : _lowerRightAuxBinding;
+            string timer = bit == 1 ? "CCTVVanillaMonitorDisplay.BindMaintenance.RediscoverDrivers.lowerLeft" :
+                bit == 2 ? "CCTVVanillaMonitorDisplay.BindMaintenance.RediscoverDrivers.lowerRight" :
+                "CCTVVanillaMonitorDisplay.BindMaintenance.RediscoverDrivers.lowerRightAux";
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool changed = binding.RediscoverDrivers(_driverRediscoveryStartedAt, _rediscoverySnapshot);
+            RecordBindMaintenanceStep(timer, startedAt);
+            _driverRediscoveryMask &= ~bit;
+            if (_driverRediscoveryMask == 0)
+                _rediscoverySnapshot = null;
+            return changed;
+        }
+
         // One owned screen slot: bind-once material takeover with cheap re-assertion,
         // following LGUMonitorTakeover's save/override/restore pattern scoped to a
         // single renderer+slot. sharedMaterials is used throughout — the .materials
         // getter instantiates every slot and allocates a fresh array per call, which
-        // is exactly the per-frame churn Phase 0 removes. Saves/restores only its own
+        // is exactly the per-frame churn this avoids. Saves/restores only its own
         // slot so multiple bindings can coexist on one renderer (left + aux share
         // Cube.001).
         private sealed class ScreenBinding
@@ -175,14 +536,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             private Material[] _ownedSharedMaterials;
             private readonly List<Material> _scratchSharedMaterials = new List<Material>(8);
             private float _nextDriverRediscoveryAt;
-            // #597 — set when this binding owns a screen on GeneralImprovements'
+            // Set when this binding owns a screen on GeneralImprovements'
             // replacement monitor wall instead of a slot on the vanilla Cube.001.
             // Changes three things: the runtime material is synthesized rather than
             // cloned from GI's blank-screen material, driver suppression also matches
             // the specific ManualCameraRenderer GI pointed at the screen, and material
             // reassertion stands down whenever GI reports its wall unpowered.
             private bool _isGeneralImprovementsScreen;
-            // #600 — set when the GI screen this binding owns is GI's MAP screen
+            // Set when the GI screen this binding owns is GI's MAP screen
             // (Monitors/BigMiddle/MScreen), which is not one of MonitorsAPI.AllMonitors and
             // therefore has no GI adoption path. See StandDownForGeneralImprovementsPower.
             private bool _isGeneralImprovementsMapScreen;
@@ -206,7 +567,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             /// that toggle forever and leave one screen lit in a dark wall. Driver
             /// suppression keeps running either way — it is not a material write.
             ///
-            /// #600 — the MAP screen is explicitly excluded. <c>Monitors.TogglePower</c> walks
+            /// The MAP screen is explicitly excluded. <c>Monitors.TogglePower</c> walks
             /// <c>MonitorsAPI.AllMonitors</c> only, and <c>_mapRenderer</c> is not in it, so
             /// <c>MonitorsAPI.PoweredOn</c> says nothing about the map surface. GI repaints it
             /// from a different place entirely — the <c>SwitchScreenOn</c> prefix calling
@@ -258,6 +619,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ManualCameraRenderer identityDriver = null,
                 bool generalImprovementsMapScreen = false)
             {
+                EnsureDriverDiscoveryRound();
                 if (renderer == null || texture == null || materialIndex < 0)
                     return false;
                 if (_renderer == renderer && _materialIndex == materialIndex)
@@ -269,16 +631,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (identityDriver != null && _identityDriver != identityDriver)
                     {
                         _identityDriver = identityDriver;
-                        DisableDriver(identityDriver);
+                        DropDriverRediscoveryBatch();
+                        NoteDriverRepointed(identityDriver);
+                        TrackIdentityDriver();
+                        _nextDriverRediscoveryAt = 0f;
                     }
                     return Reassert();
                 }
 
+                DropDriverRediscoveryBatch();
                 Restore();
 
-                Material[] materials;
-                try { materials = renderer.sharedMaterials; }
-                catch { return false; }
+                Material[] materials = renderer.sharedMaterials;
                 if (materialIndex >= materials.Length || materials[materialIndex] == null)
                     return false;
 
@@ -304,9 +668,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ApplyTextureToMaterial(_runtimeMaterial, texture);
                 materials[materialIndex] = _runtimeMaterial;
                 _ownedSharedMaterials = materials;
-                try { renderer.sharedMaterials = materials; } catch { }
+                renderer.sharedMaterials = materials;
 
-                DisableDrivers();
+                DisableDrivers(GetDriverSnapshot());
                 ScheduleNextDriverRediscovery(Time.unscaledTime);
                 SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV] CCTV {_label} monitor bound to {GetPath(renderer.transform)} materialIndex={materialIndex}" +
@@ -333,9 +697,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             /// </summary>
             private static Material CreateGeneralImprovementsScreenMaterial(string label, Material fallbackTemplate)
             {
-                Shader unlit = null;
-                try { unlit = Shader.Find("HDRP/Unlit"); }
-                catch { }
+                Shader unlit = Shader.Find("HDRP/Unlit");
 
                 if (unlit == null)
                 {
@@ -369,9 +731,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return false;
                 }
 
-                Material[] materials;
-                try { materials = _renderer.sharedMaterials; }
-                catch { return false; }
+                Material[] materials = _renderer.sharedMaterials;
                 if (_materialIndex >= materials.Length)
                     return false;
 
@@ -380,7 +740,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     !IsCeremonyHeldMaterial(materials[_materialIndex]))
                 {
                     materials[_materialIndex] = _runtimeMaterial;
-                    try { _renderer.sharedMaterials = materials; } catch { }
+                    _renderer.sharedMaterials = materials;
                     _ownedSharedMaterials = materials;
                     changed = true;
                 }
@@ -451,20 +811,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!IsBound || _runtimeMaterial == null)
                     return false;
 
-                try
-                {
-                    _scratchSharedMaterials.Clear();
-                    _renderer.GetSharedMaterials(_scratchSharedMaterials);
-                    if (_materialIndex < 0 || _materialIndex >= _scratchSharedMaterials.Count)
-                        return false;
-
-                    currentSlotMaterial = _scratchSharedMaterials[_materialIndex];
-                    return currentSlotMaterial == _runtimeMaterial;
-                }
-                catch
-                {
+                _scratchSharedMaterials.Clear();
+                _renderer.GetSharedMaterials(_scratchSharedMaterials);
+                if (_materialIndex < 0 || _materialIndex >= _scratchSharedMaterials.Count)
                     return false;
-                }
+
+                currentSlotMaterial = _scratchSharedMaterials[_materialIndex];
+                return currentSlotMaterial == _runtimeMaterial;
             }
 
             private void DisableTrackedDriverCameras()
@@ -473,26 +826,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 {
                     ManualCameraRenderer driver = _disabledDrivers[i].driver;
                     if (driver == null)
-                        continue;
-                    try
                     {
-                        if (driver.enabled)
-                            driver.enabled = false;
+                        _disabledDrivers.RemoveAt(i--);
+                        _nextDriverRediscoveryAt = 0f;
+                        _nextBindMaintenanceAt = 0f;
+                        DropDriverRediscoveryBatch();
+                        NoteDriverLost();
+                        continue;
                     }
-                    catch { }
+                    if (driver.enabled)
+                        driver.enabled = false;
                     DisableDriverCamera(driver);
                 }
             }
 
-            internal bool RediscoverDriversIfDue(float now)
+            /// <summary>Makes the next maintenance pass match this screen against the registry.</summary>
+            internal void MarkDriverRediscoveryDue()
+            {
+                _nextDriverRediscoveryAt = 0f;
+            }
+
+            internal bool IsDriverRediscoveryDue(float now)
+            {
+                return IsBound && (_nextDriverRediscoveryAt <= 0f || now >= _nextDriverRediscoveryAt);
+            }
+
+            internal bool RediscoverDrivers(float batchStartedAt, ManualCameraRenderer[] cameras)
             {
                 if (!IsBound)
                     return false;
-                if (_nextDriverRediscoveryAt > 0f && now < _nextDriverRediscoveryAt)
-                    return false;
 
-                ScheduleNextDriverRediscovery(now);
-                return DisableDrivers();
+                // All screens share the batch deadline despite stepping on different frames.
+                ScheduleNextDriverRediscovery(batchStartedAt);
+                return DisableDrivers(cameras);
             }
 
             private void ScheduleNextDriverRediscovery(float now)
@@ -505,9 +871,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Update and wins (TakeoverManager pass E lesson). Scan runs only at bind
             // time and on the slow rediscovery cadence. The hydraulic door monitor's
             // MCR never matches our renderers.
-            private bool DisableDrivers()
+            private bool DisableDrivers(ManualCameraRenderer[] cameras)
             {
-                // #597 — on GeneralImprovements' wall the mesh-identity sweep below is not
+                // On GeneralImprovements' wall the mesh-identity sweep below is not
                 // enough on its own. GI repoints the ExternalCam/InternalCam driver's `mesh`
                 // at the new screen while building MonitorGroup, so whether the sweep sees it
                 // depends on winning a race with GI's rebuild. The compat bridge resolves the
@@ -516,15 +882,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // "Cameras/ShipCamera"). Tracking it here puts it through the same
                 // disable/restore bookkeeping as a mesh-matched driver.
                 bool changed = TrackIdentityDriver();
-
-                ManualCameraRenderer[] cameras;
-                try
-                {
-                    cameras = UnityEngine.Object.FindObjectsByType<ManualCameraRenderer>(
-                        FindObjectsInactive.Exclude,
-                        FindObjectsSortMode.None);
-                }
-                catch { return changed; }
 
                 for (int i = 0; i < cameras.Length; i++)
                 {
@@ -587,23 +944,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return false;
 
                 bool changed = false;
-                try
+                if (driver.enabled)
                 {
-                    if (driver.enabled)
-                    {
-                        driver.enabled = false;
-                        changed = true;
-                    }
+                    driver.enabled = false;
+                    changed = true;
                 }
-                catch { }
 
                 return changed | DisableDriverCamera(driver);
             }
 
             // Disabling an MCR component freezes whatever Camera.enabled state its
             // Update last wrote. Frozen-TRUE means an extra full HDRP render EVERY
-            // frame for a screen we now own — measured as the vanilla MapCamera left
-            // rendering through the whole CCTV focus session (2026-06-12 log). The
+            // frame for a screen we now own — seen as the vanilla MapCamera left
+            // rendering through the whole CCTV focus session. The
             // re-enabled MCR re-manages cam.enabled itself on the first Update after
             // Restore, so no saved state is needed here.
             private static bool DisableDriverCamera(ManualCameraRenderer driver)
@@ -636,19 +989,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 bool changed = false;
                 if (_renderer != null && _savedSlotMaterial != null)
                 {
-                    try
+                    Material[] materials = _renderer.sharedMaterials;
+                    if (_materialIndex >= 0 &&
+                        _materialIndex < materials.Length &&
+                        materials[_materialIndex] == _runtimeMaterial)
                     {
-                        Material[] materials = _renderer.sharedMaterials;
-                        if (_materialIndex >= 0 &&
-                            _materialIndex < materials.Length &&
-                            materials[_materialIndex] == _runtimeMaterial)
-                        {
-                            materials[_materialIndex] = _savedSlotMaterial;
-                            _renderer.sharedMaterials = materials;
-                            changed = true;
-                        }
+                        materials[_materialIndex] = _savedSlotMaterial;
+                        _renderer.sharedMaterials = materials;
+                        changed = true;
                     }
-                    catch { }
                 }
 
                 for (int i = 0; i < _disabledDrivers.Count; i++)
@@ -656,13 +1005,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     var (driver, wasEnabled) = _disabledDrivers[i];
                     if (driver != null)
                     {
-                        try
-                        {
-                            if (driver.enabled != wasEnabled)
-                                changed = true;
-                            driver.enabled = wasEnabled;
-                        }
-                        catch { }
+                        if (driver.enabled != wasEnabled)
+                            changed = true;
+                        driver.enabled = wasEnabled;
                     }
                 }
                 _disabledDrivers.Clear();

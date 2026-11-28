@@ -11,6 +11,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
     {
         internal const float VerticalFov = 75f;
         internal const float Aspect = 4f / 3f;
+        internal const float FeedNearClipM = 0.1f;
         private const float FloorStep = 0.5f;
         private const int MaxFloorPatches = 192;
         // TryFloor's body samples above a patch.
@@ -256,11 +257,11 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         }
 
         internal static bool ValidateView(Vector3 origin, Quaternion rotation, float paddingDegrees,
-            out float requiredDistance, out string reason)
-            => ValidateView(origin, rotation, paddingDegrees, out requiredDistance, out _, out reason);
+            out float requiredDistance, out string reason, bool runtimePan = false)
+            => ValidateView(origin, rotation, paddingDegrees, out requiredDistance, out _, out reason, runtimePan);
 
         internal static bool ValidateView(Vector3 origin, Quaternion rotation, float paddingDegrees,
-            out float requiredDistance, out int nearWalls, out string reason)
+            out float requiredDistance, out int nearWalls, out string reason, bool runtimePan = false)
         {
             requiredDistance = 0f;
             nearWalls = 0;
@@ -269,11 +270,18 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             for (int y = -2; y <= 2; y++)
             for (int x = -2; x <= 2; x++)
             {
-                Vector3 direction = rotation * new Vector3(x * 0.5f * tanY * Aspect, y * 0.5f * tanY, 1f).normalized;
+                Vector3 localDirection = new Vector3(x * 0.5f * tanY * Aspect, y * 0.5f * tanY, 1f).normalized;
+                Vector3 direction = rotation * localDirection;
                 if (!Raycast(origin, direction, _probeDistance, out RaycastHit hit))
                 { reason = $"frustum-escape sample={x},{y} direction={direction:F3}"; return false; }
                 if (hit.distance < 0.08f)
                 { reason = $"lens-embedded collider={hit.collider.name} layer={hit.collider.gameObject.layer}"; return false; }
+                if (hit.distance < FeedNearClipM / localDirection.z)
+                {
+                    PlacementGateTally.RejectNearPlane(runtimePan);
+                    reason = $"near-plane-clip collider={hit.collider.name} layer={hit.collider.gameObject.layer}";
+                    return false;
+                }
                 if (hit.distance < 2f) nearWalls++;
                 requiredDistance = Mathf.Max(requiredDistance, hit.distance + 1f);
             }
@@ -348,7 +356,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                     if (budget <= 0) break;
                     budget--;
                     Quaternion rotation = Quaternion.Euler(_basePitch + cell.y * 2f, _baseYaw + cell.x * 2f, 0f);
-                    valid = CameraPlacementSafety.ValidateView(_origin, rotation, 2f, out float distance, out _) &&
+                    valid = CameraPlacementSafety.ValidateView(_origin, rotation, 2f, out float distance, out _, runtimePan: true) &&
                         CameraPlacementSafety.HasPlayableView(_tile, _origin, rotation);
                     _sectors[cell] = valid;
                     if (valid) RequiredDistance = Mathf.Max(RequiredDistance, distance);
@@ -364,7 +372,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                     if (budget <= 0) break;
                     budget--;
                     Quaternion actual = Quaternion.Euler(_basePitch + p, _baseYaw + y, 0f);
-                    bool exactValid = CameraPlacementSafety.ValidateView(_origin, actual, 0f, out float exactDistance, out _) &&
+                    bool exactValid = CameraPlacementSafety.ValidateView(_origin, actual, 0f, out float exactDistance, out _, runtimePan: true) &&
                         CameraPlacementSafety.HasPlayableView(_tile, _origin, actual);
                     _exactPoses[exactCell] = exactValid ? exactDistance : -1f;
                     if (exactValid)

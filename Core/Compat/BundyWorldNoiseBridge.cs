@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
 using UnityEngine;
@@ -8,12 +9,11 @@ namespace Y4NGZCompany.Core.Compat
     /// <summary>
     /// Soft bridge to Y4NGZCompany's Bundy world-noise bus.
     ///
-    /// The CCTV operator station and the ship turret are audible events, and before #393 they
-    /// called <c>BundyWorldNoisePatchSupport.Report</c> directly. That is a hard reference from
+    /// The CCTV operator station is an audible event. Calling
+    /// <c>BundyWorldNoisePatchSupport.Report</c> directly would be a hard reference from
     /// this plugin into the contracts plugin, which LethalCCTV must run without. Everything is
-    /// resolved by name once and cached; when Y4NGZCompany is absent - or its internals move -
-    /// every report is a silent no-op, exactly matching the old behaviour of a bus that
-    /// discards reports nobody owns.
+    /// resolved by name once and cached; when Y4NGZCompany is absent every report is a silent
+    /// no-op, and when its internals move one Warning names what is missing.
     ///
     /// The meaning is passed as its integer value and boxed back into the real enum here, so
     /// this file never needs the enum type at compile time. The values mirror
@@ -25,9 +25,6 @@ namespace Y4NGZCompany.Core.Compat
         /// <summary>Mirror of <c>BundyWorldNoise.CctvStationUse</c>.</summary>
         internal const int CctvStationUse = 8;
 
-        /// <summary>Mirror of <c>BundyWorldNoise.ShipTurretFire</c>.</summary>
-        internal const int ShipTurretFire = 9;
-
         private const string SupportTypeName =
             "Y4NGZCompany.Escalations.Bundy.BundyWorldNoisePatchSupport";
 
@@ -37,6 +34,9 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _resolved;
         private static MethodInfo _report;
         private static Type _noiseEnumType;
+        private static bool _failureReported;
+
+        private const string NoEffect = "the CCTV operator station makes no noise Bundy can hear for the session";
 
         /// <summary>
         /// Reports one world noise. Never throws: a bus failure must not take down the
@@ -57,9 +57,18 @@ namespace Y4NGZCompany.Core.Compat
                     causedBy,
                 });
             }
-            catch
+            catch (Exception ex)
             {
-                // Matches the upstream guarantee: reporting is best-effort.
+                if (!_failureReported)
+                {
+                    _failureReported = true;
+                    Exception cause = ex.InnerException ?? ex;
+                    BridgeShapeWarnings.Report(
+                        nameof(BundyWorldNoiseBridge),
+                        CompanyAssemblyBridge.CONTRACTED_PLUGIN_GUID,
+                        $"a working BundyWorldNoisePatchSupport.Report ({cause.GetType().Name}: {cause.Message})",
+                        NoEffect);
+                }
             }
         }
 
@@ -69,26 +78,41 @@ namespace Y4NGZCompany.Core.Compat
                 return;
             _resolved = true;
 
+            var missing = new List<string>();
             try
             {
                 Type support = CompanyAssemblyBridge.ResolveContractedType(SupportTypeName);
                 _noiseEnumType = CompanyAssemblyBridge.ResolveContractedType(NoiseEnumTypeName);
+                if (support == null)
+                    missing.Add(SupportTypeName);
+                if (_noiseEnumType == null)
+                    missing.Add(NoiseEnumTypeName);
                 if (support == null || _noiseEnumType == null)
                     return;
 
                 // Internal on the other side, hence NonPublic; the optional `causedBy`
                 // parameter is not optional through reflection, so all three are passed.
-                _report = support.GetMethod(
-                    "Report",
-                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
-                    binder: null,
-                    types: new[] { typeof(Vector3), _noiseEnumType, typeof(PlayerControllerB) },
-                    modifiers: null);
+                _report = CompanyAssemblyBridge.Found(
+                    support.GetMethod(
+                        "Report",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                        binder: null,
+                        types: new[] { typeof(Vector3), _noiseEnumType, typeof(PlayerControllerB) },
+                        modifiers: null),
+                    "BundyWorldNoisePatchSupport.Report(Vector3, BundyWorldNoise, PlayerControllerB)",
+                    missing);
             }
-            catch
+            catch (Exception ex)
             {
                 _report = null;
                 _noiseEnumType = null;
+                Exception cause = ex.InnerException ?? ex;
+                missing.Add($"the Bundy noise types ({cause.GetType().Name}: {cause.Message})");
+            }
+            finally
+            {
+                if (missing.Count != 0)
+                    BridgeShapeWarnings.Report(nameof(BundyWorldNoiseBridge), CompanyAssemblyBridge.CONTRACTED_PLUGIN_GUID, string.Join(", ", missing), NoEffect);
             }
         }
     }

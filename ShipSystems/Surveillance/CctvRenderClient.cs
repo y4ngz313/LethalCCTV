@@ -4,8 +4,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal enum CctvRenderClient
     {
         FeedSnapshot = 0,
-        Turret = 1,
-        LeftCompositor = 2,
-        RightCompositor = 3,
+        LeftCompositor = 1,
+        RightCompositor = 2,
     }
 }

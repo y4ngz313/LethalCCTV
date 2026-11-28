@@ -1,7 +1,9 @@
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.ShipSystems.Surveillance;
 namespace Y4NGZCompany.Facility.Security
 {
     // Locates the vanilla red light-bar art that ships above interior fire
@@ -37,42 +39,178 @@ namespace Y4NGZCompany.Facility.Security
         private const string VanillaDoorContainerToken = "alleyexitdoorcontainer";
         private const string VanillaLightChildToken = "light";
         private const string DungeonRootToken = "levelgenerationroot";
-        private const int MaxTransientRescans = 3;
 
         private static GameObject _template;
         private static GameObject _templateCacheHolder;
         private static GameObject _cachedTemplate;
         private static bool _cachedTemplateIsProcedural;
+        private static bool _cachedTemplateFromStockName;
+        private static string _cachedTemplateInteriorName;
         private static bool _searched;
-        private static int _transientRescansUsed;
+        // #1498 B5 - the narrowed stock scan's renderer buffer; cleared after every scan so it
+        // holds no scene references between generations.
+        private static readonly List<MeshRenderer> DungeonRenderers = new List<MeshRenderer>();
+        private const string SourceRoundCache = "source=round-cache";
+        private const string SourceCrossRoundCache = "source=cross-round-scene-cache";
+        private const string SourceStockProp = "source=vanilla-fireexit-prop";
+        private const string SourceScan = "source=scan";
+        private const string SourceFallback = "source=fallback";
 
+        /// <summary>#1498 B5 - what the last <see cref="TryGetTemplate"/> served, for the alarm
+        /// spawner's <c>InteriorAlarmSpawner.Spawn.Template</c> receipt. A constant string, so
+        /// reading it allocates nothing.</summary>
+        internal static string LastTemplateSource { get; private set; } = SourceFallback;
+
+        /// <summary>#1478 K3 — the dungeon-generation boundary: SpawnForRegisteredCameras calls it
+        /// once per generation, and the lookup result, fallback included, then serves every
+        /// fixture of that generation, so the whole-scene renderer scans run at most once.</summary>
+        /// <remarks>#1498 — the persistent clone and its provenance survive this boundary.
+        /// Only stock art or a matching interior can bypass the next generation's scan.</remarks>
         internal static void ResetRound()
         {
             _template = null;
             _searched = false;
-            _transientRescansUsed = 0;
+            _stockPrescanDone = false;
+            _stockPrescanResult = null;
+            _stockPrescanScanned = 0;
+            DungeonRenderers.Clear();
         }
 
-        internal static bool HasAnyInsideTeleport(out int totalCount, out int insideCount)
+        /// <summary>
+        /// #1478 K3 — counts the inside (exit-side) teleports in CctvTargetRegistry.Entrances,
+        /// which the EntranceTeleport.Awake and NetworkObject spawn patches keep live, so a poll
+        /// allocates nothing. With <paramref name="allowSceneScan"/> a registry miss is confirmed
+        /// by one scene scan whose teleports are registered, covering any a hook missed.
+        /// </summary>
+        internal static bool HasAnyInsideTeleport(bool allowSceneScan, out int totalCount, out int insideCount)
         {
+            CountRegisteredTeleports(out totalCount, out insideCount);
+            if (insideCount > 0 || !allowSceneScan)
+                return insideCount > 0;
+
             EntranceTeleport[] teleports = Object.FindObjectsOfType<EntranceTeleport>(includeInactive: true);
-            totalCount = teleports.Length;
-            insideCount = 0;
             for (int i = 0; i < teleports.Length; i++)
+                CctvTargetRegistry.Entrances.Add(teleports[i]);
+            CountRegisteredTeleports(out totalCount, out insideCount);
+            return insideCount > 0;
+        }
+
+        private static void CountRegisteredTeleports(out int totalCount, out int insideCount)
+        {
+            CctvTargetRegistry.RegistrySet<EntranceTeleport> entrances = CctvTargetRegistry.Entrances;
+            entrances.Prune();
+            totalCount = entrances.Count;
+            insideCount = 0;
+            for (int i = 0; i < entrances.Count; i++)
             {
-                EntranceTeleport teleport = teleports[i];
-                if (teleport != null && !teleport.isEntranceToBuilding)
+                if (!entrances[i].isEntranceToBuilding)
                     insideCount++;
             }
-            return insideCount > 0;
         }
 
         internal static GameObject TryGetTemplate()
         {
-            if (_searched) return _template;
+            if (_searched)
+            {
+                LastTemplateSource = SourceRoundCache;
+                return _template;
+            }
             _searched = true;
             _template = FindTemplate();
             return _template;
+        }
+
+        // #1498 B7 - Playtest 6 measured the cold stock scan at 15.81 ms for 10421 renderers (every
+        // renderer's native name is read) inside one coroutine step. The spawner now runs the
+        // scan through PrescanStockLightBar, a few hundred renderers per slice, and FindTemplate
+        // consumes its finished result. The synchronous callers (BuildClone without a prescan,
+        // tests) still get the one-call scan.
+        private static bool _stockPrescanDone;
+        private static GameObject _stockPrescanResult;
+        private static int _stockPrescanScanned;
+        private static bool _cloneWarmed;
+
+        /// <summary>True once <see cref="WarmCloneAndFrame"/> has run in this process; the clone
+        /// path is JIT-compiled and its first use no longer costs a hitch.</summary>
+        internal static bool CloneWarmed => _cloneWarmed;
+
+        /// <summary>
+        /// Runs the narrowed stock-lamp scan across frames: one native collect of the dungeon's
+        /// renderers, then name checks until <paramref name="sliceBudgetMs"/> is spent per
+        /// frame. Yields between slices; the caller advances it once per frame. Does nothing when
+        /// the template is already known or served from the cross-round cache.
+        /// </summary>
+        internal static IEnumerator PrescanStockLightBar(double sliceBudgetMs)
+        {
+            if (_searched || CanServeFromSceneCache(out _))
+                yield break;
+            Transform dungeonRoot = ResolveDungeonRoot();
+            if (dungeonRoot == null)
+                yield break;
+
+            DungeonRenderers.Clear();
+            long childStartedAt = CctvChildTiming.Start();
+            dungeonRoot.GetComponentsInChildren(includeInactive: true, DungeonRenderers);
+            int total = DungeonRenderers.Count;
+            CctvChildTiming.Record("FireExitLightBarLocator.Template.StockScan.Collect", childStartedAt, total);
+            yield return null;
+
+            long sliceTicks = (long)(sliceBudgetMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
+            var scan = new StockScan();
+            int slices = 0;
+            while (true)
+            {
+                childStartedAt = CctvChildTiming.Start();
+                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + sliceTicks;
+                bool done = scan.Step(DungeonRenderers, deadline);
+                slices++;
+                CctvChildTiming.Record("FireExitLightBarLocator.Template.StockScan.Slice", childStartedAt, scan.Cursor);
+                if (done)
+                    break;
+                yield return null;
+            }
+
+            DungeonRenderers.Clear();
+            _stockPrescanResult = scan.Best;
+            _stockPrescanScanned = total;
+            _stockPrescanDone = true;
+        }
+
+        /// <summary>
+        /// One frame that pays the first clone's one-time cost (instantiate, component strip,
+        /// material instancing, bar frame) on a throwaway clone, so the first camera tile that
+        /// mounts a bar measures like the later ones (Playtest 6: 18.62 ms against ~1 ms).
+        /// The clone and its material instances are destroyed here.
+        /// </summary>
+        internal static void WarmCloneAndFrame()
+        {
+            if (_cloneWarmed)
+                return;
+            _cloneWarmed = true;
+
+            long childStartedAt = CctvChildTiming.Start();
+            GameObject clone = BuildClone();
+            childStartedAt = CctvChildTiming.Record("FireExitLightBarLocator.Warm.Clone", childStartedAt);
+            TryComputeBarFrame(out _, out _, out _, out _);
+            CctvChildTiming.Record("FireExitLightBarLocator.Warm.Frame", childStartedAt);
+            if (clone == null)
+                return;
+            // BuildClone returns it active; nothing may render it before the end-of-frame destroy.
+            clone.SetActive(false);
+
+            // BuildClone instanced every material; they belong to this throwaway clone.
+            MeshRenderer[] renderers = clone.GetComponentsInChildren<MeshRenderer>(includeInactive: true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Material[] materials = renderers[i] != null ? renderers[i].sharedMaterials : null;
+                if (materials == null) continue;
+                for (int m = 0; m < materials.Length; m++)
+                {
+                    if (materials[m] != null)
+                        Object.Destroy(materials[m]);
+                }
+            }
+            Object.Destroy(clone);
         }
 
         // Clone carries only render geometry: scripts, colliders, and lights
@@ -208,30 +346,46 @@ namespace Y4NGZCompany.Facility.Security
 
         private static GameObject FindTemplate()
         {
+            // Stock hits need no flow lookup or native name reads.
+            if (CanServeFromSceneCache(out string interiorName))
+            {
+                LastTemplateSource = SourceCrossRoundCache;
+                CctvModuleConfig.Log?.LogInfo(
+                    "[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_TEMPLATE source=cross-round-scene-cache.");
+                return _cachedTemplate;
+            }
+
             // 1. Name-anchored lookup for the stock fire-exit door lamp. This
             //    is position-independent, so it survives interiors where the
             //    inside teleport pad is nowhere near the door art.
-            GameObject vanilla = FindVanillaFireExitLightBar();
+            // #1498 B5 - the cold lookup measured 136.6 ms as one body in Test 3; each part
+            // (stock scan, geometric fallbacks, clone) now has its own child timer.
+            long childStartedAt = CctvChildTiming.Start();
+            GameObject vanilla = FindVanillaFireExitLightBar(out int stockScanned);
+            CctvChildTiming.Record("FireExitLightBarLocator.Template.StockScan", childStartedAt, stockScanned);
             if (vanilla != null)
             {
                 CctvModuleConfig.Log?.LogInfo(
                     $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_TEMPLATE source=vanilla-fireexit-prop path='{vanilla.transform.GetHierarchyPath()}'.");
-                CacheSceneTemplate(vanilla);
+                childStartedAt = CctvChildTiming.Start();
+                CacheSceneTemplate(vanilla, fromStockName: true, interiorName);
+                CctvChildTiming.Record("FireExitLightBarLocator.Template.Clone", childStartedAt);
+                LastTemplateSource = SourceStockProp;
                 return vanilla;
             }
 
             // 2. Proximity scan for interiors whose fire-exit art is bespoke.
+            LastTemplateSource = SourceFallback;
+            childStartedAt = CctvChildTiming.Start();
             List<Vector3> fireExits = FindInsideFireExitPositions();
+            childStartedAt = CctvChildTiming.Record("FireExitLightBarLocator.Template.FireExits", childStartedAt, fireExits.Count);
             if (fireExits.Count == 0)
-            {
-                return ResolveFallbackTemplate(
-                    "no inside-side teleports and no vanilla fire-exit door prop in scene",
-                    transient: !HasInteriorGeometry());
-            }
+                return ResolveFallbackTemplate("no inside-side teleports and no vanilla fire-exit door prop in scene");
 
             int evaluated = ScanForBestCandidate(
                 fireExits, ScanRadiusM, MinHeightAboveExitM, MaxHeightAboveExitM,
                 out GameObject best, out int bestScore);
+            childStartedAt = CctvChildTiming.Record("FireExitLightBarLocator.Template.GeometricStrict", childStartedAt, evaluated);
             string pass = "strict";
             if (best == null || bestScore < MinAcceptScore)
             {
@@ -240,6 +394,7 @@ namespace Y4NGZCompany.Facility.Security
                 int relaxedEvaluated = ScanForBestCandidate(
                     fireExits, RelaxedScanRadiusM, RelaxedMinHeightAboveExitM, RelaxedMaxHeightAboveExitM,
                     out GameObject relaxedBest, out int relaxedScore);
+                CctvChildTiming.Record("FireExitLightBarLocator.Template.GeometricRelaxed", childStartedAt, relaxedEvaluated);
                 CctvModuleConfig.Log?.LogInfo(
                     $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_SCAN_SUMMARY pass=relaxed evaluated={relaxedEvaluated} best={relaxedScore} need={MinAcceptScore}.");
                 if (relaxedBest != null && relaxedScore >= MinAcceptScore)
@@ -254,20 +409,37 @@ namespace Y4NGZCompany.Facility.Security
                     // never even saw geometry: either the interior has not
                     // spawned yet, or the teleport pads are not in it.
                     bool nothingEvaluated = evaluated == 0 && relaxedEvaluated == 0;
-                    bool noInterior = !HasInteriorGeometry();
-                    string reason = noInterior
+                    string reason = !HasInteriorGeometry()
                         ? "scan ran before interior geometry existed (no LevelGenerationRoot renderers)"
                         : nothingEvaluated
                             ? $"scan gate matched no renderer near {fireExits.Count} inside teleport(s) (positions are not in the interior)"
                             : $"scan found no candidate at score {MinAcceptScore} (best={Mathf.Max(bestScore, relaxedScore)})";
-                    return ResolveFallbackTemplate(reason, transient: noInterior);
+                    return ResolveFallbackTemplate(reason);
                 }
             }
 
             CctvModuleConfig.Log?.LogInfo(
                 $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_TEMPLATE source=scan-{pass} score={bestScore} path='{best.transform.GetHierarchyPath()}'.");
-            CacheSceneTemplate(best);
+            childStartedAt = CctvChildTiming.Start();
+            CacheSceneTemplate(best, fromStockName: false, interiorName);
+            CctvChildTiming.Record("FireExitLightBarLocator.Template.Clone", childStartedAt);
+            LastTemplateSource = SourceScan;
             return best;
+        }
+
+        private static string ResolveCurrentDungeonFlowName()
+        {
+            try
+            {
+                var flow = RoundManager.Instance?.dungeonGenerator?.Generator?.DungeonFlow;
+                string flowName = flow != null ? flow.name : null;
+                return string.IsNullOrWhiteSpace(flowName) ? null : flowName;
+            }
+            catch
+            {
+                // An unknown flow must not compare equal to another unknown interior.
+                return null;
+            }
         }
 
         // Returns the number of renderers that actually passed the geometric
@@ -341,41 +513,119 @@ namespace Y4NGZCompany.Facility.Security
         // data (which is all BuildClone and TryComputeBarFrame need) is valid
         // either way. Prefers a candidate carrying its own Light so the
         // fixture can drive the authentic glow.
-        private static GameObject FindVanillaFireExitLightBar()
+        //
+        // #1498 B5 - the stock door art lives under the generated dungeon root (the door
+        // connectors of its tiles), so that subtree, inactive included, is scanned first; the
+        // scene-wide sweep runs only when it holds no lamp. Names are matched without lowering a
+        // copy of each one.
+        private static GameObject FindVanillaFireExitLightBar(out int scanned)
         {
-            MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>(includeInactive: true);
-            GameObject best = null;
-            bool bestHasLight = false;
-            int matches = 0;
-
-            for (int r = 0; r < renderers.Length; r++)
+            scanned = 0;
+            if (_stockPrescanDone)
             {
-                MeshRenderer renderer = renderers[r];
-                if (renderer == null) continue;
+                // The spawner already ran the narrowed scan across frames (PrescanStockLightBar).
+                scanned = _stockPrescanScanned;
+                GameObject prescanned = _stockPrescanResult;
+                _stockPrescanDone = false;
+                _stockPrescanResult = null;
+                if (prescanned != null)
+                    return prescanned;
+            }
+            else
+            {
+                Transform dungeonRoot = ResolveDungeonRoot();
+                if (dungeonRoot != null)
+                {
+                    dungeonRoot.GetComponentsInChildren(includeInactive: true, DungeonRenderers);
+                    scanned = DungeonRenderers.Count;
+                    GameObject narrowed = PickVanillaFireExitLightBar(DungeonRenderers);
+                    DungeonRenderers.Clear();
+                    if (narrowed != null)
+                        return narrowed;
+                }
+            }
 
-                string lowerName = (renderer.name ?? string.Empty).ToLowerInvariant();
-                if (!lowerName.Contains(VanillaLightChildToken)) continue;
-                if (!HasAncestorNameContaining(renderer.transform, VanillaDoorContainerToken)) continue;
+            MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>(includeInactive: true);
+            scanned += renderers.Length;
+            return PickVanillaFireExitLightBar(renderers);
+        }
+
+        private static Transform ResolveDungeonRoot()
+        {
+            RoundManager roundManager = RoundManager.Instance;
+            DunGen.RuntimeDungeon runtime = roundManager != null ? roundManager.dungeonGenerator : null;
+            DunGen.Dungeon dungeon = runtime != null && runtime.Generator != null ? runtime.Generator.CurrentDungeon : null;
+            return dungeon != null ? dungeon.transform : null;
+        }
+
+        private static GameObject PickVanillaFireExitLightBar(IReadOnlyList<MeshRenderer> renderers)
+        {
+            var scan = new StockScan();
+            scan.Step(renderers, long.MaxValue);
+            return scan.Best;
+        }
+
+        /// <summary>The stock-lamp name scan as a resumable cursor, so it can run a slice per frame.</summary>
+        private sealed class StockScan
+        {
+            internal int Cursor;
+            internal GameObject Best;
+            private bool _bestHasLight;
+            private int _matches;
+
+            /// <summary>Visits renderers until <paramref name="deadline"/> (a Stopwatch timestamp,
+            /// checked every 32 renderers); true once every renderer has been visited.</summary>
+            internal bool Step(IReadOnlyList<MeshRenderer> renderers, long deadline)
+            {
+                while (Cursor < renderers.Count)
+                {
+                    if ((Cursor & 31) == 0 && System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                        return false;
+                    Visit(renderers[Cursor++]);
+                }
+                return true;
+            }
+
+            private void Visit(MeshRenderer renderer)
+            {
+                if (renderer == null) return;
+
+                string name = renderer.name;
+                if (name == null || name.IndexOf(VanillaLightChildToken, System.StringComparison.OrdinalIgnoreCase) < 0) return;
+                if (!HasAncestorNameContaining(renderer.transform, VanillaDoorContainerToken)) return;
 
                 string path = renderer.transform.GetHierarchyPath();
-                if (IsOwnAsset(path.ToLowerInvariant())) continue;
+                if (IsOwnAsset(path.ToLowerInvariant())) return;
 
-                matches++;
+                _matches++;
                 bool hasLight = renderer.GetComponentInChildren<Light>(includeInactive: true) != null;
-                if (matches <= MaxScanLogLines)
+                if (_matches <= MaxScanLogLines)
                 {
                     CctvModuleConfig.Log?.LogInfo(
                         $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_VANILLA_MATCH light={hasLight} active={renderer.gameObject.activeInHierarchy} path='{path}'");
                 }
 
-                if (best == null || (hasLight && !bestHasLight))
+                if (Best == null || (hasLight && !_bestHasLight))
                 {
-                    best = renderer.gameObject;
-                    bestHasLight = hasLight;
+                    Best = renderer.gameObject;
+                    _bestHasLight = hasLight;
                 }
             }
+        }
 
-            return best;
+        /// <summary>The cross-round cache hit rule: stock art is interior-independent, but a bespoke
+        /// bar must not override another interior's geometry merely because it was visited first.
+        /// <paramref name="interiorName"/> is read only when the rule needs it.</summary>
+        private static bool CanServeFromSceneCache(out string interiorName)
+        {
+            bool hasSceneCache = _cachedTemplate != null && !_cachedTemplateIsProcedural;
+            interiorName = hasSceneCache && _cachedTemplateFromStockName
+                ? null
+                : ResolveCurrentDungeonFlowName();
+            // #1498 — stock art is interior-independent, but a bespoke bar must not
+            // override another interior's geometry merely because it was visited first.
+            return hasSceneCache && (_cachedTemplateFromStockName ||
+                (!string.IsNullOrEmpty(interiorName) && _cachedTemplateInteriorName == interiorName));
         }
 
         private static bool IsOwnAsset(string lowerPath) =>
@@ -387,15 +637,15 @@ namespace Y4NGZCompany.Facility.Security
         {
             for (Transform current = transform; current != null; current = current.parent)
             {
-                if ((current.name ?? string.Empty).ToLowerInvariant().Contains(lowerToken))
+                string name = current.name;
+                if (name != null && name.IndexOf(lowerToken, System.StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
             }
             return false;
         }
 
-        // Cheap "has the interior spawned yet" probe used only to classify a
-        // failure as transient (retry later) vs. genuine (this interior has
-        // no reusable bar).
+        // Classifies a failed scan for its log line only: whether the interior had spawned
+        // when the lookup ran.
         private static bool HasInteriorGeometry()
         {
             MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>();
@@ -409,30 +659,13 @@ namespace Y4NGZCompany.Facility.Security
             return false;
         }
 
-        private static GameObject ResolveFallbackTemplate(string reason, bool transient)
+        private static GameObject ResolveFallbackTemplate(string reason)
         {
-            if (_cachedTemplate != null && !_cachedTemplateIsProcedural)
-            {
-                CctvModuleConfig.Log?.LogInfo(
-                    $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_FALLBACK using cross-round scene cache ({reason}).");
-                return _cachedTemplate;
-            }
-
-            // A transient miss must not latch: let a later fixture re-run the
-            // lookup once the interior exists, instead of freezing the whole
-            // round onto the procedural bar after one early call.
-            if (transient && _transientRescansUsed < MaxTransientRescans)
-            {
-                _transientRescansUsed++;
-                _searched = false;
-                CctvModuleConfig.Log?.LogInfo(
-                    $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_RETRY {reason}; rescan {_transientRescansUsed}/{MaxTransientRescans} armed for the next fixture.");
-            }
-
             if (_cachedTemplate != null)
             {
+                string cacheKind = _cachedTemplateIsProcedural ? "procedural" : "cross-round scene";
                 CctvModuleConfig.Log?.LogInfo(
-                    $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_FALLBACK using procedural cache ({reason}).");
+                    $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_FALLBACK using {cacheKind} cache ({reason}).");
                 return _cachedTemplate;
             }
 
@@ -441,6 +674,8 @@ namespace Y4NGZCompany.Facility.Security
             {
                 _cachedTemplate = procedural;
                 _cachedTemplateIsProcedural = true;
+                _cachedTemplateFromStockName = false;
+                _cachedTemplateInteriorName = null;
                 CctvModuleConfig.Log?.LogWarning(
                     $"[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_FALLBACK using procedural light bar because {reason}.");
             }
@@ -448,9 +683,9 @@ namespace Y4NGZCompany.Facility.Security
             return procedural;
         }
 
-        private static void CacheSceneTemplate(GameObject source)
+        private static void CacheSceneTemplate(GameObject source, bool fromStockName, string interiorName)
         {
-            if (source == null || (_cachedTemplate != null && !_cachedTemplateIsProcedural))
+            if (source == null)
                 return;
 
             GameObject holder = EnsureTemplateCacheHolder();
@@ -472,6 +707,8 @@ namespace Y4NGZCompany.Facility.Security
 
             _cachedTemplate = cached;
             _cachedTemplateIsProcedural = false;
+            _cachedTemplateFromStockName = fromStockName;
+            _cachedTemplateInteriorName = interiorName;
             CctvModuleConfig.Log?.LogInfo(
                 "[MoonContracts.CctvSecurity] FIREEXIT_LIGHTBAR_CACHE stored scene template for later rounds.");
         }

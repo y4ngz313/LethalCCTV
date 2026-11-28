@@ -11,19 +11,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class QuadMonitor
     {
-        private static void CreateRuntimeInteractionAnchors(Transform parent)
+        private static Transform CreateRuntimeInteractionAnchors(Transform parent)
         {
-            if (parent == null) return;
+            if (parent == null) return null;
 
-            _runtimeFocusViewAnchor = CreateRuntimeAnchor(
+            Transform focusViewAnchor = CreateRuntimeAnchor(
                 parent,
                 "CCTVRuntimeFocusViewAnchor",
                 new Vector3(FOCUS_VIEW_CAMERA_X_M, FOCUS_VIEW_CAMERA_Y_M, FOCUS_VIEW_CAMERA_Z_M),
                 Quaternion.identity);
 
             SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] Runtime CCTV focus anchor created: focusLocal={_runtimeFocusViewAnchor.localPosition} " +
-                $"focusEuler={_runtimeFocusViewAnchor.localEulerAngles}.");
+                $"[LethalCCTV] Runtime CCTV focus anchor created: focusLocal={focusViewAnchor.localPosition} " +
+                $"focusEuler={focusViewAnchor.localEulerAngles}.");
+            return focusViewAnchor;
         }
 
         private static Transform CreateRuntimeAnchor(Transform parent, string name, Vector3 localPosition, Quaternion localRotation)
@@ -73,7 +74,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             // Clone SourceMaterial so the outline mesh renders through the same
             // HDRP/Unlit pipeline the main quads use — avoids the "wrong-pipeline
-            // whiteout" class of bugs that Phase 1.5 closed. Then strip the
+            // whiteout" class of bugs. Then strip the
             // texture binding to a 1×1 white so the _UnlitColor tint is the
             // dominant signal, not a sampled scene texture.
             Material clone = UnityEngine.Object.Instantiate(VanillaShaderInfo.SourceMaterial);
@@ -152,7 +153,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return tmp;
         }
 
-        private static void CreatePageIndicator(Transform parent)
+        private static void CreatePageIndicator(SpawnBuild b)
         {
             // Position: centered horizontally, below the 2×2 grid by margin. Grid bottom
             // is at local y = -QUADRANT_HEIGHT_M (each bottom quadrant centered at -0.7m
@@ -160,7 +161,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Vector3 localPos = new Vector3(0f, -(QUADRANT_HEIGHT_M + PAGE_INDICATOR_MARGIN_M), 0f);
 
             var go = new GameObject("PageIndicator");
-            go.transform.SetParent(parent, worldPositionStays: false);
+            go.transform.SetParent(b.Root.transform, worldPositionStays: false);
             go.transform.localPosition = localPos;
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
@@ -178,7 +179,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // 2m × 0.3m rect comfortably fits "Page NN / NN" at 0.15m font size.
                 var rt = go.GetComponent<RectTransform>();
                 if (rt != null) rt.sizeDelta = new Vector2(QUADRANT_WIDTH_M * 2f, 0.3f);
-                // Phase 1.5a Round 2 — Item 2 fix. TMP's mesh has front/back faces and the
+                // TMP's mesh has front/back faces and the
                 // shader culls one by default; depending on which direction the player views
                 // the monitor from, the indicator could face away. Use fontMaterial (the
                 // per-instance auto-cloned material) rather than fontSharedMaterial so we
@@ -187,14 +188,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 {
                     tmp.fontMaterial.SetFloat("_CullMode", 0f);
                 }
-                _pageIndicator = tmp;
+                b.PageIndicator = tmp;
                 SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] Page indicator created (TextMeshPro 3D, font='{fontAsset.name}', fontSize={PAGE_INDICATOR_FONT_SIZE}).");
             }
             else
             {
-                // Legacy TextMesh fallback (per Phase 1.5a SPEC Q5 chain). Not pretty, but
-                // visible — the alternative is suppressing the indicator entirely, which
-                // Lawson explicitly rejected.
+                // Legacy TextMesh fallback at the end of the font chain. Not pretty, but
+                // visible — the alternative is suppressing the indicator entirely.
                 SurveillanceBootstrap.Log.LogWarning("[LethalCCTV] TMP_FontAsset chain exhausted — falling back to legacy TextMesh.");
                 var tm = go.AddComponent<TextMesh>();
                 tm.text = "Page 1 / 1";
@@ -212,7 +212,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     // the Font's atlas material, not cloning. Keeps R7 grep clean.
                     if (mr != null) mr.sharedMaterial = fallbackFont.material;
                 }
-                _pageIndicatorLegacy = tm;
+                b.PageIndicatorLegacy = tm;
                 SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] Page indicator created (legacy TextMesh fallback).");
             }
         }

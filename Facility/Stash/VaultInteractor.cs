@@ -6,16 +6,13 @@ using UnityEngine.InputSystem;
 namespace Y4NGZCompany.Facility.Stash
 {
     /// <summary>
-    /// Lightweight in-world interaction hook for the placeholder mini-vault. The
-    /// user-provided animated vault prefab will replace this with a real
-    /// <c>InteractTrigger</c> bound to <see cref="OnLocalInteract"/>; this default
-    /// version detects the local player by overlap and listens for the E key so
-    /// the placeholder is testable before the real assets exist.
+    /// Lightweight in-world interaction hook for the placeholder mini-vault. It detects the
+    /// local player by overlap and listens for the E key to open the keypad.
     /// </summary>
     public sealed class VaultInteractor : MonoBehaviour
     {
         public MiniVault Vault;
-        // #716 E10: player-facing label. "Company Stash" is the one name this fixture goes by.
+        // Player-facing label. "Company Stash" is the one name this fixture goes by.
         public string DisplayName = "COMPANY STASH";
         public float InteractRadius = 2.4f;
 
@@ -58,11 +55,6 @@ namespace Y4NGZCompany.Facility.Stash
             }
         }
 
-        public void OnLocalInteract()
-        {
-            OpenKeypadForLocalPlayer();
-        }
-
         private void OnDisable()
         {
             SetControlPromptVisible(false);
@@ -83,7 +75,7 @@ namespace Y4NGZCompany.Facility.Stash
                     _promptApplied = true;
                 }
 
-                // #716 E10: the fixture is called the Company Stash everywhere a player can see
+                // The fixture is called the Company Stash everywhere a player can see
                 // it (scan node, terminal codes, config), so the prompt names it too rather than
                 // naming its keypad. The "[E]" is literal and correct: this is a HUD control tip,
                 // which the game does not key-substitute, and the interaction below polls the E

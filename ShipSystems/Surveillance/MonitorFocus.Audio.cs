@@ -155,7 +155,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void EnsureFocusSfx()
         {
-            _switchSfx ??= CreateSwitchClickClip();
             _scanSfx ??= CreateScanSweepClip();
             _pingSfx ??= CreateToneClip("LethalCCTV_PingBlip", 0.10f, 760f, 520f, 0.24f);
             _rotateSfx ??= CreateRotateServoClip();
@@ -172,20 +171,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static IEnumerator LoadProvidedFocusAudio()
         {
-            var switchClips = new List<AudioClip>(2);
-            yield return LoadProvidedFocusAudioClip(FOCUS_CLICK_2_FILE, "LethalCCTV_UI_Click_2", clip =>
-            {
-                if (clip != null) switchClips.Add(clip);
-            });
-            yield return LoadProvidedFocusAudioClip(FOCUS_CLICK_3_FILE, "LethalCCTV_UI_Click_3", clip =>
-            {
-                if (clip != null) switchClips.Add(clip);
-            });
-            if (switchClips.Count > 0)
-            {
-                _switchSfxPool = switchClips.ToArray();
-            }
-
             yield return LoadProvidedFocusAudioClip(FOCUS_PAGE_FILE, "LethalCCTV_UI_PageSubmit", clip =>
             {
                 if (clip != null) _pageSfx = clip;
@@ -210,8 +195,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             });
 
             SurveillanceBootstrap.Log?.LogInfo(
-                $"[LethalCCTV] Focus audio load complete: switchPool={(_switchSfxPool != null ? _switchSfxPool.Length : 0)} " +
-                $"page={_pageSfx != null} ping={_pingSfx != null} interact={_interactSfx != null} boot={_bootSfx != null} loop={_machineLoopSfx != null}.");
+                $"[LethalCCTV] Focus audio load complete: page={_pageSfx != null} " +
+                $"ping={_pingSfx != null} interact={_interactSfx != null} boot={_bootSfx != null} loop={_machineLoopSfx != null}.");
         }
 
         private static IEnumerator LoadProvidedFocusAudioClip(string fileName, string clipName, Action<AudioClip> onLoaded)
@@ -269,16 +254,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return File.Exists(flat) ? flat : null;
         }
 
-        private static void PlaySwitchCameraSfx()
-        {
-            AudioClip clip = null;
-            if (_switchSfxPool != null && _switchSfxPool.Length > 0)
-            {
-                clip = _switchSfxPool[UnityEngine.Random.Range(0, _switchSfxPool.Length)];
-            }
-            PlayFocusSfx(clip != null ? clip : _switchSfx, 0.78f);
-        }
-
         private static void PlayPageSfx()
         {
             PlayFocusSfx(_pageSfx != null ? _pageSfx : _scanSfx, 0.82f);
@@ -332,7 +307,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             EnsureFocusMachineLoopSource();
             if (_focusMachineLoopSource == null) return;
 
-            // #716 E13: re-focusing inside the wind-down ramp has to claim the source back, or
+            // Re-focusing inside the wind-down ramp has to claim the source back, or
             // the ramp still in flight would stop the loop this call just restarted.
             CctvAudioFade.CancelFade(_focusMachineLoopSource);
             _focusMachineLoopSource.clip = _machineLoopSfx;
@@ -346,35 +321,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void StopFocusMachineLoop()
         {
-            // #716 E13: sustained hum, so it ramps out instead of clicking off when the
+            // Sustained hum, so it ramps out instead of clicking off when the
             // operator leaves the monitor.
             if (_focusMachineLoopSource != null && _focusMachineLoopSource.isPlaying)
             {
                 CctvAudioFade.StopLoop(_focusMachineLoopSource);
             }
-        }
-
-        private static AudioClip CreateSwitchClickClip()
-        {
-            const int sampleRate = 24000;
-            int count = Mathf.RoundToInt(0.105f * sampleRate);
-            float[] data = new float[count];
-            uint seed = 0xC0FFEEu;
-            for (int i = 0; i < count; i++)
-            {
-                float t = i / (float)(count - 1);
-                seed = seed * 1664525u + 1013904223u;
-                float noise = ((seed >> 9) / 8388607f) * 2f - 1f;
-                float attack = Mathf.Clamp01(1f - t / 0.045f);
-                float body = Mathf.Exp(-t * 34f);
-                float lowClick = Mathf.Sin(2f * Mathf.PI * 155f * t) * body * 0.54f;
-                float contact = noise * attack * 0.16f;
-                data[i] = (lowClick + contact) * 0.58f;
-            }
-
-            AudioClip clip = AudioClip.Create("LethalCCTV_SwitchClick", count, 1, sampleRate, false);
-            clip.SetData(data, 0);
-            return clip;
         }
 
         private static AudioClip CreateScanSweepClip()
@@ -454,30 +406,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 hud.UIAudio.PlayOneShot(clip, volume);
             }
-        }
-
-        /// <summary>
-        /// Phase 1.7b — overlay-side mirror of the per-slot wall-material texture
-        /// transitions. Called from QuadMonitor.BindRTToSlot / BindEmptyToSlot so
-        /// the focus overlay's RawImage flips to the same texture the wall material
-        /// shows on the same frame — closes the bound→empty stale-frame window
-        /// that the dual-RT split would otherwise have introduced (and that the
-        /// pre-dual-RT design also leaked, since the overlay was bound once at
-        /// CreateOverlayQuadrant and never re-bound on empty transitions).
-        /// </summary>
-        internal static void NotifySlotDisplayTextureChanged(int slot, Texture tex)
-        {
-            if (_overlayRawImages == null) return;
-            if (slot < 0 || slot >= _overlayRawImages.Length) return;
-            if (_overlayRawImages[slot] == null) return;
-            if (IsTurretPageActive && slot == 0)
-            {
-                _overlayRawImages[slot].texture = ShipTurretController.ViewTexture ?? Texture2D.blackTexture;
-                return;
-            }
-            _overlayRawImages[slot].texture = tex;
-            if (slot == 0 && IsBodycamFeedActive)
-                RefreshBodycamFocusSlot();
         }
     }
 }

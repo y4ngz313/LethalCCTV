@@ -35,13 +35,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ShipMonitorSection,
                 "Show Operator Controls Overlay",
                 false,
-                "When on, a panel listing the CCTV station controls shows in the top-left corner while you use the station, instead of relying on the controls sticky note in the ship. Off by default; the panel shows anyway if the sticky note fails to load, and with Enable Operator Debug Tools on, H turns it on and off. Your own setting.");
-
-            EnableOperatorDebugTools = cfg.Bind(
-                ShipMonitorSection,
-                "Enable Operator Debug Tools",
-                false,
-                "When on, the CCTV station's developer keys work: F1 station edit menu, F2 camera placement edit with F4, F5, F6 and Delete, F8 arms toggle and the Alt arms nudge. Off by default; the normal station controls work either way. Your own setting.");
+                "When on, a panel listing the CCTV station controls shows in the top-left corner while you use the station, instead of relying on the controls sticky note in the ship. Off by default; the panel shows anyway if the sticky note fails to load. Your own setting.");
 
             AllowRadarView = cfg.BindSyncedEntry(
                 new ConfigDefinition(ShipMonitorSection, "Allow Radar View"),
@@ -63,15 +57,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 true,
                 new ConfigDescription("When off, players at the CCTV station cannot pick out or give orders to targets seen through a camera. On by default. Host decides."));
 
-            AllowRemoteHacking = cfg.BindSyncedEntry(
-                new ConfigDefinition(ShipMonitorSection, "Allow Remote Hacking"),
-                true,
-                new ConfigDescription("When off, targets seen through a camera cannot be hacked from the CCTV station, though other target actions still work. On by default. Host decides."));
         }
 
         private void BindFocusMouselook(ConfigFile cfg)
         {
-            // === Phase X — Focus Mouselook ===
+            // === Focus Mouselook ===
             MouselookSensitivityMul = cfg.Bind(
                 ShipMonitorSection,
                 "Mouselook Sensitivity Multiplier",

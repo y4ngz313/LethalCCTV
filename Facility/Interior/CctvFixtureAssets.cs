@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -8,21 +9,22 @@ using Unity.Netcode;
 using Unity.Netcode.Components;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Facility.Mainframe;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Interior
 {
     /// <summary>
     /// Bundle access for the interior assets LethalCCTV owns: the networked CCTV mainframe
-    /// support and Company Stash, plus the local-only standalone alarm lockdown gate.
+    /// support and Company Stash, plus the <c>LockdownGates</c> lockdown gate prefab LethalCCTV hands to Core.
     ///
-    /// Before #393 this went through Y4NGZCompany's <c>ContractAssetLoader</c>, which opens
-    /// <c>lgucontracts.bundle</c>. That bundle belongs to the contracts plugin and cannot be a
-    /// dependency of this one, so the source is resolved through a chain that works whether
+    /// The contracts plugin's <c>lgucontracts.bundle</c> cannot be a dependency of this plugin,
+    /// so the source is resolved through a chain that works whether
     /// this plugin ships alone or alongside Y4NGZCompany:
     ///
     /// 1. <c>lethalcctv-fixtures.bundle</c> beside this assembly. This is where the fixtures
-    ///    now come from; it carries the two network prefabs, the lockdown-door visual, and
+    ///    come from; it carries the two network prefabs, the lockdown-door visual, and
     ///    the keypad clips. A missing file still
     ///    logs one line and falls through rather than failing, so an older profile keeps
     ///    working off the contracts bundle.
@@ -33,8 +35,8 @@ namespace Y4NGZCompany.Facility.Interior
     /// 3. <c>lgucontracts.bundle</c> loaded from the contracts plugin's package directory.
     ///    Covers load-order cases where Y4NGZCompany has not opened it yet.
     ///
-    /// If none of those resolve, the callers fall back to their generated primitive visuals,
-    /// exactly as they always did when the asset was missing from the bundle.
+    /// If none of those resolve, the mainframe and the Company Stashes are not placed and
+    /// <see cref="CctvFixtureAssetMisses.ReportBundleUnavailable"/> logs one Error for the session.
     /// </summary>
     internal static class CctvFixtureAssets
     {
@@ -45,8 +47,8 @@ namespace Y4NGZCompany.Facility.Interior
         private const string ProbeAssetName = "CCTVMainframeSupport";
 
         // The MD5 seed for GlobalObjectIdHash. Spelled out rather than taken from this
-        // plugin's own GUID: the hash has to match what Y4NGZCompany produced before #393,
-        // or a mid-upgrade session would disagree with itself about prefab identity.
+        // plugin's own GUID: the hash has to match what Y4NGZCompany produces for the
+        // same prefab, or two builds in one session would disagree about prefab identity.
         private const string NetworkHashSeedGuid = "com.y4ngz.company";
 
         private static readonly System.Collections.Generic.HashSet<string> PreparedPrefabs =
@@ -54,6 +56,12 @@ namespace Y4NGZCompany.Facility.Interior
 
         private static bool _resolveAttempted;
         private static AssetBundle _bundle;
+        private static bool _ownBundleLoaded;
+        private static string _bundleLabel;
+
+        // Misses already reported, so a lookup that repeats (the bay's clips on every open) never
+        // builds a gate key after its first miss.
+        private static readonly HashSet<(string Type, string Name)> MissReported = new HashSet<(string Type, string Name)>();
 
         /// <summary>The resolved fixture bundle, or null when none of the sources produced one.</summary>
         internal static AssetBundle Bundle
@@ -76,7 +84,10 @@ namespace Y4NGZCompany.Facility.Interior
 
             GameObject prefab = LoadAssetByName<GameObject>(assetName);
             if (prefab == null)
+            {
+                ReportMiss(nameof(GameObject), assetName);
                 return null;
+            }
 
             if (PreparedPrefabs.Add(assetName))
                 PrepareInteriorSupportPrefab(prefab, assetName);
@@ -97,27 +108,32 @@ namespace Y4NGZCompany.Facility.Interior
                 PrepareInteriorSupportPrefab(prefab, assetName);
         }
 
-        /// <summary>Loads a non-networked fixture asset, such as the standalone alarm gate.</summary>
+        /// <summary>Loads a non-networked fixture asset, such as the lockdown gate prefab LethalCCTV hands to Core.</summary>
         internal static T GetBundledAsset<T>(string assetName) where T : UnityEngine.Object
         {
-            return LoadAssetByName<T>(assetName);
+            T asset = LoadAssetByName<T>(assetName);
+            if (asset == null)
+                ReportMiss(typeof(T).Name, assetName);
+            return asset;
         }
 
         /// <summary>
         /// Resolves an audio clip by base name across the bundle, trying the bare name and
-        /// then the three extensions the bundle uses. Feeds the shared keypad's clip provider.
+        /// then the three extensions the bundle uses. The stash keypad calls this directly.
         /// </summary>
         internal static AudioClip GetBundledAudioClip(params string[] names)
         {
             if (names == null)
                 return null;
 
+            bool probed = false;
             for (int i = 0; i < names.Length; i++)
             {
                 string shortName = names[i];
                 if (string.IsNullOrWhiteSpace(shortName))
                     continue;
 
+                probed = true;
                 AudioClip clip = LoadAssetByName<AudioClip>(shortName)
                                  ?? LoadAssetByName<AudioClip>(shortName + ".wav")
                                  ?? LoadAssetByName<AudioClip>(shortName + ".ogg")
@@ -126,8 +142,37 @@ namespace Y4NGZCompany.Facility.Interior
                     return clip;
             }
 
+            // Only a lookup in which every name and extension failed is a miss.
+            if (probed)
+                ReportMiss(nameof(AudioClip), names[0], names);
             return null;
         }
+
+        private static void ReportMiss(string assetType, string assetName, string[] alternatives = null)
+        {
+            if (_bundle == null || string.IsNullOrWhiteSpace(assetName) || !MissReported.Add((assetType, assetName)))
+                return;
+
+            CctvFixtureAssetMisses.Report(
+                CctvModuleConfig.Log,
+                _bundleLabel,
+                assetType,
+                alternatives == null ? assetName : string.Join("/", alternatives),
+                _bundle.GetAllAssetNames().Length);
+        }
+
+        /// <summary>The load receipt's state for <c>lethalcctv-fixtures.bundle</c>, read without resolving or loading.</summary>
+        internal static BundleState OwnBundleState()
+        {
+            if (_ownBundleLoaded)
+                return BundleState.Loaded;
+            if (!File.Exists(OwnBundlePath()))
+                return BundleState.Missing;
+            return _resolveAttempted ? BundleState.Failed : BundleState.Later;
+        }
+
+        /// <summary>True when the fixtures come from a contracts bundle because the own file did not load.</summary>
+        internal static bool ContractsFallbackHeld => _bundle != null && !_ownBundleLoaded;
 
         /// <summary>
         /// Deterministic <c>GlobalObjectIdHash</c> so every client agrees on a code-built
@@ -189,7 +234,7 @@ namespace Y4NGZCompany.Facility.Interior
 
             try
             {
-                LethalLib.Modules.NetworkPrefabs.RegisterNetworkPrefab(prefab);
+                DawnLibCompat.RegisterNetworkPrefab(prefab);
                 CctvModuleConfig.Log?.LogInfo($"[MoonContracts] Registered interior support network prefab '{assetName}'.");
             }
             catch (Exception e)
@@ -210,7 +255,7 @@ namespace Y4NGZCompany.Facility.Interior
 
             foreach (string bundledName in bundle.GetAllAssetNames())
             {
-                if (!string.Equals(Path.GetFileNameWithoutExtension(bundledName), assetName, StringComparison.OrdinalIgnoreCase))
+                if (!CctvFixtureAddress.Matches(bundledName, assetName))
                     continue;
 
                 T asset = bundle.LoadAsset<T>(bundledName);
@@ -237,19 +282,26 @@ namespace Y4NGZCompany.Facility.Interior
             }
             catch (Exception e)
             {
-                CctvModuleConfig.Log?.LogWarning(
-                    $"[LethalCCTV] Fixture bundle resolution failed ({e.GetType().Name}: {e.Message}); "
-                    + "mainframe and stash will use their generated fallback visuals.");
+                CctvModuleConfig.Log?.LogDebug(
+                    $"[LethalCCTV] Fixture bundle resolution failed ({e.GetType().Name}: {e.Message}).");
             }
+
+            if (_bundle == null)
+                CctvFixtureAssetMisses.ReportBundleUnavailable(CctvModuleConfig.Log, CctvFixtureBundleFileName, ContractsBundleFileName);
+        }
+
+        private static string OwnBundlePath()
+        {
+            string assemblyDir = Path.GetDirectoryName(typeof(CctvFixtureAssets).Assembly.Location) ?? string.Empty;
+            return Path.Combine(assemblyDir, CctvFixtureBundleFileName);
         }
 
         private static bool TryLoadOwnFixtureBundle()
         {
-            string assemblyDir = Path.GetDirectoryName(typeof(CctvFixtureAssets).Assembly.Location) ?? string.Empty;
-            string path = Path.Combine(assemblyDir, CctvFixtureBundleFileName);
+            string path = OwnBundlePath();
             if (!File.Exists(path))
             {
-                // The bundle ships as of #393, so this is an incomplete install or an older
+                // The bundle ships with the plugin, so this is an incomplete install or an older
                 // profile; the contracts bundle still covers it. One line, info level.
                 CctvModuleConfig.Log?.LogInfo(
                     $"[LethalCCTV] {CctvFixtureBundleFileName} not present beside the assembly; "
@@ -265,6 +317,8 @@ namespace Y4NGZCompany.Facility.Interior
                 return false;
             }
 
+            _ownBundleLoaded = true;
+            _bundleLabel = CctvFixtureBundleFileName;
             CctvModuleConfig.Log?.LogInfo($"[LethalCCTV] Fixture bundle loaded from {path}.");
             return true;
         }
@@ -281,12 +335,15 @@ namespace Y4NGZCompany.Facility.Interior
                     if (!BundleCarriesFixtures(candidate))
                         continue;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    CctvModuleConfig.Log?.LogWarning(
+                        $"[LethalCCTV] Loaded bundle '{candidate.name}' could not be checked for interior fixtures: {ex.Message}; it is skipped.");
                     continue;
                 }
 
                 _bundle = candidate;
+                _bundleLabel = candidate.name;
                 CctvModuleConfig.Log?.LogInfo(
                     $"[LethalCCTV] Reusing already-loaded bundle '{candidate.name}' for interior fixtures.");
                 return true;
@@ -330,6 +387,7 @@ namespace Y4NGZCompany.Facility.Interior
                 _bundle = AssetBundle.LoadFromFile(candidates[i]);
                 if (_bundle != null)
                 {
+                    _bundleLabel = ContractsBundleFileName;
                     CctvModuleConfig.Log?.LogInfo($"[LethalCCTV] Interior fixture assets loaded from {candidates[i]}.");
                     return;
                 }
@@ -337,10 +395,6 @@ namespace Y4NGZCompany.Facility.Interior
                 CctvModuleConfig.Log?.LogWarning(
                     $"[LethalCCTV] AssetBundle.LoadFromFile returned null for {candidates[i]}.");
             }
-
-            CctvModuleConfig.Log?.LogWarning(
-                $"[LethalCCTV] Neither {CctvFixtureBundleFileName} nor {ContractsBundleFileName} could be opened; "
-                + "mainframe and stash will use their generated fallback visuals.");
         }
     }
 }

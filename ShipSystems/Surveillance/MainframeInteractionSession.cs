@@ -1,10 +1,11 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Modules;
+using Y4NGZCore.Modules.Hud;
 
 using Y4NGZCompany.Facility.Mainframe;
 namespace Y4NGZCompany.ShipSystems.Surveillance
@@ -16,7 +17,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float KeyboardGlanceHoldSeconds = 1.10f;
         private const float CameraFocusBlendDuration = 0.90f;
         private const float TeleportFailsafeDistance = 5.25f;
-        private const string DefaultStopTrigger = "SA_stopAnimation";
+        private const string HudHoldWarnKey = "cctv.mainframe.hudHold";
 
         // Lethal Company renders at a very low internal resolution and the mainframe screen is a
         // world-space canvas drawn by the gameplay camera, so the only way to give the screen text
@@ -63,7 +64,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private GrabbableObject _hiddenHeldItem;
         private Renderer[] _visorRenderers;
         private bool[] _visorRendererStates;
-        private readonly List<SuppressedHudEntry> _suppressedHudEntries = new List<SuppressedHudEntry>();
 
         private string _enterTrigger;
         private string _stopTrigger;
@@ -74,6 +74,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private short _sessionYaw;
         private bool _active;
         private bool _playerBlendComplete;
+        private bool _hudHeld;
 
         private static MainframeInteractionSession _activeLocalSession;
         private static int _lastActiveFrame = -1;
@@ -85,8 +86,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static bool WasActiveThisFrame => _lastActiveFrame == Time.frameCount;
 
-        /// <summary>Screen-controller semantic keystrokes (overlay-accepted inputs) route into
-        /// the active local session's typing arms; no-op when no session or arms are active.</summary>
+        /// <summary>Terminal keystrokes (typed characters, arrows, Enter) route into the active
+        /// local session's typing arms; no-op when no session or arms are active.</summary>
         internal static void NotifyScreenKeystroke(int fingerIndex, float strength)
         {
             MainframeInteractionSession session = _activeLocalSession;
@@ -94,6 +95,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             session._arms?.PlaySemanticKeystroke(fingerIndex, strength);
+        }
+
+        /// <summary>The terminal's LOGOUT: ends the active local session as Escape would.</summary>
+        internal static void StopActiveLocalSession(string reason)
+        {
+            MainframeInteractionSession session = _activeLocalSession;
+            if (session != null && session.IsActive)
+                session.Stop(reason);
+        }
+
+        /// <summary>
+        /// Plugin teardown. Ends the active local session (which releases its HUD hold) and, should
+        /// that throw, still lets the mainframe's holder go, so a torn-down plugin never leaves the HUD hidden.
+        /// </summary>
+        internal static void Shutdown()
+        {
+            try
+            {
+                StopActiveLocalSession("plugin-shutdown");
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to stop the session at shutdown: {ex.Message}");
+            }
+            finally
+            {
+                _activeLocalSession = null;
+                try
+                {
+                    MainframeHudHold.Release();
+                }
+                catch (Exception ex)
+                {
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore HUD at shutdown: {ex.Message}");
+                }
+            }
         }
 
         internal MainframeInteractionSession(
@@ -111,7 +148,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal bool Begin(PlayerControllerB player)
         {
             if (_active)
-                Stop("reenter", returnScreenToIdle: true);
+                Stop("reenter");
 
             if (player == null || !IsLocalPlayer(player))
                 return false;
@@ -134,7 +171,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _startingHealth = ReadPlayerHealth(player);
             _lastHealth = _startingHealth;
             _enterTrigger = null;
-            _stopTrigger = DefaultStopTrigger;
+            _stopTrigger = CCTVOperatorAnimSync.MainframeDefaultStopTrigger;
             _active = true;
             _activeLocalSession = this;
             MarkActiveThisFrame();
@@ -147,18 +184,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             CapturePlayerControlState();
             HideLocalViewObstructions();
-            SuppressHudForSession();
-            ResolveVanillaTerminalAnimation(out _enterTrigger, out _stopTrigger);
+            HoldHudForSession();
+            CCTVOperatorAnimSync.ResolveVanillaTerminalAnimation(out _enterTrigger, out _stopTrigger);
             EnterSpecialAnimation();
             CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
             _arms = new MainframeTypingArms(_root);
             if (!_arms.Begin(player))
                 _arms = null;
 
-            if (_mainframe.IsHacked)
-                _screen.OpenHackedMainframe();
-            else
-                _screen.BeginHackingIntro();
+            _screen.BeginTerminalSession(_camera);
 
             SurveillanceBootstrap.Log?.LogInfo(
                 "[LethalCCTV][MainframeInteract] session_started " +
@@ -178,13 +212,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             string interruptReason = GetInterruptReason();
             if (!string.IsNullOrEmpty(interruptReason))
             {
-                Stop(interruptReason, returnScreenToIdle: true);
+                Stop(interruptReason);
                 return;
             }
 
             if (IsEscapePressed())
             {
-                Stop("escape", returnScreenToIdle: true);
+                Stop("escape");
                 return;
             }
 
@@ -198,6 +232,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             MarkActiveThisFrame();
+            // HUDManager's Update has lerped each held element group toward vanilla's target; hide them again.
+            HoldHudForSession();
 
             if (_playerBlendComplete)
                 SetPlayerRootToAnchor();
@@ -206,7 +242,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _arms?.LateTick(Time.unscaledTime - _startedAt);
         }
 
-        internal void Stop(string reason, bool returnScreenToIdle)
+        internal void Stop(string reason)
         {
             if (!_active && _player == null)
                 return;
@@ -216,7 +252,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayerControllerB player = _player;
             if (player != null)
             {
-                TryTriggerPlayerAnimator(player, _stopTrigger, "exit");
+                TryTriggerPlayerAnimator(player, _stopTrigger);
                 RestoreSpecialAnimation(player);
                 RestorePlayerControl(player);
                 CCTVOperatorAnimSync.SendMainframeExit(player);
@@ -225,11 +261,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _arms?.Stop(reason);
             _arms = null;
             RestoreLocalViewObstructions(player);
-            RestoreHudForSession();
+            ReleaseHudForSession();
             RestoreCameraState();
 
-            if (returnScreenToIdle && _screen != null)
-                _screen.ReturnToIdleFromInteraction(reason ?? "session-ended");
+            _screen?.EndTerminalSession(reason ?? "session-ended");
 
             SurveillanceBootstrap.Log?.LogInfo(
                 "[LethalCCTV][MainframeInteract] session_stopped " +
@@ -292,24 +327,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_cameraStateCaptured || _camera == null || _cameraTransform == null)
                 return;
 
-            try
+            if (_cameraTransform.parent == _savedCameraParent)
             {
-                if (_cameraTransform.parent == _savedCameraParent)
-                {
-                    _cameraTransform.localPosition = _savedCameraLocalPosition;
-                    _cameraTransform.localRotation = _savedCameraLocalRotation;
-                }
+                _cameraTransform.localPosition = _savedCameraLocalPosition;
+                _cameraTransform.localRotation = _savedCameraLocalRotation;
+            }
 
-                _camera.fieldOfView = _savedCameraFieldOfView;
-                _camera.nearClipPlane = _savedCameraNearClipPlane;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore camera state: {ex.Message}");
-            }
+            _camera.fieldOfView = _savedCameraFieldOfView;
+            _camera.nearClipPlane = _savedCameraNearClipPlane;
         }
 
-        /// <summary>2026-07-05 playtest: the held item (parented to the right hand the typing
+        /// <summary>The held item (parented to the right hand the typing
         /// pose drives) and the helmet visor rim both cover the screen during the close-up.
         /// Hide both locally for the session; remote clients are unaffected.</summary>
         private void HideLocalViewObstructions()
@@ -331,23 +359,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to hide held item meshes: {ex.Message}");
             }
 
-            try
+            if (_player.localVisor != null)
             {
-                if (_player.localVisor != null)
+                _visorRenderers = _player.localVisor.GetComponentsInChildren<Renderer>(true);
+                _visorRendererStates = new bool[_visorRenderers.Length];
+                for (int i = 0; i < _visorRenderers.Length; i++)
                 {
-                    _visorRenderers = _player.localVisor.GetComponentsInChildren<Renderer>(true);
-                    _visorRendererStates = new bool[_visorRenderers.Length];
-                    for (int i = 0; i < _visorRenderers.Length; i++)
-                    {
-                        _visorRendererStates[i] = _visorRenderers[i] != null && _visorRenderers[i].enabled;
-                        if (_visorRenderers[i] != null)
-                            _visorRenderers[i].enabled = false;
-                    }
+                    _visorRendererStates[i] = _visorRenderers[i] != null && _visorRenderers[i].enabled;
+                    if (_visorRenderers[i] != null)
+                        _visorRenderers[i].enabled = false;
                 }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to hide local visor: {ex.Message}");
             }
         }
 
@@ -368,20 +389,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore held item meshes: {ex.Message}");
             }
 
-            try
+            if (_visorRenderers != null && _visorRendererStates != null)
             {
-                if (_visorRenderers != null && _visorRendererStates != null)
+                for (int i = 0; i < _visorRenderers.Length && i < _visorRendererStates.Length; i++)
                 {
-                    for (int i = 0; i < _visorRenderers.Length && i < _visorRendererStates.Length; i++)
-                    {
-                        if (_visorRenderers[i] != null)
-                            _visorRenderers[i].enabled = _visorRendererStates[i];
-                    }
+                    if (_visorRenderers[i] != null)
+                        _visorRenderers[i].enabled = _visorRendererStates[i];
                 }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore local visor: {ex.Message}");
             }
 
             _hiddenHeldItem = null;
@@ -389,110 +403,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _visorRendererStates = null;
         }
 
-        private void SuppressHudForSession()
+        // The session's HUD groups are a hold on the shared suppression stack (MainframeHudHold), taken at
+        // Begin, re-asserted every LateTick and released at Stop. Per-frame path, so a failure warns once.
+        // Taken and re-asserted only while Y4NGZUI's [Hide HUD] At Stations is on (StationHudHideSignal;
+        // true when Y4NGZUI is absent). Turned off mid-session, the hold is released at once and the next LateTick
+        // after it turns back on takes it again; _hudHeld is that state, so the off path costs nothing per frame.
+        private void HoldHudForSession()
         {
             try
             {
-                HUDManager hud = HUDManager.Instance;
-                if (hud == null)
-                    return;
-
-                SuppressHudElement(hud.Inventory);
-                SuppressHudElement(hud.Tooltips);
-                SuppressHudElement(hud.Chat);
-                SuppressHudElement(hud.PlayerInfo);
-                SuppressHudElement(hud.Clock);
-                SuppressHudElement(hud.Compass);
-                SuppressHudElement(hud.InstabilityCounter);
-                SuppressCanvasGroup(hud.holdInteractionCanvasGroup);
+                if (StationHudHideSignal.HideAtStations)
+                {
+                    MainframeHudHold.Take(HUDManager.Instance);
+                    _hudHeld = true;
+                }
+                else if (_hudHeld)
+                {
+                    MainframeHudHold.Release();
+                    _hudHeld = false;
+                }
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to suppress HUD for session: {ex.Message}");
+                ModuleDiagnostics.WarnOnce(HudHoldWarnKey, $"[LethalCCTV][MainframeInteract] Failed to hold HUD for session: {ex.Message}");
             }
         }
 
-        private void RestoreHudForSession()
+        private void ReleaseHudForSession()
         {
+            _hudHeld = false;
             try
             {
-                for (int i = _suppressedHudEntries.Count - 1; i >= 0; i--)
-                {
-                    SuppressedHudEntry entry = _suppressedHudEntries[i];
-                    if (entry.Element != null)
-                        entry.Element.targetAlpha = entry.OriginalTargetAlpha;
-
-                    if (entry.Group != null)
-                    {
-                        entry.Group.alpha = entry.OriginalAlpha;
-                        entry.Group.blocksRaycasts = entry.OriginalBlocksRaycasts;
-                        entry.Group.interactable = entry.OriginalInteractable;
-                    }
-                }
+                MainframeHudHold.Release();
             }
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore HUD after session: {ex.Message}");
-            }
-            finally
-            {
-                _suppressedHudEntries.Clear();
-            }
-        }
-
-        private void SuppressHudElement(HUDElement element)
-        {
-            if (element == null || element.canvasGroup == null)
-                return;
-
-            SuppressCanvasGroup(element.canvasGroup, element);
-        }
-
-        private void SuppressCanvasGroup(CanvasGroup group, HUDElement element = null)
-        {
-            if (group == null)
-                return;
-
-            for (int i = 0; i < _suppressedHudEntries.Count; i++)
-            {
-                if (_suppressedHudEntries[i].Group == group)
-                {
-                    if (element != null)
-                        element.targetAlpha = 0f;
-
-                    group.alpha = 0f;
-                    group.blocksRaycasts = false;
-                    group.interactable = false;
-                    return;
-                }
-            }
-
-            _suppressedHudEntries.Add(new SuppressedHudEntry(element, group));
-            if (element != null)
-                element.targetAlpha = 0f;
-
-            group.alpha = 0f;
-            group.blocksRaycasts = false;
-            group.interactable = false;
-        }
-
-        private readonly struct SuppressedHudEntry
-        {
-            internal readonly HUDElement Element;
-            internal readonly CanvasGroup Group;
-            internal readonly float OriginalTargetAlpha;
-            internal readonly float OriginalAlpha;
-            internal readonly bool OriginalBlocksRaycasts;
-            internal readonly bool OriginalInteractable;
-
-            internal SuppressedHudEntry(HUDElement element, CanvasGroup group)
-            {
-                Element = element;
-                Group = group;
-                OriginalTargetAlpha = element != null ? element.targetAlpha : 0f;
-                OriginalAlpha = group != null ? group.alpha : 0f;
-                OriginalBlocksRaycasts = group != null && group.blocksRaycasts;
-                OriginalInteractable = group != null && group.interactable;
             }
         }
 
@@ -542,7 +488,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to enter special-animation stance: {ex.Message}");
             }
 
-            TryTriggerPlayerAnimator(_player, _enterTrigger, "enter");
+            TryTriggerPlayerAnimator(_player, _enterTrigger);
         }
 
         private void RestoreSpecialAnimation(PlayerControllerB player)
@@ -559,15 +505,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] UpdateSpecialAnimationValue(false) failed: {ex.Message}");
             }
 
-            try
-            {
-                player.inSpecialInteractAnimation = _savedInSpecialInteractAnimation;
-                player.enteringSpecialAnimation = _savedEnteringSpecialAnimation;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore special-animation flags: {ex.Message}");
-            }
+            player.inSpecialInteractAnimation = _savedInSpecialInteractAnimation;
+            player.enteringSpecialAnimation = _savedEnteringSpecialAnimation;
         }
 
         private void RestorePlayerControl(PlayerControllerB player)
@@ -575,19 +514,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player == null)
                 return;
 
-            try
-            {
-                player.disableLookInput = _savedDisableLookInput;
-                player.disableMoveInput = _savedDisableMoveInput;
-                player.disableInteract = _savedDisableInteract;
+            player.disableLookInput = _savedDisableLookInput;
+            player.disableMoveInput = _savedDisableMoveInput;
+            player.disableInteract = _savedDisableInteract;
 
-                if (_controllerStateCaptured && player.thisController != null)
-                    player.thisController.enabled = _savedControllerEnabled;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Failed to restore player controls: {ex.Message}");
-            }
+            if (_controllerStateCaptured && player.thisController != null)
+                player.thisController.enabled = _savedControllerEnabled;
         }
 
         private void DrivePlayerAnchorBlend()
@@ -603,18 +535,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Vector3 position = Vector3.Lerp(_playerStartPosition, targetPosition, k);
             Quaternion rotation = Quaternion.Slerp(_playerStartRotation, targetRotation, k);
 
-            try
+            _player.transform.SetPositionAndRotation(position, rotation);
+            if (t >= 1f)
             {
-                _player.transform.SetPositionAndRotation(position, rotation);
-                if (t >= 1f)
-                {
-                    _playerBlendComplete = true;
-                    SetPlayerRootToAnchor();
-                }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Player anchor blend failed: {ex.Message}");
+                _playerBlendComplete = true;
+                SetPlayerRootToAnchor();
             }
         }
 
@@ -623,15 +548,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_player == null || _playerRootAnchor == null)
                 return;
 
-            try
-            {
-                _player.transform.SetPositionAndRotation(
-                    _playerRootAnchor.position,
-                    Quaternion.Euler(0f, _playerRootAnchor.eulerAngles.y, 0f));
-            }
-            catch
-            {
-            }
+            _player.transform.SetPositionAndRotation(
+                _playerRootAnchor.position,
+                Quaternion.Euler(0f, _playerRootAnchor.eulerAngles.y, 0f));
         }
 
         private void DriveCameraLate()
@@ -640,8 +559,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             float time = Time.unscaledTime - _startedAt;
-            // Blend from the camera's actual captured pose — LC's real standing eye height is
-            // taller than the preview's 1.62 guess (proven by the 2026-07-05 crosshair playtest).
+            // Blend from the camera's actual captured pose: LC's real standing eye height is
+            // taller than a fixed guess.
             Vector3 standPos = _introStartPosition;
             Quaternion standRot = _introStartRotation;
 
@@ -671,15 +590,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 focusBlend = k;
             }
 
-            try
-            {
-                _cameraTransform.SetPositionAndRotation(camPos, camRot);
-                ApplyFocusZoom(focusBlend);
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Camera drive failed: {ex.Message}");
-            }
+            _cameraTransform.SetPositionAndRotation(camPos, camRot);
+            ApplyFocusZoom(focusBlend);
         }
 
         /// <summary>
@@ -816,53 +728,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         return b;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.MainframeInteract.healthRead"))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Reading the player health failed; damage will not end the session: {ex.Message}");
             }
 
             return -1;
         }
 
-        private static void ResolveVanillaTerminalAnimation(out string enterTrigger, out string stopTrigger)
-        {
-            enterTrigger = null;
-            stopTrigger = DefaultStopTrigger;
-
-            try
-            {
-                Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-                InteractTrigger terminalTrigger = terminal != null ? terminal.GetComponent<InteractTrigger>() : null;
-                if (terminalTrigger == null)
-                    return;
-
-                if (!string.IsNullOrWhiteSpace(terminalTrigger.animationString))
-                    enterTrigger = terminalTrigger.animationString;
-                if (!string.IsNullOrWhiteSpace(terminalTrigger.stopAnimationString))
-                    stopTrigger = terminalTrigger.stopAnimationString;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Vanilla terminal animation probe failed: {ex.Message}");
-            }
-        }
-
-        private static void TryTriggerPlayerAnimator(PlayerControllerB player, string trigger, string phase)
+        private static void TryTriggerPlayerAnimator(PlayerControllerB player, string trigger)
         {
             if (player == null || player.playerBodyAnimator == null || string.IsNullOrWhiteSpace(trigger))
                 return;
 
-            try
-            {
-                if (!AnimatorHasTrigger(player.playerBodyAnimator, trigger))
-                    return;
+            if (!AnimatorHasTrigger(player.playerBodyAnimator, trigger))
+                return;
 
-                player.playerBodyAnimator.ResetTrigger(trigger);
-                player.playerBodyAnimator.SetTrigger(trigger);
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Animator {phase} trigger '{trigger}' failed: {ex.Message}");
-            }
+            player.playerBodyAnimator.ResetTrigger(trigger);
+            player.playerBodyAnimator.SetTrigger(trigger);
         }
 
         private static bool AnimatorHasTrigger(Animator animator, string trigger)
@@ -870,20 +754,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (animator == null || string.IsNullOrWhiteSpace(trigger))
                 return false;
 
-            try
+            AnimatorControllerParameter[] parameters = animator.parameters;
+            for (int i = 0; i < parameters.Length; i++)
             {
-                AnimatorControllerParameter[] parameters = animator.parameters;
-                for (int i = 0; i < parameters.Length; i++)
+                if (parameters[i].type == AnimatorControllerParameterType.Trigger &&
+                    string.Equals(parameters[i].name, trigger, StringComparison.Ordinal))
                 {
-                    if (parameters[i].type == AnimatorControllerParameterType.Trigger &&
-                        string.Equals(parameters[i].name, trigger, StringComparison.Ordinal))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
-            }
-            catch
-            {
             }
 
             return false;

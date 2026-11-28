@@ -29,8 +29,8 @@ namespace Y4NGZCompany.Facility.Cameras
         private static readonly List<Vector3> s_probeDirs = new List<Vector3>(16);
         // List for ordered iteration + in-place null pruning; the set is its
         // membership index, kept in lockstep. IsRegisteredPhysicalCameraRenderer
-        // is called once per culler-disabled renderer per CCTV render pass, so a
-        // List.Contains linear scan there was O(disabled renderers x cameras).
+        // is called once per culler-disabled renderer per CCTV render pass, so it
+        // checks the set instead of scanning the list.
         private static readonly List<Renderer> s_physicalCameraRenderers = new List<Renderer>(64);
         private static readonly HashSet<Renderer> s_physicalCameraRendererSet = new HashSet<Renderer>();
         private static readonly List<RendererVisibilityState> s_hiddenPhysicalCameraRenderers = new List<RendererVisibilityState>(64);
@@ -56,7 +56,7 @@ namespace Y4NGZCompany.Facility.Cameras
         private Transform _bundledYoke;
         private Transform _bundledRotatingHead;
 
-        // #563 impact flinch. The aim pivot's rotation is recomputed from the feed
+        // Impact flinch. The aim pivot's rotation is recomputed from the feed
         // transform every LateUpdate, so a kick written straight onto the transform is
         // erased on the next frame. It is instead held here as a damped oscillation and
         // multiplied onto the freshly computed pose below, which makes it compose with a
@@ -68,6 +68,8 @@ namespace Y4NGZCompany.Facility.Cameras
         private Vector3 _damageKickAxis = Vector3.right;
         private float _damageKickPeakDegrees;
         private float _damageKickElapsed;
+        // Holder position the fallback AimPivot was last posed at.
+        private Vector3 _aimPivotHolderPosition;
 
         internal static void AttachTo(CCTVCamera holder)
         {
@@ -79,15 +81,23 @@ namespace Y4NGZCompany.Facility.Cameras
             visual._holder = holder;
         }
 
-        /// <summary>#1271. Builds the prop from inside the camera placement pass, which runs
-        /// synchronously inside OnFinishedGeneratingDungeon (#1283), instead of
-        /// on the holder's first LateUpdate. Same TryBuild and the same attempt bookkeeping, so
-        /// the prop is identical and LateUpdate stays the retry path; an exception is logged
-        /// here instead of escaping into the pass, which must still raise CamerasReady.</summary>
+        /// <summary>#1516: true while the holder's prop still needs <see cref="BuildNow"/>: the
+        /// visual is attached and enabled and has neither built nor given up.</summary>
+        internal static bool IsBuildPending(CCTVCamera holder)
+        {
+            return PendingVisual(holder) != null;
+        }
+
+        /// <summary>#1271 / #1516. Builds the prop from the camera pass's staged prop slices
+        /// (DungeonCameraSpawner.StepStagedPropPass, a budgeted slice per frame after the
+        /// dungeon-finished event) instead of on the holder's first LateUpdate. Same TryBuild and
+        /// the same attempt bookkeeping, so the prop is identical and LateUpdate stays the retry
+        /// path once the pass is over; an exception is logged here instead of escaping into the
+        /// pass, which must still raise CamerasReady.</summary>
         internal static void BuildNow(CCTVCamera holder)
         {
-            CCTVCameraVisual visual = holder != null ? holder.GetComponent<CCTVCameraVisual>() : null;
-            if (visual == null || !visual.enabled || visual._built || visual._failed) return;
+            CCTVCameraVisual visual = PendingVisual(holder);
+            if (visual == null) return;
 
             visual._nextBuildAttemptAt = Time.unscaledTime + BuildRetryIntervalSeconds;
             try
@@ -99,6 +109,21 @@ namespace Y4NGZCompany.Facility.Cameras
                 SurveillanceBootstrap.Log?.LogWarning(
                     $"[LethalCCTV][CameraVisual] build failed for {Describe(holder)}; LateUpdate will retry. {ex}");
             }
+        }
+
+        /// <summary>#1516: a cancelled camera pass drops the prop builds it had not reached. The
+        /// holder belongs to a dungeon or round that is ending, so the visual is disabled rather
+        /// than left for the LateUpdate retry to build.</summary>
+        internal static void DiscardPendingBuild(CCTVCamera holder)
+        {
+            CCTVCameraVisual visual = PendingVisual(holder);
+            if (visual != null) visual.enabled = false;
+        }
+
+        private static CCTVCameraVisual PendingVisual(CCTVCamera holder)
+        {
+            CCTVCameraVisual visual = holder != null ? holder.GetComponent<CCTVCameraVisual>() : null;
+            return visual != null && visual.enabled && !visual._built && !visual._failed ? visual : null;
         }
 
         private void LateUpdate()
@@ -117,8 +142,9 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             }
 
-            // #1271: a running placement pass builds its own props (BuildNow) under its frame
-            // budget; this is the retry path for anything it did not build.
+            // While a camera pass runs (its staged prop slices included) it builds
+            // its own props (BuildNow) under its frame budget; this is the retry path for anything
+            // it did not build, so it never races a pending staged build.
             if (!_built && !_failed && Time.unscaledTime >= _nextBuildAttemptAt
                 && !DungeonCameraSpawner.SpawnPipelineInProgress)
             {
@@ -132,7 +158,18 @@ namespace Y4NGZCompany.Facility.Cameras
                 if (_bundledYoke != null)
                     UpdateBundledAim(_holder.transform.forward, kick);
                 else
-                    _aimPivot.SetPositionAndRotation(_holder.transform.position, _holder.transform.rotation * kick);
+                {
+                    Vector3 holderPosition = _holder.transform.position;
+                    _aimPivot.SetPositionAndRotation(holderPosition, _holder.transform.rotation * kick);
+                    // The fallback head's meshes follow the holder's position, so a
+                    // holder that moves takes mesh geometry inside the tile with it.
+                    // Rotation alone (sweeping, kicks) is not tracked.
+                    if (holderPosition != _aimPivotHolderPosition)
+                    {
+                        _aimPivotHolderPosition = holderPosition;
+                        DungeonCameraSpawner.InvalidateContainingTileAabb(_aimPivot);
+                    }
+                }
             }
             else if (_damageKickPeakDegrees > 0f)
             {
@@ -217,12 +254,16 @@ namespace Y4NGZCompany.Facility.Cameras
             _aimPivot = new GameObject("AimPivot").transform;
             _aimPivot.SetParent(_visualRoot.transform, worldPositionStays: true);
             _aimPivot.SetPositionAndRotation(_holder.transform.position, _holder.transform.rotation);
+            _aimPivotHolderPosition = _holder.transform.position;
 
             GameObject prefab = PhysicalCameraVisualLoader.TryLoad();
             if (prefab == null || !BuildBundledVisual(prefab))
                 BuildFallbackVisual(snap);
 
             RegisterPhysicalCameraRenderers(_visualRoot);
+            // The prop's meshes sit below its root; drop the tile's memoised AABB so
+            // it never depends on the tile's child count alone to see them.
+            DungeonCameraSpawner.InvalidateContainingTileAabb(_visualRoot.transform);
 
             _built = true;
             // The aim pivot, not the visual root: every head mesh (bundled and fallback)
@@ -232,6 +273,9 @@ namespace Y4NGZCompany.Facility.Cameras
                 ? _aimPivot.gameObject
                 : (_visualRoot != null ? _visualRoot : _holder.gameObject);
             CctvBreakableCamera.AttachTo(_holder, hitboxHost);
+            // The PA speaker rides the same head; inside facility cameras only.
+            if (CctvCameraSpeakerPolicy.IsEligible(_holder.IsExteriorEntranceFeed, _holder.IsShipHullFeed, _holder.IsDynamicFeed))
+                CctvCameraSpeaker.AttachTo(hitboxHost.transform);
             CountRenderers(_visualRoot, out int rendererCount, out int enabledRenderers, out int activeRenderers);
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV][CameraVisual] visible prop spawned {Describe(_holder)} source={snap.Source} " +

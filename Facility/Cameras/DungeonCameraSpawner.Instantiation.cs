@@ -14,23 +14,68 @@ namespace Y4NGZCompany.Facility.Cameras
 {
     public sealed partial class DungeonCameraSpawner
     {
-        // Pose snapshot for redundancy suppression. Forward is cached so the
-        // similarity test never re-derives it from the rotation.
+        // Pose snapshot for redundancy suppression and the aim-diversity rules (#1741).
+        // Forward is cached so the similarity test never re-derives it from the rotation.
         private readonly struct AcceptedPose
         {
             public readonly Vector3 Pos;
             public readonly Vector3 Fwd;
             public readonly Tile Tile;
             public readonly RoomComponent Comp;
+            public readonly PlacementMountClass MountClass;
+            public readonly string NormalizedTileName;
+            public readonly Vector3 LocalFwd; // tile-local, normalized
 
-            public AcceptedPose(Vector3 pos, Vector3 fwd, Tile tile, RoomComponent comp)
+            public AcceptedPose(
+                Vector3 pos, Vector3 fwd, Tile tile, RoomComponent comp,
+                PlacementMountClass mountClass, string normalizedTileName)
             {
                 Pos = pos;
                 Fwd = fwd;
                 Tile = tile;
                 Comp = comp;
+                MountClass = mountClass;
+                NormalizedTileName = normalizedTileName;
+                LocalFwd = TileLocalForward(tile, fwd);
+            }
+
+            public PlacedAimPose ToPlacedAim() =>
+                new PlacedAimPose(ToAim(Pos), ToAim(Fwd), ToAim(LocalFwd), MountClass, NormalizedTileName);
+        }
+
+        // Every accepted pose goes through here so the redundancy list and the
+        // aim-diversity list stay index-aligned.
+        private static void AddAcceptedPose(
+            List<AcceptedPose> accepted, List<PlacedAimPose> placedAims, in AcceptedPose pose)
+        {
+            accepted.Add(pose);
+            placedAims.Add(pose.ToPlacedAim());
+        }
+
+        private static Vector3 TileLocalForward(Tile tile, Vector3 worldForward)
+        {
+            Vector3 local = tile != null ? tile.transform.InverseTransformDirection(worldForward) : worldForward;
+            return local.normalized;
+        }
+
+        private static AimVector ToAim(Vector3 v) => new AimVector(v.x, v.y, v.z);
+
+        private static PlacementMountClass MountClassOf(in SurfaceMount.Candidate c)
+        {
+            if (c.AimProfile == CameraAimDiversityLogic.DoorwayHeaderAimProfile) return PlacementMountClass.DoorwayHeader;
+            switch (c.Kind)
+            {
+                case SurfaceMount.SurfaceKind.Ceiling: return PlacementMountClass.Ceiling;
+                case SurfaceMount.SurfaceKind.Corner: return PlacementMountClass.Corner;
+                default: return PlacementMountClass.Wall;
             }
         }
+
+        private static PlacementMountClass MountClassOf(in ReviewedCameraPose pose) =>
+            CameraAimDiversityLogic.ClassifyReviewed(
+                ParseMountMode(pose.Record?.mountMode) == CameraMountMode.Ceiling,
+                pose.Record != null ? pose.Record.placementCornerId : -1,
+                pose.Record?.aimProfile);
 
         private static bool IsRedundant(
             SurfaceMount.Candidate c, List<AcceptedPose> kept, CameraPick pick, out string reason)

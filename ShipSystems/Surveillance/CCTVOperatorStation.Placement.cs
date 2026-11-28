@@ -13,45 +13,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVOperatorStation
     {
-        private static CCTVStationPlacementEditor GetPlacementEditor()
-        {
-            if (_placementEditor == null)
-                _placementEditor = new CCTVStationPlacementEditor();
-            return _placementEditor;
-        }
-
-        internal static bool TryGetDebugPlacementTarget(string targetName, out Transform target, out string normalizedTarget)
-        {
-            normalizedTarget = NormalizePlacementTarget(targetName);
-            target = null;
-
-            switch (normalizedTarget)
-            {
-                case "throttle":
-                    target = ResolveThrottleTransform();
-                    return target != null;
-                case "focus":
-                    target = _focusViewAnchor;
-                    return target != null;
-                case "radar":
-                    target = _radarViewAnchor;
-                    return target != null;
-                case "player":
-                    target = PlayerRootAnchor;
-                    return target != null;
-                case "pose":
-                    target = _operatorPoseAnchor;
-                    return target != null;
-                case "button":
-                    if (_root != null)
-                        CCTVAccessButton.Ensure(_root.transform);
-                    target = CCTVAccessButton.Root;
-                    return target != null;
-                default:
-                    return false;
-            }
-        }
-
         internal static void SaveDebugPlacement(string targetName, Transform target)
         {
             if (target == null)
@@ -71,10 +32,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             };
 
             UpsertPlacement(record);
-            // #582: the old code logged "Saved ..." whether or not anything
-            // reached the disk. SavePlacementProfile now reads the file back and
-            // only reports success when the record it was asked to persist is
-            // actually in it.
+            // SavePlacementProfile reads the file back and only reports success when
+            // the record it was asked to persist is actually in it.
             if (!SavePlacementProfile(normalized))
             {
                 SurveillanceBootstrap.Log?.LogError(
@@ -91,46 +50,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 $"pos={FormatVector(record.localPosition)} euler={FormatVector(record.localEuler)} scale={FormatVector(record.localScale)}.");
         }
 
-        internal static StationPlacementRecord GetDefaultPlacementRecord(string targetName, Transform target)
+        internal static StationPlacementRecord GetDefaultPlacementRecord(string targetName)
         {
             string normalized = NormalizePlacementTarget(targetName);
             switch (normalized)
             {
-                case "throttle":
-                    return CaptureDefaultThrottlePlacement(target);
-                case "focus":
-                    return new StationPlacementRecord
-                    {
-                        target = "focus",
-                        presentationVersion = 2,
-                        localPosition = FocusLocalPosition,
-                        localEuler = FocusLocalEuler,
-                        localScale = Vector3.one
-                    };
-                case "radar":
-                    return new StationPlacementRecord
-                    {
-                        target = "radar",
-                        localPosition = RadarFocusLocalPosition,
-                        localEuler = RadarFocusLocalEuler,
-                        localScale = Vector3.one
-                    };
-                case "player":
-                    return new StationPlacementRecord
-                    {
-                        target = "player",
-                        localPosition = PlayerRootLocalPosition,
-                        localEuler = PlayerRootLocalEuler,
-                        localScale = Vector3.one
-                    };
-                case "pose":
-                    return new StationPlacementRecord
-                    {
-                        target = "pose",
-                        localPosition = OperatorPoseLocalPosition,
-                        localEuler = OperatorPoseLocalEuler,
-                        localScale = Vector3.one
-                    };
                 case "button":
                     return new StationPlacementRecord
                     {
@@ -153,23 +77,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Saved-or-default placement for the access button, applied by
-        /// CCTVAccessButton.Ensure at spawn time (the button can spawn after
-        /// ApplySavedStationPlacements ran, e.g. on a mid-day purchase).
+        /// Code-default placement for the access button, applied by
+        /// CCTVAccessButton.Ensure at spawn time.
         /// </summary>
         internal static void ApplyAccessButtonPlacement(Transform buttonRoot)
         {
             if (buttonRoot == null)
                 return;
 
-            if (!TryGetSavedPlacement("button", out StationPlacementRecord record) || record == null)
-                record = GetDefaultPlacementRecord("button", buttonRoot);
-            if (record != null)
-                ApplyPlacementRecord(buttonRoot, record);
+            ApplyPlacementRecord(buttonRoot, GetDefaultPlacementRecord("button"));
         }
 
         /// <summary>
-        /// #582 — saved-or-default placement for the sticky note anchor, applied
+        /// Saved-or-default placement for the sticky note anchor, applied
         /// when the anchor is created. CCTVStickyNoteItem reads the anchor's world
         /// pose when it spawns the note, so this is what makes an authored pose the
         /// spawn default.
@@ -180,13 +100,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             if (!TryGetSavedPlacement("note", out StationPlacementRecord record) || record == null)
-                record = GetDefaultPlacementRecord("note", noteAnchor);
+                record = GetDefaultPlacementRecord("note");
             if (record != null)
                 ApplyPlacementRecord(noteAnchor, record);
         }
 
         /// <summary>
-        /// #582 — ShipScopedPlacementHooks save handler, reached from the F9
+        /// ShipScopedPlacementHooks save handler, reached from the F9
         /// Y4NGZDebugTools ghost editor through Y4NGZCompany's authored-placement
         /// debug API. Adopts the ghost's world pose onto the note anchor (which
         /// is a child of the station root, so the stored record is ship-local
@@ -211,7 +131,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return $"saved cctv note anchor local pos={FormatVector(anchor.localPosition)} euler={FormatVector(anchor.localEulerAngles)}; {respawn}";
         }
 
-        /// <summary>#582 — ShipScopedPlacementHooks pose resolver: the anchor's
+        /// <summary>ShipScopedPlacementHooks pose resolver: the anchor's
         /// current world pose (saved-or-default is applied when it is created,
         /// and edits keep it current), so the F9 ghost starts on the note.</summary>
         internal static bool TryGetShipScopedSavedPose(string objectKind, string objectId, out Vector3 worldPosition, out Quaternion worldRotation)
@@ -230,7 +150,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return true;
         }
 
-        /// <summary>#582 — ShipScopedPlacementHooks delete handler: removes the
+        /// <summary>ShipScopedPlacementHooks delete handler: removes the
         /// authored record, restores the code-default pose onto the anchor, and
         /// republishes the live note at that default.</summary>
         internal static string DeleteShipScopedPlacement(string objectKind, string objectId)
@@ -280,7 +200,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!removed)
                 return false;
 
-            // #582: a removal that never reached the disk is not a removal. The
+            // A removal that never reached the disk is not a removal. The
             // caller reports "deleted ..." to the player from this return value,
             // so it must reflect the file, not just the in-memory list.
             if (!SavePlacementProfile())
@@ -294,38 +214,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return true;
         }
 
-        private static void ApplySavedStationPlacements()
-        {
-            // "note" is deliberately absent: the note anchor can be created later
-            // than this pass (a mid-day purchase, or a debug station spawn), so
-            // EnsureNoteAnchor applies ApplyNotePlacement at creation time instead.
-            // Listing it here as well would just apply the same record twice.
-            //
-            // The station viewport is authored through the local placement editor.
-            // Once saved, focus/radar placements must remain authoritative until
-            // the player intentionally edits them again.
-            ApplySavedPlacement("focus", _focusViewAnchor);
-            if (HasSavedPlacement("radar"))
-                ApplySavedPlacement("radar", _radarViewAnchor);
-            else
-                AimRadarAnchorFromFocusDefault();
-            ApplySavedPlacement("player", _playerRootAnchor);
-            ApplySavedPlacement("pose", _operatorPoseAnchor);
-        }
-
-        private static void ApplySavedPlacement(string targetName, Transform target)
-        {
-            if (target == null)
-                return;
-
-            string normalized = NormalizePlacementTarget(targetName);
-            StationPlacementRecord record;
-            if (!TryGetSavedPlacement(normalized, out record))
-                record = GetDefaultPlacementRecord(normalized, target);
-
-            ApplyPlacementRecord(target, record);
-        }
-
         private static void ApplyPlacementRecord(Transform target, StationPlacementRecord record)
         {
             if (target == null || record == null)
@@ -334,114 +222,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             target.localPosition = record.localPosition;
             target.localRotation = Quaternion.Euler(record.localEuler);
             target.localScale = NormalizePlacementScale(record.localScale);
-            if (NormalizePlacementTarget(record.target) == "focus" && record.presentationVersion < 2)
-            {
-                Vector3 eye = target.position;
-                Quaternion rotation = target.rotation;
-                MonitorFocus.ApplyLegacyFocusPresentationOffset(ref eye, ref rotation);
-                target.SetPositionAndRotation(eye, rotation);
-                // Upgrade in memory without changing the user's file on load.
-                // The next explicit save writes the effective eye as version 2,
-                // so editing/saving an old profile cannot drop its old offset.
-                record.localPosition = target.localPosition;
-                record.localEuler = target.localEulerAngles;
-                record.presentationVersion = 2;
-            }
-        }
-
-        private static bool HasSavedPlacement(string targetName)
-        {
-            return TryGetSavedPlacement(targetName, out _);
-        }
-
-        internal static void SyncThrottleSecondaryTargetsToPrimary(Transform primary)
-        {
-            if (primary == null || !_defaultThrottlePlacementCaptured || _throttleSecondaryTargets.Count == 0)
-                return;
-
-            Quaternion rotationDelta = primary.rotation * Quaternion.Inverse(_defaultThrottleWorldRotation);
-            Vector3 worldScaleRatio = DivideScale(primary.lossyScale, _defaultThrottleWorldScale);
-            Vector3 localScaleRatio = DivideScale(primary.localScale, _defaultThrottleLocalScale);
-
-            int count = Mathf.Min(
-                _throttleSecondaryTargets.Count,
-                Mathf.Min(
-                    _throttleSecondaryDefaultWorld.Count,
-                    Mathf.Min(_throttleSecondaryDefaultWorldRotations.Count, _throttleSecondaryDefaultLocalScales.Count)));
-
-            for (int i = 0; i < count; i++)
-            {
-                Transform secondary = _throttleSecondaryTargets[i];
-                if (secondary == null)
-                    continue;
-
-                Vector3 defaultRelative = Quaternion.Inverse(_defaultThrottleWorldRotation) *
-                                          (_throttleSecondaryDefaultWorld[i] - _defaultThrottleWorldPosition);
-                Vector3 targetPosition = primary.position + primary.rotation * Vector3.Scale(defaultRelative, worldScaleRatio);
-                Quaternion targetRotation = rotationDelta * _throttleSecondaryDefaultWorldRotations[i];
-                Vector3 targetLocalScale = NormalizePlacementScale(Vector3.Scale(_throttleSecondaryDefaultLocalScales[i], localScaleRatio));
-
-                secondary.SetPositionAndRotation(targetPosition, targetRotation);
-                secondary.localScale = targetLocalScale;
-            }
-        }
-
-        private static Vector3 DivideScale(Vector3 numerator, Vector3 denominator)
-        {
-            return new Vector3(
-                DivideScaleComponent(numerator.x, denominator.x),
-                DivideScaleComponent(numerator.y, denominator.y),
-                DivideScaleComponent(numerator.z, denominator.z));
-        }
-
-        private static float DivideScaleComponent(float numerator, float denominator)
-        {
-            if (Mathf.Abs(denominator) < 0.0001f || float.IsNaN(denominator) || float.IsInfinity(denominator))
-                return 1f;
-            if (float.IsNaN(numerator) || float.IsInfinity(numerator))
-                return 1f;
-            return Mathf.Clamp(numerator / denominator, 0.05f, 20f);
-        }
-
-        private static StationPlacementRecord CaptureDefaultThrottlePlacement(Transform throttle)
-        {
-            if (throttle == null)
-                return null;
-
-            if (!_defaultThrottlePlacementCaptured)
-            {
-                _defaultThrottleLocalPosition = throttle.localPosition;
-                _defaultThrottleLocalEuler = throttle.localEulerAngles;
-                _defaultThrottleLocalScale = NormalizePlacementScale(throttle.localScale);
-                _defaultThrottleWorldPosition = throttle.position;
-                _defaultThrottleWorldRotation = throttle.rotation;
-                _defaultThrottleWorldScale = throttle.lossyScale;
-                _defaultThrottlePlacementCaptured = true;
-            }
-
-            return new StationPlacementRecord
-            {
-                target = "throttle",
-                localPosition = ComputeDefaultThrottleRelocatedLocalPosition(throttle),
-                localEuler = _defaultThrottleLocalEuler,
-                localScale = _defaultThrottleLocalScale
-            };
-        }
-
-        private static Vector3 ComputeDefaultThrottleRelocatedLocalPosition(Transform throttle)
-        {
-            if (throttle == null)
-                return _defaultThrottleLocalPosition;
-
-            Vector3 worldOffset = _root != null
-                ? -_root.transform.right * DefaultThrottleLeftOffsetMeters
-                : Vector3.left * DefaultThrottleLeftOffsetMeters;
-
-            Transform parent = throttle.parent;
-            Vector3 desiredWorld = _defaultThrottleWorldPosition + worldOffset;
-            return parent != null
-                ? parent.InverseTransformPoint(desiredWorld)
-                : desiredWorld;
         }
 
         private static string NormalizePlacementTarget(string targetName)
@@ -452,12 +232,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             string lower = targetName.Trim().ToLowerInvariant();
             if (lower == "seat" || lower == "operator" || lower == "operatorchair")
                 return "chair";
-            if (lower == "stick" || lower == "joy" || lower == "joystick" || lower == "control")
-                return "throttle";
-            if (lower == "lever" || lower == "startlever" || lower == "shiplever" || lower == "startmatchlever" ||
-                lower == "brake" || lower == "brakelever" || lower == "throttlelever" || lower == "gearstick" ||
-                lower == "gear" || lower == "sticklever")
-                return "throttle";
             if (lower == "view" || lower == "camera" || lower == "focusview" || lower == "focusanchor")
                 return "focus";
             if (lower == "radar" || lower == "radarview" || lower == "radaranchor" ||
@@ -473,20 +247,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 lower == "entrybutton" || lower == "cctvbutton" || lower == "redbutton" ||
                 lower == "bigredbutton" || lower == "teleporterbutton")
                 return "button";
-            // Deliberately no "controls" alias: "control" already means the throttle
-            // a few lines up, and a one-character gap between two different targets
-            // is a trap, not a convenience.
             if (lower == "note" || lower == "stickynote" || lower == "sticky" ||
                 lower == "noteanchor" || lower == "cctvnote")
                 return "note";
+            // A saved "throttle" record is still recognised, like the other station
+            // targets the code no longer applies, so it stays in the file silently.
             if (lower == "chair" || lower == "throttle" || lower == "focus" || lower == "radar" ||
                 lower == "player" || lower == "pose" || lower == "button" || lower == "note")
                 return lower;
 
-            // #582: an unrecognized name used to be returned verbatim, so a typo
-            // at the console silently minted a placement record for a target that
-            // nothing ever applies — junk in the profile that looks authored.
-            // Reject instead; every caller already treats null/blank as "no target".
+            // An unrecognized name is rejected rather than returned verbatim, so a
+            // typo at the console cannot mint a placement record for a target that
+            // nothing ever applies. Every caller already treats null/blank as
+            // "no target".
             SurveillanceBootstrap.Log?.LogWarning(
                 $"[LethalCCTV] Unknown CCTV station placement target '{targetName}'. " +
                 "Known targets: chair, throttle, focus, radar, player, pose, button, note.");
@@ -515,7 +288,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             string normalized = NormalizePlacementTarget(targetName);
             record = null;
 
-            // #582: a rejected target must never match a legacy junk record whose
+            // A rejected target must never match a legacy junk record whose
             // own name also normalizes to null.
             if (string.IsNullOrWhiteSpace(normalized) || _placementProfile?.placements == null)
                 return false;
@@ -588,8 +361,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #591 — explicit mapping in place of JsonUtility. Field names and order
-        /// match what JsonUtility used to emit, so existing profiles keep loading.
+        /// Explicit field mapping; field names and order match the JsonUtility
+        /// layout, so existing profiles keep loading.
         /// </summary>
         private static StationPlacementProfile ReadPlacementProfile(string json)
         {
@@ -646,7 +419,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #582 — writes the profile and then reads the file back, so callers can
+        /// Writes the profile and then reads the file back, so callers can
         /// tell the player the truth. Returns true only when the parsed on-disk
         /// targets match the in-memory ones (and, when
         /// <paramref name="requiredTarget"/> is given, when that target is among

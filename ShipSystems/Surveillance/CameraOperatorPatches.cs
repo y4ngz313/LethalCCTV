@@ -11,7 +11,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool Prefix(ref InputAction.CallbackContext context)
         {
             if (!MonitorFocus.IsFocused) return true;
-            if (Y4NGZPlayerAnimationBridge.IsFirstPersonHandEditModeActive) return false;
             // Vanilla scan is RMB. Station interactions belong to the explicit
             // left-click action; consuming scan must never open a hacking UI.
             return false;

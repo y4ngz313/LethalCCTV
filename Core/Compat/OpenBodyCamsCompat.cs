@@ -16,7 +16,7 @@ namespace Y4NGZCompany.Core.Compat
     // - OpenBodyCams must not draw to the ship monitor or sell a second receiver.
     // - Purchasing LethalCCTV's CCTV Terminal unlocks one focus feed per connected player.
     // - Player bodycams lead the unified feed roster; facility CCTV cameras follow them.
-    // - Ship Systems may sell that terminal, but it does not own a separate Bodycams entitlement.
+    // - CCTV is one vanilla store ship unlockable; Ship Systems has no separate Bodycams entitlement.
     // - Focus audio follows OpenBodyCams' selected target through LethalCCTV's one listener proxy.
     public static class OpenBodyCamsCompat
     {
@@ -24,7 +24,6 @@ namespace Y4NGZCompany.Core.Compat
 
         private const float OverlaySuppressIntervalSeconds = 1.5f;
         private const float StoreSuppressIntervalSeconds = 2.0f;
-        private const float ShipSystemsRebindIntervalSeconds = 2.5f;
         private const float PlayerFeedRefreshIntervalSeconds = 0.5f;
 
         private sealed class PlayerBodyCamFeed
@@ -79,10 +78,6 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _audioTargetFailureLogged;
         private static float _nextOverlaySuppressAt;
         private static float _nextStoreSuppressAt;
-        private static float _nextShipSystemsRebindAt;
-        private static Renderer _lastShipSystemsRebindRenderer;
-        private static int _lastShipSystemsRebindMaterialIndex = -1;
-        private static Material _lastShipSystemsRebindMaterial;
         private static Texture _lastFocusTexture;
         private static Harmony _harmony;
         private static bool _screenMaterialPatched;
@@ -106,8 +101,14 @@ namespace Y4NGZCompany.Core.Compat
         private static Transform _monitorWallTransform;
         private static Terminal _cachedTerminal;
         private static bool _storeEntriesClean;
+        // A pass removed OpenBodyCams' bodycam buy entries from _cachedTerminal.
+        private static bool _bodycamStoreEntriesRemoved;
 
         public static bool IsLoaded => _isLoaded;
+
+        // `buy bodycam` is refused while this Terminal's bodycam entries are removed; the
+        // vanilla store hides the Bodycam row on exactly this state. A destroyed Terminal lifts it.
+        internal static bool BodycamPurchaseBlocked => IsLoaded && _bodycamStoreEntriesRemoved && _cachedTerminal != null;
 
         internal static int PlayerFeedCount
         {
@@ -153,6 +154,39 @@ namespace Y4NGZCompany.Core.Compat
 
             playerSlot = _playerFeeds[feedIndex].PlayerSlot;
             return true;
+        }
+
+        internal static bool TryGetPlayerAtFeedIndex(int feedIndex, out PlayerControllerB player)
+        {
+            Tick();
+            player = null;
+            if (!ShouldShowFocusSlot() || !TryGetPlayerFeed(feedIndex, out PlayerBodyCamFeed feed)
+                || feed.Host == null || !(feed.Player.isPlayerControlled || feed.Player.isHostPlayerObject))
+                return false;
+
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
+            if (players == null || feed.PlayerSlot < 0 || feed.PlayerSlot >= players.Length
+                || !ReferenceEquals(players[feed.PlayerSlot], feed.Player)
+                || round.ClientPlayerList == null || !round.ClientPlayerList.ContainsValue(feed.PlayerSlot))
+                return false;
+
+            player = feed.Player;
+            return true;
+        }
+
+        internal static int IndexOfPlayer(PlayerControllerB player)
+        {
+            if (player == null)
+                return -1;
+            Tick();
+            for (int index = 0; index < _playerFeeds.Count; index++)
+            {
+                if (ReferenceEquals(_playerFeeds[index].Player, player)
+                    && TryGetPlayerAtFeedIndex(index, out _))
+                    return index;
+            }
+            return -1;
         }
 
         internal static int IndexOfPlayerSlot(int playerSlot)
@@ -263,8 +297,9 @@ namespace Y4NGZCompany.Core.Compat
 
                 return _shipObjectsMainBodyCamField?.GetValue(null);
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("main bodycam read", ex);
                 return null;
             }
         }
@@ -282,10 +317,6 @@ namespace Y4NGZCompany.Core.Compat
             _focusLogged = false;
             _focusAudioLogged = false;
             _audioTargetFailureLogged = false;
-            _nextShipSystemsRebindAt = 0f;
-            _lastShipSystemsRebindRenderer = null;
-            _lastShipSystemsRebindMaterialIndex = -1;
-            _lastShipSystemsRebindMaterial = null;
             ResolveBodyCamMembers(bodyCam.GetType());
         }
 
@@ -568,22 +599,18 @@ namespace Y4NGZCompany.Core.Compat
                     _capturedMonitorBinding = true;
                 }
 
-                bool shipSystemsOwnsMonitor = CCTVShipSystemsBridge.IsPowerMonitorDisplayEnabled();
                 Renderer targetRenderer = renderer != null ? renderer : _capturedMonitorRenderer;
                 int targetIndex = renderer != null ? materialIndex : _capturedMonitorMaterialIndex;
                 Material restoreMaterial = disabledMaterial ?? _capturedMonitorMaterial;
                 Material currentMaterial = TryReadRendererMaterial(targetRenderer, targetIndex);
                 bool currentIsBodyCam = MaterialLooksLikeBodyCam(currentMaterial);
 
-                // #776 (public y4ngz313/LethalCCTV#1). This restore exists to undo a bodycam
-                // paint OBC already made. It used to run whenever Ship Systems was not
-                // driving the power monitor, i.e. on every suppressed UpdateScreenMaterial
-                // call, and it wrote OBC's pre-OBC material into whatever slot OBC was bound
-                // to. Under GeneralImprovements OBC's default monitor index resolves to the
-                // last GI screen, the big right one, which is exactly where CCTV's automatic
-                // radar lives, so each restore blanked the radar back to the exterior camera
-                // until the next reassert: the "flickering map". Restore only what OBC
-                // actually painted, and never into a slot a CCTV binding owns.
+                // Undoes a bodycam paint OBC already made, and never writes into a slot a CCTV
+                // binding owns. Under GeneralImprovements OBC's default monitor index resolves to
+                // the last GI screen, the big right one, where CCTV's automatic radar lives, so
+                // an unconditional restore would blank the radar back to the exterior camera
+                // until the next reassert (the "flickering map"). Restore only what OBC
+                // actually painted.
                 if (targetRenderer != null
                     && restoreMaterial != null
                     && currentIsBodyCam)
@@ -599,26 +626,17 @@ namespace Y4NGZCompany.Core.Compat
                 // exception. The UpdateScreenMaterial prefix plus the disabled native
                 // component already prevent any monitor write or render ownership leak.
 
-                if (shipSystemsOwnsMonitor &&
-                    currentIsBodyCam &&
-                    ShouldRequestShipSystemsRebind(targetRenderer, targetIndex, currentMaterial))
-                {
-                    CCTVShipSystemsBridge.ForceRebindPowerDisplay();
-                }
-
                 SuppressOverlayMeshes();
 
                 if (!_suppressionLogged)
                 {
                     _suppressionLogged = true;
-                    SurveillanceBootstrap.Log?.LogInfo(shipSystemsOwnsMonitor
-                        ? "[LethalCCTV] OpenBodyCams ship-monitor output suppressed; LGUShipSystems keeps the large right monitor."
-                        : "[LethalCCTV] OpenBodyCams ship-monitor output suppressed; feed reserved for CCTV focus.");
+                    SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] OpenBodyCams ship-monitor output suppressed; feed reserved for CCTV focus.");
                 }
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] OpenBodyCams monitor suppression failed: {ex.Message}");
+                WarnOnce("monitor suppression", ex);
             }
         }
 
@@ -633,8 +651,9 @@ namespace Y4NGZCompany.Core.Compat
             {
                 _harmony?.UnpatchSelf();
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("harmony unpatch", ex);
             }
             _harmony = null;
             _screenMaterialPatched = false;
@@ -653,12 +672,10 @@ namespace Y4NGZCompany.Core.Compat
             _audioTargetFailureLogged = false;
             _lastAppliedBodycamRenderHz = -1f;
             _lastTickFrame = -1;
-            _lastShipSystemsRebindRenderer = null;
-            _lastShipSystemsRebindMaterialIndex = -1;
-            _lastShipSystemsRebindMaterial = null;
             _monitorWallTransform = null;
             _cachedTerminal = null;
             _storeEntriesClean = false;
+            _bodycamStoreEntriesRemoved = false;
         }
 
         private static void SuppressOpenBodyCamsStoreEntries()
@@ -673,6 +690,7 @@ namespace Y4NGZCompany.Core.Compat
                     _cachedTerminal = UnityEngine.Object.FindObjectOfType<Terminal>();
                     // New Terminal instance (scene reload) may have fresh entries.
                     _storeEntriesClean = false;
+                    _bodycamStoreEntriesRemoved = false;
                 }
                 Terminal terminal = _cachedTerminal;
                 if (terminal == null) return;
@@ -682,6 +700,8 @@ namespace Y4NGZCompany.Core.Compat
                 removed += RemoveBodycamCompatibleNouns(terminal);
                 removed += RemoveBodycamShipDecorNodes(terminal);
                 removed += RemoveBodycamBuyableItems(terminal);
+                if (removed > 0)
+                    _bodycamStoreEntriesRemoved = true;
 
                 if (removed > 0 && !_storeSuppressionLogged)
                 {
@@ -697,7 +717,7 @@ namespace Y4NGZCompany.Core.Compat
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] OpenBodyCams store suppression failed: {ex.Message}");
+                WarnOnce("store suppression", ex);
             }
         }
 
@@ -924,8 +944,9 @@ namespace Y4NGZCompany.Core.Compat
             {
                 _bodyCamUnlockableIsPlacedField?.SetValue(null, available);
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("receiver availability write", ex);
             }
         }
 
@@ -952,7 +973,7 @@ namespace Y4NGZCompany.Core.Compat
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] OpenBodyCams camera resolve failed: {ex.Message}");
+                WarnOnce("camera resolve", ex);
                 return null;
             }
         }
@@ -1033,8 +1054,9 @@ namespace Y4NGZCompany.Core.Compat
                 if (camera != null && camera.enabled != enabled)
                     camera.enabled = enabled;
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("camera enable", ex);
             }
         }
 
@@ -1089,8 +1111,9 @@ namespace Y4NGZCompany.Core.Compat
             {
                 _forceEnableCameraProperty?.SetValue(bodyCam, active);
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("force-enable write", ex);
             }
         }
 
@@ -1104,16 +1127,15 @@ namespace Y4NGZCompany.Core.Compat
             // ~20ms per pass on a moon with a facility loaded).
             if (_monitorWallTransform == null)
             {
-                GameObject wall = GameObject.Find("Environment/HangarShip/ShipModels2b/MonitorWall");
+                GameObject wall = MonitorWallLookup.FindWallRoot();
                 _monitorWallTransform = wall != null ? wall.transform : null;
                 if (_monitorWallTransform == null) return;
             }
 
-            // #599: OBC parents the overlay next to the screen it is bound to.
-            // Under GeneralImprovements' UseBetterMonitors that screen sits at
-            // MonitorWall/MonitorGroup(Clone)/Monitors/..., so the overlay is a
-            // grandchild and the old direct-children loop walked straight past
-            // it. Recurse instead — the MonitorWall subtree is small either way.
+            // OBC parents the overlay next to the screen it is bound to. Under
+            // GeneralImprovements' UseBetterMonitors that screen sits at
+            // MonitorWall/MonitorGroup(Clone)/Monitors/..., so the overlay is a grandchild:
+            // recurse through the MonitorWall subtree, which is small either way.
             SuppressOverlayMeshesUnder(_monitorWallTransform);
         }
 
@@ -1143,42 +1165,6 @@ namespace Y4NGZCompany.Core.Compat
             return materials[materialIndex];
         }
 
-        private static bool ShouldRequestShipSystemsRebind(Renderer renderer, int materialIndex, Material currentMaterial)
-        {
-            if (renderer == null || materialIndex < 0) return false;
-            if (currentMaterial == null) return false;
-            if (RendererSlotLooksLikeShipPower(renderer, materialIndex)) return false;
-            if (ReferenceEquals(renderer, _lastShipSystemsRebindRenderer) &&
-                materialIndex == _lastShipSystemsRebindMaterialIndex &&
-                currentMaterial == _lastShipSystemsRebindMaterial)
-            {
-                return false;
-            }
-            if (Time.unscaledTime < _nextShipSystemsRebindAt) return false;
-
-            _nextShipSystemsRebindAt = Time.unscaledTime + ShipSystemsRebindIntervalSeconds;
-            _lastShipSystemsRebindRenderer = renderer;
-            _lastShipSystemsRebindMaterialIndex = materialIndex;
-            _lastShipSystemsRebindMaterial = currentMaterial;
-            return true;
-        }
-
-        private static bool RendererSlotLooksLikeShipPower(Renderer renderer, int materialIndex)
-        {
-            Material material = TryReadRendererMaterial(renderer, materialIndex);
-            if (material == null) return false;
-
-            string materialName = material.name ?? string.Empty;
-            if (materialName.IndexOf("LGUShipPower", StringComparison.OrdinalIgnoreCase) >= 0)
-                return true;
-
-            return TextureLooksLikeShipPower(material.mainTexture)
-                || TextureLooksLikeShipPower(GetTextureIfExists(material, "_UnlitColorMap"))
-                || TextureLooksLikeShipPower(GetTextureIfExists(material, "_BaseColorMap"))
-                || TextureLooksLikeShipPower(GetTextureIfExists(material, "_BaseMap"))
-                || TextureLooksLikeShipPower(GetTextureIfExists(material, "_EmissiveColorMap"));
-        }
-
         private static bool MaterialLooksLikeBodyCam(Material material)
         {
             if (material == null) return false;
@@ -1199,21 +1185,7 @@ namespace Y4NGZCompany.Core.Compat
         {
             if (material == null || string.IsNullOrEmpty(propertyName) || !material.HasProperty(propertyName))
                 return null;
-            try
-            {
-                return material.GetTexture(propertyName);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static bool TextureLooksLikeShipPower(Texture texture)
-        {
-            return texture != null
-                && texture.name != null
-                && texture.name.IndexOf("LGUShipSystems_PowerMonitorRT", StringComparison.OrdinalIgnoreCase) >= 0;
+            return material.GetTexture(propertyName);
         }
 
         private static bool TextureLooksLikeBodyCam(Texture texture)
@@ -1251,8 +1223,9 @@ namespace Y4NGZCompany.Core.Compat
                 object value = field?.GetValue(instance);
                 return value is int intValue ? intValue : fallback;
             }
-            catch
+            catch (Exception ex)
             {
+                WarnOnce("bodycam field read", ex);
                 return fallback;
             }
         }
@@ -1382,10 +1355,9 @@ namespace Y4NGZCompany.Core.Compat
             }
         }
 
-        private static ManualCameraRenderer _headMountedRenderer;
         private static UnityEngine.UI.RawImage _cachedHeadMountedCamUI;
 
-        // #1139 — the vanilla HeadMountedCamera renders ~3 ms/frame even when
+        // The vanilla HeadMountedCamera renders ~3 ms/frame even when
         // nothing consumes its output. A visible consumer is either the vanilla
         // right-monitor headMountedCamUI RawImage or OBC's active bodycam focus slot.
         // Checks are cheap: cached component references and static property reads,
@@ -1405,25 +1377,6 @@ namespace Y4NGZCompany.Core.Compat
             return _cachedHeadMountedCamUI.isActiveAndEnabled;
         }
 
-        // #303 / #1139 — vanilla v70's HeadMountedCamera is driven by its own
-        // ManualCameraRenderer manual-render path, so cam.enabled sweeps never see
-        // it (the 2026-08-05 follow-up session still showed 67-166 renders per
-        // ~700-frame window after the enabled-state guard landed). The postfix
-        // now refuses the render whenever HasVisibleConsumer() is false, not
-        // merely when the terminal is unpurchased.
-        private static bool IsHeadMountedRenderer(ManualCameraRenderer renderer)
-        {
-            if (_headMountedRenderer != null)
-                return ReferenceEquals(renderer, _headMountedRenderer);
-            Camera cam = renderer.cam != null ? renderer.cam : renderer.mapCamera;
-            if (cam != null && string.Equals(cam.name, "HeadMountedCamera", StringComparison.Ordinal))
-            {
-                _headMountedRenderer = renderer;
-                return true;
-            }
-            return false;
-        }
-
         private static void GateOpenBodyCamsMapCameraPostfix(
             ManualCameraRenderer __instance,
             PlayerControllerB player,
@@ -1431,12 +1384,6 @@ namespace Y4NGZCompany.Core.Compat
         {
             if (!__result || __instance == null)
                 return;
-
-            if (IsHeadMountedRenderer(__instance) && !HasVisibleConsumer())
-            {
-                __result = false;
-                return;
-            }
 
             if (player == null)
                 return;
@@ -1800,23 +1747,23 @@ namespace Y4NGZCompany.Core.Compat
             // Ask OBC which renderer it is actually bound to. OBC has native
             // GeneralImprovements support: with UseBetterMonitors on it rebinds
             // MonitorRenderer to one of GI's replacement screens, whose
-            // GameObject is not named "Cube.001" — so the legacy name check
-            // below silently stopped suppressing and OBC kept writing over the
-            // ship monitor CCTV owns (#599). GI parents its group under the same
-            // MonitorWall, so the ancestor test covers vanilla and GI alike.
+            // GameObject is not named "Cube.001", so a name check alone would miss it and OBC
+            // would keep writing over the ship monitor CCTV owns. GI parents its group under
+            // the same MonitorWall, so the ancestor test covers vanilla and GI alike.
             if (_monitorRendererField != null)
             {
                 try
                 {
                     if (_monitorRendererField.GetValue(bodyCam) is Renderer bound
                         && bound != null
-                        && IsUnderMonitorWall(bound.transform))
+                        && MonitorWallLookup.IsUnderMonitorWall(bound.transform, includeSelf: true, StringComparison.OrdinalIgnoreCase))
                     {
                         return true;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    WarnOnce("bound monitor renderer read", ex);
                 }
             }
 
@@ -1831,22 +1778,10 @@ namespace Y4NGZCompany.Core.Compat
                     return true;
                 }
 
-                if (IsUnderMonitorWall(component.transform))
+                if (MonitorWallLookup.IsUnderMonitorWall(component.transform, includeSelf: true, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
 
-            return false;
-        }
-
-        private static bool IsUnderMonitorWall(Transform transform)
-        {
-            Transform cursor = transform;
-            while (cursor != null)
-            {
-                if (string.Equals(cursor.name, "MonitorWall", StringComparison.OrdinalIgnoreCase))
-                    return true;
-                cursor = cursor.parent;
-            }
             return false;
         }
 
@@ -1873,6 +1808,13 @@ namespace Y4NGZCompany.Core.Compat
 
             _lastScreenMaterialSuppressLogAt = Time.unscaledTime;
             SurveillanceBootstrap.Log?.LogDebug("[LethalCCTV] Blocked OpenBodyCams monitor material write for main bodycam.");
+        }
+
+        // These reads and writes sit on per-frame paths, so each failure logs once per round.
+        private static void WarnOnce(string what, Exception ex)
+        {
+            if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.OpenBodyCams." + what))
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] OpenBodyCams {what} failed: {ex.Message}");
         }
 
         private static void LogMissingOnce()

@@ -2,13 +2,14 @@ using System;
 using System.Collections.Generic;
 using GameNetcodeStuff;
 using HarmonyLib;
-using LethalNetworkAPI;
+using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    [Serializable]
     public sealed class CCTVOperatorAnimMessage
     {
         public byte Kind;
@@ -17,6 +18,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public sbyte JoyY;
         public byte Arg;
         public int Yaw;
+
+        internal static void Write(FastBufferWriter writer, CCTVOperatorAnimMessage message)
+        {
+            writer.WriteValueSafe(message.Kind);
+            writer.WriteValueSafe(message.PlayerId);
+            writer.WriteValueSafe(message.JoyX);
+            writer.WriteValueSafe(message.JoyY);
+            writer.WriteValueSafe(message.Arg);
+            writer.WriteValueSafe(message.Yaw);
+        }
+
+        internal static CCTVOperatorAnimMessage Read(FastBufferReader reader)
+        {
+            var message = new CCTVOperatorAnimMessage();
+            reader.ReadValueSafe(out message.Kind);
+            reader.ReadValueSafe(out message.PlayerId);
+            reader.ReadValueSafe(out message.JoyX);
+            reader.ReadValueSafe(out message.JoyY);
+            reader.ReadValueSafe(out message.Arg);
+            reader.ReadValueSafe(out message.Yaw);
+            return message;
+        }
     }
 
     /// <summary>
@@ -33,7 +56,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float JoystickSendInterval = 1f / 12f;
         private const float JoystickHeartbeatSeconds = 1f;
         private const float JoystickDiagnosticInterval = 1f;
-        private const string MainframeDefaultStopTrigger = "SA_stopAnimation";
+        internal const string MainframeDefaultStopTrigger = "SA_stopAnimation";
 
         private const byte KindEnter = 1;
         private const byte KindExit = 2;
@@ -45,7 +68,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const byte KindMainframeEnter = 8;
         private const byte KindMainframeExit = 9;
 
-        private static LNetworkMessage<CCTVOperatorAnimMessage> _message;
+        private static CctvMessageChannel<CCTVOperatorAnimMessage> _message;
         private static readonly Dictionary<int, OperatorAnimSession> _remoteSessions =
             new Dictionary<int, OperatorAnimSession>();
         private static readonly HashSet<int> _remoteMainframePlayers = new HashSet<int>();
@@ -65,8 +88,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_message != null) return;
             try
             {
-                _message = LNetworkMessage<CCTVOperatorAnimMessage>.Connect(
+                _message = new CctvMessageChannel<CCTVOperatorAnimMessage>(
                     CHANNEL,
+                    CCTVOperatorAnimMessage.Write,
+                    CCTVOperatorAnimMessage.Read,
                     onServerReceived: OnServerReceived,
                     onClientReceived: OnClientReceived);
                 SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV] Operator anim sync channel '{CHANNEL}' connected.");
@@ -91,7 +116,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextRemoteJoystickDiagnosticAt.Clear();
             _remoteJoystickDiagnosticLogged.Clear();
 
-            _message?.ClearSubscriptions();
+            _message?.Shutdown();
             _message = null;
         }
 
@@ -195,7 +220,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Bundy noise bus (3b follow-up). Sitting down at the surveillance cluster is an audible,
+        /// Bundy noise bus. Sitting down at the surveillance cluster is an audible,
         /// position-fixed event -- chair, buttons, mainframe chatter -- and this class is the one
         /// place that sees every operator: the local player via the Send* pair above, remote
         /// players via the Apply* pair below (the host receives those like any client). The bus
@@ -268,6 +293,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
+                if (LogGate.Once("LethalCCTV.OperatorAnimSync.relay"))
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Operator anim sync could not relay a message to the other players; their view of the operator animation may stop updating this round.");
                 SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Operator anim server broadcast failed: {ex.Message}");
             }
         }
@@ -336,10 +363,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextRemoteJoystickDiagnosticAt.Remove(playerId);
             _remoteJoystickDiagnosticLogged.Remove(playerId);
 
-            // Remote operators get the enter flourish too: the third-person
-            // lean-in plus button-press reach reads on the visible body.
             var session = new OperatorAnimSession(player, isLocal: false);
-            if (!session.Begin(Y4NGZPlayerAnimationBridge.ResolveControllerShared(), enterFlourish: true))
+            if (!session.Begin())
                 return;
 
             session.SetActiveSlotQuiet(activeSlot);
@@ -367,7 +392,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Remote mainframe enter failed for player #{playerId}: {ex.Message}");
             }
 
-            TryTriggerPlayerAnimator(player, enterTrigger, "mainframe-enter");
+            TryTriggerPlayerAnimator(player, enterTrigger);
             _remoteMainframePlayers.Add(playerId);
             SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV][MainframeInteract] Remote mainframe TypeOnTerminal stance entered for player #{playerId} yaw={clampedYaw}.");
             ReportOperatorNoiseToBundy(player);
@@ -378,7 +403,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player != null)
             {
                 ResolveVanillaTerminalAnimation(out _, out string stopTrigger);
-                TryTriggerPlayerAnimator(player, stopTrigger, "mainframe-exit");
+                TryTriggerPlayerAnimator(player, stopTrigger);
 
                 try
                 {
@@ -396,45 +421,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV][MainframeInteract] Remote mainframe TypeOnTerminal stance exited for player #{playerId} reason='{reason ?? "unspecified"}'.");
         }
 
-        private static void ResolveVanillaTerminalAnimation(out string enterTrigger, out string stopTrigger)
+        internal static void ResolveVanillaTerminalAnimation(out string enterTrigger, out string stopTrigger)
         {
             enterTrigger = null;
             stopTrigger = MainframeDefaultStopTrigger;
 
-            try
-            {
-                Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-                InteractTrigger terminalTrigger = terminal != null ? terminal.GetComponent<InteractTrigger>() : null;
-                if (terminalTrigger == null)
-                    return;
+            Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
+            InteractTrigger terminalTrigger = terminal != null ? terminal.GetComponent<InteractTrigger>() : null;
+            if (terminalTrigger == null)
+                return;
 
-                if (!string.IsNullOrWhiteSpace(terminalTrigger.animationString))
-                    enterTrigger = terminalTrigger.animationString;
-                if (!string.IsNullOrWhiteSpace(terminalTrigger.stopAnimationString))
-                    stopTrigger = terminalTrigger.stopAnimationString;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Remote vanilla terminal animation probe failed: {ex.Message}");
-            }
+            if (!string.IsNullOrWhiteSpace(terminalTrigger.animationString))
+                enterTrigger = terminalTrigger.animationString;
+            if (!string.IsNullOrWhiteSpace(terminalTrigger.stopAnimationString))
+                stopTrigger = terminalTrigger.stopAnimationString;
         }
 
-        private static void TryTriggerPlayerAnimator(PlayerControllerB player, string trigger, string phase)
+        private static void TryTriggerPlayerAnimator(PlayerControllerB player, string trigger)
         {
             if (player == null || player.playerBodyAnimator == null || string.IsNullOrWhiteSpace(trigger))
                 return;
 
-            try
-            {
-                if (!AnimatorHasTrigger(player.playerBodyAnimator, trigger))
-                    return;
-                player.playerBodyAnimator.ResetTrigger(trigger);
-                player.playerBodyAnimator.SetTrigger(trigger);
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Remote animator {phase} trigger '{trigger}' failed: {ex.Message}");
-            }
+            if (!AnimatorHasTrigger(player.playerBodyAnimator, trigger))
+                return;
+            player.playerBodyAnimator.ResetTrigger(trigger);
+            player.playerBodyAnimator.SetTrigger(trigger);
         }
 
         private static bool AnimatorHasTrigger(Animator animator, string trigger)
@@ -442,20 +453,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (animator == null || string.IsNullOrWhiteSpace(trigger))
                 return false;
 
-            try
+            AnimatorControllerParameter[] parameters = animator.parameters;
+            for (int i = 0; i < parameters.Length; i++)
             {
-                AnimatorControllerParameter[] parameters = animator.parameters;
-                for (int i = 0; i < parameters.Length; i++)
+                if (parameters[i].type == AnimatorControllerParameterType.Trigger &&
+                    string.Equals(parameters[i].name, trigger, StringComparison.Ordinal))
                 {
-                    if (parameters[i].type == AnimatorControllerParameterType.Trigger &&
-                        string.Equals(parameters[i].name, trigger, StringComparison.Ordinal))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
-            }
-            catch
-            {
             }
 
             return false;

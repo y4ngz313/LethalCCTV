@@ -8,15 +8,15 @@ namespace Y4NGZCompany.Core.Compat
 {
     /// <summary>
     /// Soft-dependency bridge for Shaosil's GeneralImprovements, specifically its
-    /// <c>UseBetterMonitors</c> replacement monitor wall (#597).
+    /// <c>UseBetterMonitors</c> replacement monitor wall.
     ///
     /// With better monitors on, GI instantiates a <c>MonitorGroup(Clone)</c> as a sibling of
     /// the vanilla <c>Cube.001</c> under <c>MonitorWall</c> (a <c>StartOfRound.Start</c>
     /// prefix at <see cref="HarmonyLib.HarmonyPriority.High"/>) and then hides the vanilla
-    /// monitors in a <c>PlayerControllerB.ConnectClientToPlayerObject</c> finalizer — the old
+    /// monitors in a <c>PlayerControllerB.ConnectClientToPlayerObject</c> finalizer — the vanilla
     /// meshes are not destroyed, just <c>MeshRenderer.enabled = false</c> plus
-    /// <c>Collider.enabled = false</c>. Every material slot CCTV used to take on
-    /// <c>Cube.001</c> is therefore still writable and still completely invisible.
+    /// <c>Collider.enabled = false</c>. Every material slot CCTV takes on
+    /// <c>Cube.001</c> stays writable but is completely invisible.
     ///
     /// The sanctioned way to put a foreign feed on the new wall is to write
     /// <c>MonitorInfo.MeshRenderer.sharedMaterial</c>. GI notices the unexpected material on
@@ -46,25 +46,20 @@ namespace Y4NGZCompany.Core.Compat
         /// <c>ManualCameraRendererPatch.SwitchScreenOn</c> prefix
         /// (<c>Monitors.UpdateMapMaterial</c>). It is the surface the operator chair faces and
         /// the direct analogue of the vanilla map monitor CCTV takes over on <c>Cube.001</c>,
-        /// so it is what "automatic" means for the CCTV feed under better monitors (#600).
+        /// so it is what "automatic" means for the CCTV feed under better monitors.
         /// </summary>
         internal const int MapScreenIndex = -2;
 
-        /// <summary>The <c>BigMiddle</c> child that actually carries the map material.</summary>
-        private const string MapScreenChildName = "MScreen";
-        private const string MapScreenGroupRelativePath = "Monitors/BigMiddle/MScreen";
         private const string MonitorGroupNamePrefix = "MonitorGroup";
 
         /// <summary>
-        /// GI's screen ordering from <c>Monitors.Initialize</c>. With
-        /// <c>AddMoreBetterMonitors</c> there are 14 entries
-        /// (Screen1,2, Screen3-6, Screen7,8, Screen9-12, BigLeft/LScreen, BigRight/RScreen);
-        /// without it there are 9 (Screen3-6, Screen9-12, BigRight/RScreen) and the whole
-        /// TopGroupL + BigLeft cluster is inactive. Index 13/8 is therefore "the big right
-        /// screen" in either layout.
+        /// Indices of GI's big screens in <c>MonitorsAPI.AllMonitors</c> (<c>Monitors.Initialize</c>
+        /// order). With <c>AddMoreBetterMonitors</c> there are 14 entries: the big left screen
+        /// (BigLeft/LScreen) is index 12 and the big right screen (BigRight/RScreen) is index 13.
+        /// Without it there are 9 entries and the whole TopGroupL + BigLeft cluster is inactive, so
+        /// the big right screen is index 8. These indices put the big screens first in the
+        /// automatic preference order and label them in the screen log.
         /// </summary>
-        internal const int MaxScreenIndex = 13;
-
         private const int BigLeftScreenIndexWithExtras = 12;
         private const int BigRightScreenIndexWithExtras = 13;
         private const int BigRightScreenIndexWithoutExtras = 8;
@@ -74,9 +69,6 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _resolved;
         private static MethodInfo _getMonitorAtIndex;
         private static PropertyInfo _numMonitorsActiveProperty;
-        private static PropertyInfo _poweredOnProperty;
-        private static PropertyInfo _meshRendererProperty;
-        private static PropertyInfo _screenMaterialIndexProperty;
         private static PropertyInfo _assignmentProperty;
         private static bool _memberResolveFailureLogged;
 
@@ -88,9 +80,9 @@ namespace Y4NGZCompany.Core.Compat
         /// True while GI's replacement monitor wall is live and usable.
         ///
         /// Deliberately probes <c>GetMonitorAtIndex(0)?.MeshRenderer</c> rather than reading
-        /// <c>MonitorsAPI.NewMonitorMeshActive</c>: that flag reported true whenever
-        /// <c>AddMoreBetterMonitors</c> was set even with <c>UseBetterMonitors</c> off until
-        /// GI 1.5.4 fixed it, and it also stays true across the window where GI has torn the
+        /// <c>MonitorsAPI.NewMonitorMeshActive</c>: before GI 1.5.4 that flag is true whenever
+        /// <c>AddMoreBetterMonitors</c> is set even with <c>UseBetterMonitors</c> off, and it also
+        /// stays true across the window where GI has torn the
         /// group down and not yet rebuilt it. A live MeshRenderer at index 0 is the only
         /// statement that answers the question we actually need answered.
         /// </summary>
@@ -114,8 +106,9 @@ namespace Y4NGZCompany.Core.Compat
                 object value = _numMonitorsActiveProperty?.GetValue(null);
                 return value is int count && count > 0 ? count : 0;
             }
-            catch
+            catch (Exception ex)
             {
+                LogMemberResolveFailureOnce($"MonitorsAPI.NumMonitorsActive read failed: {ex.GetType().Name}: {ex.Message}");
                 return 0;
             }
         }
@@ -128,19 +121,7 @@ namespace Y4NGZCompany.Core.Compat
         /// </summary>
         internal static bool MonitorsPoweredOn()
         {
-            if (!_isLoaded)
-                return true;
-
-            Resolve();
-            try
-            {
-                object value = _poweredOnProperty?.GetValue(null);
-                return !(value is bool powered) || powered;
-            }
-            catch
-            {
-                return true;
-            }
+            return !_isLoaded || GeneralImprovementsMonitors.MonitorsPoweredOn();
         }
 
         /// <summary>
@@ -156,51 +137,7 @@ namespace Y4NGZCompany.Core.Compat
         {
             renderer = null;
             materialIndex = -1;
-            if (!_isLoaded || index < 0)
-                return false;
-
-            Resolve();
-            if (_getMonitorAtIndex == null || _meshRendererProperty == null)
-                return false;
-
-            try
-            {
-                object info = _getMonitorAtIndex.Invoke(null, new object[] { index });
-                if (info == null)
-                    return false;
-
-                renderer = _meshRendererProperty.GetValue(info) as MeshRenderer;
-                if (renderer == null)
-                    return false;
-
-                // GI documents ScreenMaterialIndex as always 0 ("our screen meshes are
-                // separate from the surrounding meshes and always only have one material"),
-                // but read it rather than assume, and clamp so a future multi-slot screen
-                // cannot walk off the end of sharedMaterials.
-                object slot = _screenMaterialIndexProperty?.GetValue(info);
-                materialIndex = slot is int value ? value : 0;
-                if (materialIndex < 0)
-                    materialIndex = 0;
-
-                int slotCount = renderer.sharedMaterials != null ? renderer.sharedMaterials.Length : 0;
-                if (slotCount <= 0)
-                {
-                    renderer = null;
-                    materialIndex = -1;
-                    return false;
-                }
-                if (materialIndex >= slotCount)
-                    materialIndex = 0;
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                LogMemberResolveFailureOnce($"GetMonitorAtIndex({index}) failed: {ex.GetType().Name}: {ex.Message}");
-                renderer = null;
-                materialIndex = -1;
-                return false;
-            }
+            return _isLoaded && GeneralImprovementsMonitors.TryGetScreen(index, out renderer, out materialIndex);
         }
 
         /// <summary>True for any value this bridge can hand to <see cref="TryGetResolvedScreen"/>.</summary>
@@ -227,17 +164,9 @@ namespace Y4NGZCompany.Core.Compat
         }
 
         /// <summary>
-        /// Resolves GI's map screen mesh (<c>BigMiddle/MScreen</c>).
-        ///
-        /// Two independent paths, in order of directness:
-        /// 1. <c>StartOfRound.mapScreen.mesh</c> — GI repoints that at its own
-        ///    <c>BigMiddle</c> frame in <c>MonitorsHelper</c>, and <c>MScreen</c> is that
-        ///    frame's child. This is the same statement GI itself makes about the map.
-        /// 2. Failing that, walk up from any <c>MonitorsAPI</c> screen renderer to the
-        ///    <c>MonitorGroup(Clone)</c> root and take <c>Monitors/BigMiddle/MScreen</c>.
-        ///
-        /// Both results are verified to live under a <c>MonitorGroup*</c> ancestor so a
-        /// vanilla <c>mapScreen.mesh</c> (Cube.001) can never be mistaken for it.
+        /// Resolves GI's map screen mesh (<c>BigMiddle/MScreen</c>) through Core's map-surface
+        /// resolver. Core answers the vanilla <c>mapScreen.mesh</c> when better monitors are
+        /// off, so a result outside a <c>MonitorGroup*</c> ancestor (Cube.001) is rejected here.
         ///
         /// Never cached — like <see cref="TryGetScreen"/>, this must be re-resolved on every
         /// bind/reassert pass because GI rebuilds the whole group on <c>StartOfRound.Start</c>.
@@ -249,27 +178,9 @@ namespace Y4NGZCompany.Core.Compat
             if (!_isLoaded)
                 return false;
 
-            Transform screen = null;
-
-            ManualCameraRenderer mapScreen = StartOfRound.Instance != null ? StartOfRound.Instance.mapScreen : null;
-            MeshRenderer frame = mapScreen != null ? mapScreen.mesh : null;
-            if (frame != null)
-                screen = frame.transform.Find(MapScreenChildName);
-
-            if (!IsUnderMonitorGroup(screen))
-                screen = FindMapScreenFromGroupRoot();
-
-            if (!IsUnderMonitorGroup(screen))
-                return false;
-
-            MeshRenderer candidate = screen.GetComponent<MeshRenderer>();
-            if (candidate == null)
-                return false;
-
-            int slotCount;
-            try { slotCount = candidate.sharedMaterials != null ? candidate.sharedMaterials.Length : 0; }
-            catch { return false; }
-            if (slotCount <= 0)
+            MeshRenderer candidate = GeneralImprovementsMonitors.ResolveMapScreenSurface(
+                StartOfRound.Instance != null ? StartOfRound.Instance.mapScreen : null);
+            if (candidate == null || !IsUnderMonitorGroup(candidate.transform))
                 return false;
 
             // GI builds MScreen as a single-material mesh and writes it through
@@ -277,20 +188,6 @@ namespace Y4NGZCompany.Core.Compat
             renderer = candidate;
             materialIndex = 0;
             return true;
-        }
-
-        private static Transform FindMapScreenFromGroupRoot()
-        {
-            if (!TryGetScreen(0, out MeshRenderer any, out _) || any == null)
-                return null;
-
-            for (Transform t = any.transform; t != null; t = t.parent)
-            {
-                if (t.name != null && t.name.StartsWith(MonitorGroupNamePrefix, StringComparison.Ordinal))
-                    return t.Find(MapScreenGroupRelativePath);
-            }
-
-            return null;
         }
 
         private static bool IsUnderMonitorGroup(Transform transform)
@@ -353,11 +250,11 @@ namespace Y4NGZCompany.Core.Compat
         /// A configured value is honoured whenever it names a screen that currently exists;
         /// <see cref="AutoScreenIndex"/> falls through to the defaults below.
         ///
-        /// #600 — automatic FEED is GI's map screen (<see cref="MapScreenIndex"/>). That is
+        /// Automatic FEED is GI's map screen (<see cref="MapScreenIndex"/>). That is
         /// vanilla parity: on the vanilla wall CCTV takes over the map monitor's slot on
         /// Cube.001, and under better monitors the map lives on BigMiddle/MScreen — the big
-        /// middle screen the operator chair actually faces. The previous default (the big LEFT
-        /// screen) put the feed on a monitor nobody at the station was looking at.
+        /// middle screen the operator chair actually faces. The big LEFT screen is not the
+        /// default: nobody at the station looks at it.
         ///
         /// Automatic RADAR claims the big RIGHT screen first (index 13 with extras, index 8
         /// without them), even when GI assigned its ExternalCam there. The station's Space
@@ -582,24 +479,13 @@ namespace Y4NGZCompany.Core.Compat
                     types: new[] { typeof(int) },
                     modifiers: null);
                 _numMonitorsActiveProperty = api.GetProperty("NumMonitorsActive", staticFlags);
-                _poweredOnProperty = api.GetProperty("PoweredOn", staticFlags);
 
                 Type monitorInfo = api.GetNestedType("MonitorInfo", BindingFlags.Public)
                     ?? _getMonitorAtIndex?.ReturnType;
-                if (monitorInfo != null)
-                {
-                    _meshRendererProperty = monitorInfo.GetProperty("MeshRenderer", instanceFlags);
-                    _screenMaterialIndexProperty = monitorInfo.GetProperty("ScreenMaterialIndex", instanceFlags);
-                    _assignmentProperty = monitorInfo.GetProperty("Assignment", instanceFlags);
-                }
+                _assignmentProperty = monitorInfo?.GetProperty("Assignment", instanceFlags);
 
-                if (_getMonitorAtIndex == null || _meshRendererProperty == null)
-                {
-                    LogMemberResolveFailureOnce(
-                        _getMonitorAtIndex == null
-                            ? "MonitorsAPI.GetMonitorAtIndex(int) was not found"
-                            : "MonitorInfo.MeshRenderer was not found");
-                }
+                if (_getMonitorAtIndex == null)
+                    LogMemberResolveFailureOnce("MonitorsAPI.GetMonitorAtIndex(int) was not found");
             }
             catch (Exception ex)
             {

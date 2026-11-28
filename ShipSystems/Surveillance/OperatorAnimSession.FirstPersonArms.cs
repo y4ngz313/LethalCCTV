@@ -16,31 +16,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal void Tick()
         {
             if (_interactionsApiMode)
-            {
                 TickInteractionsApiSession();
-                return;
-            }
-
-            if (_windingDown)
-            {
-                TickWindingDown();
-                return;
-            }
-
-            if (!_active || _animator == null)
-                return;
-
-            if (Player == null || Player.isPlayerDead || !Player.isPlayerControlled)
-            {
-                EndImmediate("player-invalid");
-                return;
-            }
-
-            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > JoystickIdleAfterSeconds)
-                _joystickPhase.SetRequested(Vector2.zero);
-
-            TickJoystickPose(_cameraControlActive);
-            TryBeginHandTraceMilestone();
         }
 
         private void TickInteractionsApiSession()
@@ -76,22 +52,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (!CCTVOperatorInteractionsBridge.IsActive(_interactionsApiHandle))
             {
+                // An Interactions-side stop (guard, presenter abort) while the
+                // local player is still focused must not leave a half-operator state.
+                bool exitFocus = !_windingDown && _isLocal &&
+                    MonitorFocus.IsFocused && !MonitorFocus.IsFocusExitInProgress;
+                PlayerControllerB sessionPlayer = Player;
                 CompleteInteractionsApiSession(
                     _windingDown ? "graceful-exit-complete" : "api-session-inactive",
                     requestStop: false,
                     stopReasonName: null);
+                if (exitFocus)
+                {
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        "[LethalCCTV][ApiPort] interactions session ended unexpectedly while focused; " +
+                        "exiting focus (#1418) reason='interactions-session-stopped'.");
+                    // The stand-up event ExitFocus raises finds this session inactive and
+                    // skips the peer exit message the normal E/ESC path sends; send it here.
+                    CCTVOperatorAnimSync.SendExit(sessionPlayer);
+                    MonitorFocus.ExitFocus();
+                }
                 return;
             }
 
-            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > JoystickIdleAfterSeconds)
+            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > CCTVOperatorStation.JoystickIdleAfterSeconds)
                 _joystickPhase.SetRequested(Vector2.zero);
             _joystickSmoothed = _joystickPhase.Tick(Mathf.Max(Time.unscaledDeltaTime, 1f / 240f));
-            // Round 1 left JoystickX/Y at neutral because the installed API had
-            // no float passthrough. The world-body path drives the CCTV
-            // controller on playerBodyAnimator directly, so no passthrough is
-            // needed — write the floats like the legacy path did and let the
-            // controller's joystick blend move the left target (the round-7
-            // reconstruction preserves animator-driven target motion).
+            // The world-body path drives the CCTV controller on
+            // playerBodyAnimator directly, so no API float passthrough is
+            // needed: write the joystick floats here and let the controller's
+            // joystick blend move the left target (animator-driven target
+            // motion is preserved).
             if (!_interactionsApiUsesDedicatedViewmodel)
             {
                 // The API manifest weights full-body/first-person layers only.
@@ -100,259 +90,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SetFloat(JoystickXHash, _joystickSmoothed.x);
                 SetFloat(JoystickYHash, _joystickSmoothed.y);
             }
-        }
-
-        // Presentation stash for the current frame: MonitorFocus glues the
-        // arms root to the camera, but RigBuilder.Evaluate resets the root to
-        // the animator pose, so the glued pose must be re-asserted after the
-        // rig evaluates. Hand targets are written in raw world space: they
-        // are children of the glued root, so the Evaluate root-reset already
-        // carries their stored locals into animator space for the solve, and
-        // the re-assert maps the solved arm back — an explicit animator-space
-        // remap on top double-applies the glue delta (2026-07-15 trace: wrist
-        // rendered one full delta above the button, arm swept over the view).
-        private bool _presentationRemapValid;
-        private Transform _presentationRoot;
-        private Vector3 _presentationFinalPosition;
-        private Quaternion _presentationFinalRotation = Quaternion.identity;
-
-        private void RefreshFirstPersonPresentationRemap()
-        {
-            _presentationRemapValid = MonitorFocus.TryGetFirstPersonArmsPresentationThisFrame(
-                out _presentationRoot,
-                out _,
-                out _,
-                out _presentationFinalPosition,
-                out _presentationFinalRotation);
-        }
-
-        private void ReassertFirstPersonArmsPresentation()
-        {
-            // Re-query MonitorFocus so a stale stash from an earlier frame
-            // can never be re-asserted; valid only when the glue ran this
-            // exact frame.
-            RefreshFirstPersonPresentationRemap();
-            if (!_presentationRemapValid || _presentationRoot == null)
-                return;
-            try
-            {
-                _presentationRoot.SetPositionAndRotation(
-                    _presentationFinalPosition,
-                    _presentationFinalRotation);
-            }
-            catch { }
-        }
-
-        private void ApplyFirstPersonShoulderAnchor()
-        {
-            if (!Y4NGZPlayerAnimationBridge.UseFirstPersonShoulderAnchor ||
-                !_presentationRemapValid || _presentationRoot == null ||
-                _manualLeftArmIk?.Root == null || _manualRightArmIk?.Root == null ||
-                Player?.gameplayCamera == null)
-            {
-                return;
-            }
-
-            bool traceThisFrame = _handTraceFrame == Time.frameCount;
-            try
-            {
-                Transform cameraTransform = Player.gameplayCamera.transform;
-                Vector3 flattenedForward = Vector3.ProjectOnPlane(
-                    cameraTransform.forward,
-                    Vector3.up);
-                if (flattenedForward.sqrMagnitude < 0.0001f)
-                {
-                    flattenedForward = Vector3.ProjectOnPlane(
-                        cameraTransform.up,
-                        Vector3.up);
-                }
-                if (flattenedForward.sqrMagnitude < 0.0001f)
-                    flattenedForward = Player.transform.forward;
-
-                Quaternion yawFlattenedCameraRotation = Quaternion.LookRotation(
-                    flattenedForward.normalized,
-                    Vector3.up);
-                bool ignoreCameraPitch =
-                    Y4NGZPlayerAnimationBridge.ShoulderAnchorIgnoresCameraPitch;
-                Quaternion anchorFrameRotation = ignoreCameraPitch
-                    ? yawFlattenedCameraRotation
-                    : cameraTransform.rotation;
-                Quaternion presentationRotationInYawFrame =
-                    Quaternion.Inverse(yawFlattenedCameraRotation) * _presentationFinalRotation;
-                _presentationRoot.rotation =
-                    anchorFrameRotation * presentationRotationInYawFrame;
-
-                Vector3 desired = cameraTransform.position +
-                    anchorFrameRotation *
-                    Y4NGZPlayerAnimationBridge.FirstPersonShoulderAnchorCameraOffset;
-                Vector3 measured =
-                    (_manualLeftArmIk.Root.position + _manualRightArmIk.Root.position) * 0.5f;
-                Vector3 delta = desired - measured;
-                _presentationRoot.position += delta;
-                _shoulderAnchorAppliedFrame = Time.frameCount;
-
-                if (traceThisFrame)
-                {
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        $"[LethalCCTV][ShoulderAnchor] measured={FormatTraceVector(measured)} " +
-                        $"desired={FormatTraceVector(desired)} delta={FormatTraceVector(delta)} " +
-                        $"frame={(ignoreCameraPitch ? "yaw-flat" : "full-camera")}.");
-                }
-            }
-            catch (Exception ex)
-            {
-                if (traceThisFrame)
-                {
-                    SurveillanceBootstrap.Log?.LogWarning(
-                        $"[LethalCCTV][ShoulderAnchor] failed: {ex.Message}");
-                }
-            }
-        }
-
-        private void ApplyLeverPhaseLeftShoulderOffset()
-        {
-            if (!_isLocal || !_controllerApplied ||
-                _shoulderAnchorAppliedFrame != Time.frameCount ||
-                _manualLeftArmIk?.Root == null ||
-                Player?.gameplayCamera == null)
-            {
-                return;
-            }
-
-            float blend = ResolveLeverPhaseLeftShoulderBlend();
-            _leverLeftShoulderBlend = blend;
-            if (blend <= 0f)
-                return;
-
-            Transform shoulder = _manualLeftArmIk.Root.parent;
-            if (shoulder == null)
-                return;
-
-            try
-            {
-                Transform cameraTransform = Player.gameplayCamera.transform;
-                Vector3 flattenedForward = Vector3.ProjectOnPlane(
-                    cameraTransform.forward,
-                    Vector3.up);
-                if (flattenedForward.sqrMagnitude < 0.0001f)
-                {
-                    flattenedForward = Vector3.ProjectOnPlane(
-                        cameraTransform.up,
-                        Vector3.up);
-                }
-                if (flattenedForward.sqrMagnitude < 0.0001f)
-                    flattenedForward = Player.transform.forward;
-                if (flattenedForward.sqrMagnitude < 0.0001f)
-                    flattenedForward = Vector3.forward;
-
-                Quaternion yawFlattenedCameraRotation = Quaternion.LookRotation(
-                    flattenedForward.normalized,
-                    Vector3.up);
-                Quaternion offsetFrameRotation =
-                    Y4NGZPlayerAnimationBridge.ShoulderAnchorIgnoresCameraPitch
-                        ? yawFlattenedCameraRotation
-                        : cameraTransform.rotation;
-                Vector3 configuredOffset =
-                    Y4NGZPlayerAnimationBridge.FirstPersonLeverLeftShoulderOffset;
-                Vector3 worldDelta = offsetFrameRotation * configuredOffset * blend;
-                shoulder.position += worldDelta;
-
-                if (!_leverLeftShoulderFullOffsetLogged && blend >= 0.999f)
-                {
-                    _leverLeftShoulderFullOffsetLogged = true;
-                    Transform target = _manualLeftArmIk.Target;
-                    float rootTargetDistance = target != null
-                        ? Vector3.Distance(_manualLeftArmIk.Root.position, target.position)
-                        : -1f;
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        "[LethalCCTV][LeverShoulder] full offset applied: " +
-                        $"configured={FormatTraceVector(configuredOffset)} " +
-                        $"worldDelta={FormatTraceVector(worldDelta)} " +
-                        $"shoulder.viewport={FormatTraceViewport(shoulder.position, Player.gameplayCamera)} " +
-                        $"root.viewport={FormatTraceViewport(_manualLeftArmIk.Root.position, Player.gameplayCamera)} " +
-                        $"rootTarget={rootTargetDistance:F4}m " +
-                        $"reach={_manualLeftArmIk.UpperLength + _manualLeftArmIk.LowerLength:F4}m " +
-                        $"blendWindow={HandEnterReleaseEndSeconds:0.00}-{HandEnterSweepEndSeconds:0.00}s " +
-                        $"frame={(Y4NGZPlayerAnimationBridge.ShoulderAnchorIgnoresCameraPitch ? "yaw-flat" : "full-camera")}.");
-                }
-            }
-            catch (Exception ex)
-            {
-                if (!_leverLeftShoulderFullOffsetLogged)
-                {
-                    SurveillanceBootstrap.Log?.LogWarning(
-                        $"[LethalCCTV][LeverShoulder] offset failed: {ex.Message}");
-                }
-            }
-        }
-
-        private float ResolveLeverPhaseLeftShoulderBlend()
-        {
-            // Wind-down holds the last presentation value so the round-15 held
-            // target and retract path cannot acquire a shoulder-position seam.
-            if (_windingDown)
-                return _leverLeftShoulderBlend;
-            if (_cameraControlActive)
-                return 1f;
-            if (!_handDriveEnterActive)
-                return _leverLeftShoulderBlend;
-
-            float elapsed = Mathf.Max(0f, Time.unscaledTime - _handDriveEnterStartedAt);
-            return Smooth01((elapsed - HandEnterReleaseEndSeconds) /
-                (HandEnterSweepEndSeconds - HandEnterReleaseEndSeconds));
-        }
-
-        private void EnforceFirstPersonArmsAnchoredOrHidden()
-        {
-            if (!_isLocal || !_controllerApplied)
-            {
-                RestoreFirstPersonArmsRendererAfterMissingAnchor();
-                return;
-            }
-
-            Renderer renderer = _firstPersonArmsRenderer != null
-                ? _firstPersonArmsRenderer
-                : (Player != null ? Player.thisPlayerModelArms : null);
-            if (renderer == null)
-                return;
-
-            bool anchoredThisFrame =
-                _presentationRemapValid &&
-                _shoulderAnchorAppliedFrame == Time.frameCount;
-            if (anchoredThisFrame)
-            {
-                RestoreFirstPersonArmsRendererAfterMissingAnchor();
-                return;
-            }
-
-            try
-            {
-                if (!_firstPersonArmsHiddenForMissingAnchor)
-                {
-                    _firstPersonArmsEnabledBeforeMissingAnchor = renderer.enabled;
-                    _firstPersonArmsHiddenForMissingAnchor = true;
-                }
-                renderer.enabled = false;
-            }
-            catch { }
-        }
-
-        private void RestoreFirstPersonArmsRendererAfterMissingAnchor()
-        {
-            if (!_firstPersonArmsHiddenForMissingAnchor)
-                return;
-
-            Renderer renderer = _firstPersonArmsRenderer != null
-                ? _firstPersonArmsRenderer
-                : (Player != null ? Player.thisPlayerModelArms : null);
-            if (renderer != null)
-            {
-                try { renderer.enabled = _firstPersonArmsEnabledBeforeMissingAnchor; }
-                catch { }
-            }
-
-            _firstPersonArmsHiddenForMissingAnchor = false;
-            _firstPersonArmsEnabledBeforeMissingAnchor = false;
         }
 
         private void CaptureManualArmIkChainsBeforeControllerSwap()
@@ -410,41 +147,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 $"shoulder={GetTransformPath(shoulder)} " +
                 "verifiedUnderScavengerModelArmsOnly=True " +
                 $"cachedLocalScale={FormatTraceVector(_rightArmPresentationCachedLocalScale)}.");
-        }
-
-        private void CaptureHeadPresentationScale()
-        {
-            ClearHeadPresentationState();
-            if (!_isLocal || !_interactionsApiMode ||
-                !Y4NGZPlayerAnimationBridge.HideLocalPlayerHeadDuringApiSession)
-            {
-                RestorePendingHeadPresentationForApiFallback(Player);
-                return;
-            }
-            if (TryAdoptInteractionBeginHeadPresentation())
-                return;
-
-            Transform head = ResolveLocalThirdPersonHeadBone(Player);
-            if (head == null)
-                return;
-
-            Vector3 capturedLocalScale = head.localScale;
-            if (!TryResolveHeadPresentationBaseline(
-                    head,
-                    capturedLocalScale,
-                    "session-begin",
-                    out Vector3 baselineLocalScale))
-            {
-                return;
-            }
-
-            _headPresentationBone = head;
-            _headPresentationCachedLocalScale = baselineLocalScale;
-            _headPresentationScaleCaptured = true;
-            SurveillanceBootstrap.Log?.LogInfo(
-                "[LethalCCTV][HeadHide] cached local third-person head scale: " +
-                $"head={GetTransformPath(head)} " +
-                $"cachedLocalScale={FormatTraceVector(_headPresentationCachedLocalScale)}.");
         }
 
         private void SyncApiShoulderCapPlugs()
@@ -740,7 +442,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void ApplyManualFirstPersonArmIk()
         {
-            if (!_isLocal || (!_controllerApplied && !_interactionsApiMode) ||
+            if (!_isLocal || !_interactionsApiMode ||
                 (!_active && !_windingDown) ||
                 !Y4NGZPlayerAnimationBridge.UseManualFirstPersonArmIk ||
                 !ShouldSolveFirstPersonArms())
@@ -748,14 +450,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
+            long handStepT = System.Diagnostics.Stopwatch.GetTimestamp();
             if (_interactionsApiMode &&
                 !EnsureInteractionsApiManualArmIkChains("frame-recapture"))
             {
+                RecordHandsAfterCameraStep("HandsAfterCamera.Local.IKCapture", handStepT);
                 return;
             }
+            handStepT = RecordHandsAfterCameraStep("HandsAfterCamera.Local.IKCapture", handStepT);
 
             SolveManualArmIk(_manualLeftArmIk);
             SolveManualArmIk(_manualRightArmIk);
+            handStepT = RecordHandsAfterCameraStep("HandsAfterCamera.Local.IKSolve", handStepT);
             if (_interactionsApiMode && !_apiManualArmIkFirstSolvedLogged &&
                 _manualLeftArmIk != null && _manualRightArmIk != null &&
                 _manualLeftArmIk.LastSolvedFrame == Time.frameCount &&
@@ -766,7 +472,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _apiManualArmIkFirstSolvedLogged = true;
                 SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV]{BuildManualIkTrace()} api_first_solved=true.");
+                RecordHandsAfterCameraStep("HandsAfterCamera.Local.FirstSolveTrace", handStepT);
             }
+        }
+
+        /// <summary>
+        /// Child timer of the post-camera hand tick. Recorded on the pass's nested-step
+        /// list, so it reaches the Slow/EXTREME LateUpdate line when the pass is over its threshold.
+        /// Returns the next step's start timestamp.
+        /// </summary>
+        internal static long RecordHandsAfterCameraStep(string name, long startedAt)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(name, now - startedAt);
+            return now;
         }
 
         private bool EnsureInteractionsApiManualArmIkChains(string reason)
@@ -795,7 +514,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // Capture with the right-arm presentation hide temporarily
                 // lifted: the hide collapses shoulder.R localScale to ~0, so a
                 // capture under it reads degenerate bone lengths and rejects
-                // the right chain (Test 32: 'right=missing' => no pin/IK).
+                // the right chain, which disables the pin and manual IK.
                 bool rehideRightArm = _rightArmPresentationHidden &&
                     _rightArmPresentationShoulder != null;
                 if (rehideRightArm)
@@ -855,7 +574,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void ApplyRightArmPresentationHideAfterManualIk()
         {
-            if (!_isLocal || (!_controllerApplied && !_interactionsApiMode) ||
+            if (!_isLocal || !_interactionsApiMode ||
                 !_rightArmPresentationScaleCaptured ||
                 _rightArmPresentationShoulder == null)
             {
@@ -906,121 +625,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            try
-            {
-                _rightArmPresentationShoulder.localScale =
-                    Vector3.one * PresentationHiddenScale;
-                _rightArmPresentationHidden = true;
-                SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV][RightArmHide] frame={Time.frameCount} reason={reason} " +
-                    $"cachedLocalScale={FormatTraceVector(_rightArmPresentationCachedLocalScale)} " +
-                    $"appliedLocalScale={FormatTraceVector(_rightArmPresentationShoulder.localScale)}.");
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][RightArmHide] immediate Begin hide failed: {ex.Message}");
-            }
-        }
-
-        private void ApplyHeadPresentationHideAfterManualIk()
-        {
-            if (!_isLocal || !_interactionsApiMode ||
-                !_headPresentationScaleCaptured || _headPresentationBone == null)
-            {
-                return;
-            }
-
-            bool shouldHide =
-                Y4NGZPlayerAnimationBridge.HideLocalPlayerHeadDuringApiSession &&
-                (_active || _windingDown);
-            if (shouldHide)
-            {
-                try
-                {
-                    _headPresentationBone.localScale =
-                        Vector3.one * PresentationHiddenScale;
-                    if (!_headPresentationHidden)
-                    {
-                        _headPresentationHidden = true;
-                        SurveillanceBootstrap.Log?.LogInfo(
-                            $"[LethalCCTV][HeadHide] frame={Time.frameCount} reason=api-session " +
-                            $"cachedLocalScale={FormatTraceVector(_headPresentationCachedLocalScale)} " +
-                            $"appliedLocalScale={FormatTraceVector(_headPresentationBone.localScale)}.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SurveillanceBootstrap.Log?.LogWarning(
-                        $"[LethalCCTV][HeadHide] frame reassert failed: {ex.Message}");
-                }
-                return;
-            }
-
-            if (_headPresentationHidden)
-                RestoreHeadPresentationScale("config-disabled");
-        }
-
-        private void ApplyHeadPresentationHideImmediately(string reason)
-        {
-            if (!_isLocal || !_interactionsApiMode ||
-                !Y4NGZPlayerAnimationBridge.HideLocalPlayerHeadDuringApiSession ||
-                !_headPresentationScaleCaptured || _headPresentationBone == null)
-            {
-                return;
-            }
-
-            try
-            {
-                _headPresentationBone.localScale =
-                    Vector3.one * PresentationHiddenScale;
-                _headPresentationHidden = true;
-                SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV][HeadHide] frame={Time.frameCount} reason={reason} " +
-                    $"cachedLocalScale={FormatTraceVector(_headPresentationCachedLocalScale)} " +
-                    $"appliedLocalScale={FormatTraceVector(_headPresentationBone.localScale)}.");
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][HeadHide] immediate hide failed reason={reason}: {ex.Message}");
-            }
-        }
-
-        private void RestoreHeadPresentationScale(string reason)
-        {
-            if (!_headPresentationScaleCaptured || _headPresentationBone == null)
-                return;
-
-            bool wasHidden = _headPresentationHidden;
-            try
-            {
-                _headPresentationBone.localScale = _headPresentationCachedLocalScale;
-                if (wasHidden)
-                {
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        $"[LethalCCTV][HeadHide] frame={Time.frameCount} reason={reason} " +
-                        $"cachedLocalScale={FormatTraceVector(_headPresentationCachedLocalScale)} " +
-                        $"appliedLocalScale={FormatTraceVector(_headPresentationBone.localScale)}.");
-                }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][HeadHide] exact scale restore failed reason={reason}: {ex.Message}");
-            }
-            finally
-            {
-                _headPresentationHidden = false;
-            }
-        }
-
-        private void ClearHeadPresentationState()
-        {
-            _headPresentationBone = null;
-            _headPresentationCachedLocalScale = Vector3.one;
-            _headPresentationScaleCaptured = false;
-            _headPresentationHidden = false;
+            _rightArmPresentationShoulder.localScale =
+                Vector3.one * PresentationHiddenScale;
+            _rightArmPresentationHidden = true;
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][RightArmHide] frame={Time.frameCount} reason={reason} " +
+                $"cachedLocalScale={FormatTraceVector(_rightArmPresentationCachedLocalScale)} " +
+                $"appliedLocalScale={FormatTraceVector(_rightArmPresentationShoulder.localScale)}.");
         }
 
         private void RestoreRightArmPresentationScale(string reason)
@@ -1029,27 +640,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             bool wasHidden = _rightArmPresentationHidden;
-            try
+            _rightArmPresentationShoulder.localScale =
+                _rightArmPresentationCachedLocalScale;
+            if (wasHidden)
             {
-                _rightArmPresentationShoulder.localScale =
-                    _rightArmPresentationCachedLocalScale;
-                if (wasHidden)
-                {
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        $"[LethalCCTV][RightArmHide] frame={Time.frameCount} reason={reason} " +
-                        $"cachedLocalScale={FormatTraceVector(_rightArmPresentationCachedLocalScale)} " +
-                        $"appliedLocalScale={FormatTraceVector(_rightArmPresentationShoulder.localScale)}.");
-                }
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][RightArmHide] frame={Time.frameCount} reason={reason} " +
+                    $"cachedLocalScale={FormatTraceVector(_rightArmPresentationCachedLocalScale)} " +
+                    $"appliedLocalScale={FormatTraceVector(_rightArmPresentationShoulder.localScale)}.");
             }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][RightArmHide] exact scale restore failed reason={reason}: {ex.Message}");
-            }
-            finally
-            {
-                _rightArmPresentationHidden = false;
-            }
+
+            _rightArmPresentationHidden = false;
         }
 
         private void SolveManualArmIk(ManualArmIkChain chain)
@@ -1237,24 +838,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (!_isLocal || (!_active && !_windingDown) ||
                 (_interactionsApiMode && _interactionsApiUsesDedicatedViewmodel)) return;
+            // One writer per frame. The pin and manual IK below are this
+            // session's only local arms writes; vanilla owns them after handback.
+            if (!LocalSessionMayWriteArms()) return;
+            long handStepT = System.Diagnostics.Stopwatch.GetTimestamp();
             ApplyInteractionsApiArmsRootStationPin();
-            if (Y4NGZPlayerAnimationBridge.IsFirstPersonHandEditModeActive)
-            {
-                ApplyFirstPersonLeftHandTuning(allowInteractionsApi: true);
-                ApplyFirstPersonRightHandTuning(allowInteractionsApi: true);
-            }
+            handStepT = RecordHandsAfterCameraStep("HandsAfterCamera.Local.Pin", handStepT);
+            // IKCapture, IKSolve and the first-solve log are timed inside this call.
             ApplyManualFirstPersonArmIk();
+            handStepT = System.Diagnostics.Stopwatch.GetTimestamp();
             LogApiLeverContactPostSolveSample();
+            handStepT = RecordHandsAfterCameraStep("HandsAfterCamera.Local.FirstSolveTrace", handStepT);
             ApplyRightArmPresentationHideAfterManualIk();
-            ApplyHeadPresentationHideAfterManualIk();
+            handStepT = RecordHandsAfterCameraStep("HandsAfterCamera.Local.PresentationHide", handStepT);
             if (Player != null)
                 MonitorFocus.LogPendingViewFraming(Player.gameplayCamera, _manualLeftArmIk?.Root, _manualRightArmIk?.Root);
+            RecordHandsAfterCameraStep("HandsAfterCamera.Local.FirstSolveTrace", handStepT);
         }
 
         internal void PrepareFirstPersonHandsForRender(Camera camera)
         {
             if (!_isLocal || Player == null || camera != Player.gameplayCamera ||
-                (!_active && !_windingDown) || (!_controllerApplied && !_interactionsApiMode) ||
+                (!_active && !_windingDown) || !_interactionsApiMode ||
                 (_interactionsApiMode && _interactionsApiUsesDedicatedViewmodel)) return;
             // Interactions/RigBuilder and vanilla lever animation may evaluate
             // after our LateUpdate. Reassert the current absolute pose at the

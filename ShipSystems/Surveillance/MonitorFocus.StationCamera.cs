@@ -47,9 +47,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!snapshot.Valid)
                     throw new InvalidOperationException("station pose snapshot unavailable");
 
-                bool apiModeConfigured = Y4NGZPlayerAnimationBridge.UseInteractionsApiOperatorSession;
-                bool floorRootRequested = apiModeConfigured &&
-                    Y4NGZPlayerAnimationBridge.UseApiOperatorRootAtFloorLevel;
+                bool floorRootRequested = Y4NGZPlayerAnimationBridge.UseApiOperatorRootAtFloorLevel;
                 Transform floorAnchor = CCTVOperatorStation.PlayerRootAnchor;
                 bool useFloorRoot = floorRootRequested && floorAnchor != null &&
                     !ReferenceEquals(floorAnchor, pose);
@@ -69,7 +67,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Quaternion targetRotation = useFloorRoot
                     ? Quaternion.Euler(0f, pose.eulerAngles.y, 0f)
                     : pose.rotation;
-                Vector3 preRootWorldPosition = player.transform.position;
+                // The pre-snap root read only feeds the timing-gated [ApiPose] root-snap line.
+                bool poseTimingEnabled = SurveillanceBootstrap.PerformanceTimingEnabled;
+                Vector3 preRootWorldPosition = poseTimingEnabled ? player.transform.position : default;
 
                 _stationPlayerPosePlayer = player;
                 _stationPlayerPoseTargetPosition = targetPosition;
@@ -77,7 +77,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _stationPlayerPoseTargetAnchorKind = useFloorRoot
                     ? "player-root-grounded-y+operator-pose-yaw"
                     : "operator-pose";
-                _stationPlayerPoseApiModeConfigured = apiModeConfigured;
                 _stationPlayerPoseUsesApiFloorRoot = useFloorRoot;
                 _stationPlayerPoseFloorDeltaWorldY = 0f;
                 _stationPlayerPoseNextRootTelemetryAt = float.PositiveInfinity;
@@ -102,21 +101,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 ApplyStationPlayerPoseLock();
 
-                if (_stationPlayerPoseLockActive && apiModeConfigured)
+                if (_stationPlayerPoseLockActive)
                 {
                     Vector3 postRootWorldPosition = player.transform.position;
                     _stationPlayerPoseFloorDeltaWorldY = useFloorRoot
                         ? pose.position.y - postRootWorldPosition.y
                         : 0f;
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        "[LethalCCTV][ApiPose] root-snap " +
-                        $"anchor={_stationPlayerPoseTargetAnchorKind} " +
-                        $"preRootWorld={FormatDebugVector(preRootWorldPosition)} " +
-                        $"postRootWorld={FormatDebugVector(postRootWorldPosition)} " +
-                        $"delta={FormatDebugVector(postRootWorldPosition - preRootWorldPosition)} " +
-                        $"poseAnchorWorldY={pose.position.y:F3} " +
-                        $"floorDeltaWorldY={_stationPlayerPoseFloorDeltaWorldY:F3} " +
-                        $"targetYaw={targetRotation.eulerAngles.y:F1}.");
+                    if (poseTimingEnabled)
+                    {
+                        SurveillanceBootstrap.Log?.LogInfo(
+                            "[LethalCCTV][ApiPose] root-snap " +
+                            $"anchor={_stationPlayerPoseTargetAnchorKind} " +
+                            $"preRootWorld={FormatDebugVector(preRootWorldPosition)} " +
+                            $"postRootWorld={FormatDebugVector(postRootWorldPosition)} " +
+                            $"delta={FormatDebugVector(postRootWorldPosition - preRootWorldPosition)} " +
+                            $"poseAnchorWorldY={pose.position.y:F3} " +
+                            $"floorDeltaWorldY={_stationPlayerPoseFloorDeltaWorldY:F3} " +
+                            $"targetYaw={targetRotation.eulerAngles.y:F1}.");
+                    }
                     _stationPlayerPoseNextRootTelemetryAt =
                         Time.unscaledTime + API_ROOT_WORLD_TELEMETRY_INTERVAL_SECONDS;
                 }
@@ -199,17 +201,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     player.Crouch(false);
                 player.ResetFallGravity();
 
-                if (_stationPlayerPoseApiModeConfigured &&
-                    Time.unscaledTime >= _stationPlayerPoseNextRootTelemetryAt)
+                if (Time.unscaledTime >= _stationPlayerPoseNextRootTelemetryAt)
                 {
                     _stationPlayerPoseNextRootTelemetryAt =
                         Time.unscaledTime + API_ROOT_WORLD_TELEMETRY_INTERVAL_SECONDS;
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        "[LethalCCTV][ApiPose] root-world " +
-                        $"anchor={_stationPlayerPoseTargetAnchorKind} " +
-                        $"world={FormatDebugVector(player.transform.position)} " +
-                        $"target={FormatDebugVector(_stationPlayerPoseTargetPosition)} " +
-                        $"residual={Vector3.Distance(player.transform.position, _stationPlayerPoseTargetPosition):F4}m.");
+                    if (SurveillanceBootstrap.PerformanceTimingEnabled)
+                    {
+                        SurveillanceBootstrap.Log?.LogInfo(
+                            "[LethalCCTV][ApiPose] root-world " +
+                            $"anchor={_stationPlayerPoseTargetAnchorKind} " +
+                            $"world={FormatDebugVector(player.transform.position)} " +
+                            $"target={FormatDebugVector(_stationPlayerPoseTargetPosition)} " +
+                            $"residual={Vector3.Distance(player.transform.position, _stationPlayerPoseTargetPosition):F4}m.");
+                    }
                 }
             }
             catch (Exception ex)
@@ -296,7 +300,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationPlayerPoseTargetPosition = Vector3.zero;
             _stationPlayerPoseTargetRotation = Quaternion.identity;
             _stationPlayerPoseTargetAnchorKind = null;
-            _stationPlayerPoseApiModeConfigured = false;
             _stationPlayerPoseUsesApiFloorRoot = false;
             _stationPlayerPoseFloorDeltaWorldY = 0f;
             _stationPlayerPoseNextRootTelemetryAt = 0f;
@@ -483,80 +486,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _focusRenderBudgetSavedFarClip = 0f;
         }
 
-        // Radar-viewpoint editor diagnostic. Two runs showed the anchor rotating
-        // (proved by [ViewEdit] rotation input) while the operator saw no camera
-        // movement, which means the anchor-to-camera link is broken somewhere
-        // between the gates below. This records which branch actually ran and
-        // whether our write survived to the next frame, so one run settles it.
-        // Only ever active while the radar placement editor is open.
-        private static float _radarEditDiagNextLogAt;
-        private static string _radarEditDiagBranch = "<none>";
-        private static bool _radarEditDiagWrotePreviousFrame;
-        private static Quaternion _radarEditDiagLastWrittenRotation = Quaternion.identity;
-        private static bool _radarEditDiagHavePreviousSample;
-        private static float _radarEditDiagPreviousAnchorYaw;
-        private static float _radarEditDiagPreviousCamYaw;
-
-        private static void LogRadarEditCameraDiagnostic()
-        {
-            if (Time.unscaledTime < _radarEditDiagNextLogAt)
-                return;
-            _radarEditDiagNextLogAt = Time.unscaledTime + 0.5f;
-
-            Transform radarAnchor = CCTVOperatorStation.RadarViewAnchor;
-            bool haveCamera = _physicalFocusCameraTransform != null;
-            // Read BEFORE this frame's camera write, so a non-zero drift means an
-            // owner outside our LateUpdate step moved the camera since we wrote it.
-            string drift = _radarEditDiagWrotePreviousFrame && haveCamera
-                ? $"{Quaternion.Angle(_radarEditDiagLastWrittenRotation, _physicalFocusCameraTransform.rotation):0.00}deg"
-                : "n/a";
-
-            // The editor's Nudge runs earlier in the same LateUpdate (bootstrap step
-            // "TickStation") than this read, so these two steps decide the whole
-            // question on their own: anchorYawStep is what survived the editor's write,
-            // camYawStep is what the rendered camera actually did with it.
-            float anchorYaw = radarAnchor != null ? GetPlanarYaw(radarAnchor.forward) : 0f;
-            float camYaw = haveCamera ? GetPlanarYaw(_physicalFocusCameraTransform.forward) : 0f;
-            string anchorYawStep = _radarEditDiagHavePreviousSample && radarAnchor != null
-                ? $"{Mathf.DeltaAngle(_radarEditDiagPreviousAnchorYaw, anchorYaw):0.00}deg"
-                : "n/a";
-            string camYawStep = _radarEditDiagHavePreviousSample && haveCamera
-                ? $"{Mathf.DeltaAngle(_radarEditDiagPreviousCamYaw, camYaw):0.00}deg"
-                : "n/a";
-            _radarEditDiagHavePreviousSample = true;
-            _radarEditDiagPreviousAnchorYaw = anchorYaw;
-            _radarEditDiagPreviousCamYaw = camYaw;
-
-            // camLocalEuler is the signature test for EnforceExitCameraLocalYawInvariant
-            // (and anything else honouring vanilla's "all yaw lives on the body"
-            // contract): local yaw/roll pinned at 0 with only pitch surviving is that
-            // invariant, and bodyYaw shows where the folded yaw went.
-            PlayerControllerB diagPlayer = GameNetworkManager.Instance != null
-                ? GameNetworkManager.Instance.localPlayerController
-                : null;
-
-            SurveillanceBootstrap.Log?.LogMessage(
-                "[LethalCCTV][RadarEditDiag] " +
-                $"branchLastFrame={_radarEditDiagBranch} " +
-                $"viewActive={_physicalFocusViewActive} haveCam={haveCamera} " +
-                $"animating={_focusViewAnimating} " +
-                $"tpPreview={_stationThirdPersonPreviewActive} " +
-                $"editRadar={CCTVOperatorStation.IsEditingDebugPlacement("radar")} " +
-                $"anchorEuler={(radarAnchor != null ? FormatDebugVector(radarAnchor.rotation.eulerAngles) : "<null>")} " +
-                $"camEuler={(haveCamera ? FormatDebugVector(_physicalFocusCameraTransform.rotation.eulerAngles) : "<null>")} " +
-                $"camLocalEuler={(haveCamera ? FormatDebugVector(_physicalFocusCameraTransform.localEulerAngles) : "<null>")} " +
-                $"bodyYaw={(diagPlayer != null ? diagPlayer.transform.eulerAngles.y.ToString("0.00") : "<null>")} " +
-                $"anchorYawStep={anchorYawStep} camYawStep={camYawStep} " +
-                $"camPos={(haveCamera ? FormatDebugVector(_physicalFocusCameraTransform.position) : "<null>")} " +
-                $"driftSinceOurWrite={drift}");
-        }
-
         private static void ApplyPhysicalFocusView()
         {
-            if (CCTVOperatorStation.IsEditingDebugPlacement("radar"))
-                LogRadarEditCameraDiagnostic();
-            else
-                _radarEditDiagHavePreviousSample = false;
             ApplyPhysicalFocusViewCore();
             // Runs after every scripted camera write this method performs
             // (enter path, waypoint, plain glide, steady-state hold, exit
@@ -567,18 +498,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ApplyPhysicalFocusViewCore()
         {
-            _radarEditDiagBranch = "entered";
-            _radarEditDiagWrotePreviousFrame = false;
-            if (!_physicalFocusViewActive) { _radarEditDiagBranch = "bail:viewInactive"; return; }
+            if (!_physicalFocusViewActive) return;
             if (_physicalFocusCamera == null || _physicalFocusCameraTransform == null)
-            {
-                _radarEditDiagBranch = "bail:noCamera";
                 return;
-            }
 
             if (_focusViewAnimating)
             {
-                _radarEditDiagBranch = "animating";
                 if (Time.unscaledTime < _focusViewAnimationDelayUntil)
                 {
                     _physicalFocusCameraTransform.SetPositionAndRotation(
@@ -636,12 +561,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         _exitHandbackAnimationCompletePoseCaptured = true;
                         _exitHandbackAnimationCompletePosition = _physicalFocusCameraTransform.position;
                         _exitHandbackAnimationCompleteRotation = _physicalFocusCameraTransform.rotation;
-                        SurveillanceBootstrap.Log?.LogInfo(
-                            $"[LethalCCTV][ExitSeam] exit anim complete: cam={FormatDebugVector(_physicalFocusCameraTransform.position)} " +
-                            $"yaw={GetPlanarYaw(_physicalFocusCameraTransform.forward):F1} " +
-                            $"pitch={GetSignedCameraPitchDegrees(_physicalFocusCameraTransform.rotation):F1} " +
-                            $"rotationDelta={Quaternion.Angle(_exitSeamReferenceRotation, _physicalFocusCameraTransform.rotation):F3}deg; " +
-                            "running cleanup.");
+                        if (_exitSeamDiagnosticArmed && SurveillanceBootstrap.PerformanceTimingEnabled)
+                        {
+                            SurveillanceBootstrap.Log?.LogInfo(
+                                $"[LethalCCTV][ExitSeam] exit anim complete: cam={FormatDebugVector(_physicalFocusCameraTransform.position)} " +
+                                $"yaw={GetPlanarYaw(_physicalFocusCameraTransform.forward):F1} " +
+                                $"pitch={GetSignedCameraPitchDegrees(_physicalFocusCameraTransform.rotation):F1} " +
+                                $"rotationDelta={Quaternion.Angle(_exitSeamReferenceRotation, _physicalFocusCameraTransform.rotation):F3}deg; " +
+                                "running cleanup.");
+                        }
                         CompleteExitFocusCleanup();
                     }
                     else
@@ -671,13 +599,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (_stationThirdPersonPreviewActive)
-            {
-                _radarEditDiagBranch = "thirdPersonPreview";
-                ApplyStationThirdPersonPreviewView(anchor);
-                return;
-            }
-
             ResolveStationFocusCameraPose(
                 anchor,
                 out Vector3 focusPosition,
@@ -686,54 +607,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVOperatorStation.EnsureRadarAnchorAimed();
             Transform radarAnchor = CCTVOperatorStation.RadarViewAnchor;
 
-            // Normal-view placement is also a live WYSIWYG camera editor.
-            // Short-circuit the glance blend and every fallback writer so the
-            // anchor being authored is exactly what the player sees.
-            if (CCTVOperatorStation.IsEditingDebugPlacement("focus"))
-            {
-                _physicalFocusCameraTransform.SetPositionAndRotation(
-                    focusPosition,
-                    focusRotation);
-                _physicalFocusCamera.fieldOfView = GetPreservedFocusFov();
-                ApplyStationViewpointThroughVanillaChannels(focusRotation);
-                _radarEditDiagBranch = "focusWysiwyg";
-                _radarEditDiagWrotePreviousFrame = true;
-                _radarEditDiagLastWrittenRotation = focusRotation;
-                return;
-            }
-
-            // Radar placement is a live camera editor. Auto-aim is suspended
-            // by CCTVOperatorStation while this mode is active, and the camera
-            // renders the edited anchor directly so every nudge is WYSIWYG.
-            if (CCTVOperatorStation.IsEditingDebugPlacement("radar") &&
-                radarAnchor != null)
-            {
-                ResolveStationFocusCameraPose(
-                    radarAnchor,
-                    out _,
-                    out Quaternion editRotation);
-                _physicalFocusCameraTransform.SetPositionAndRotation(
-                    focusPosition,
-                    editRotation);
-                _physicalFocusCamera.fieldOfView = GetPreservedFocusFov();
-                // The camera-transform write above only carries POSITION. Rotation
-                // has to go through the body/cameraUp channels or vanilla discards
-                // it before the frame renders — see the method comment.
-                ApplyStationViewpointThroughVanillaChannels(editRotation);
-                _radarEditDiagBranch = "radarWysiwyg";
-                _radarEditDiagWrotePreviousFrame = true;
-                _radarEditDiagLastWrittenRotation = editRotation;
-                return;
-            }
-
             bool forceFocusAnchor = Time.unscaledTime < _stationFocusAnchorForcedUntil;
             bool radarLookAllowed = !forceFocusAnchor && Time.unscaledTime >= _stationRadarLookSuppressedUntil;
             bool spaceHeld = !forceFocusAnchor && IsStationRadarLookHeld();
-            bool wantRadarLook = radarLookAllowed &&
-                spaceHeld &&
-                !_stationEditMenuOpen &&
-                !Y4NGZPlayerAnimationBridge.IsFirstPersonHandEditModeActive &&
-                !CCTVOperatorStation.IsDebugPlacementActive;
+            bool wantRadarLook = radarLookAllowed && spaceHeld;
             if (_radarLookEventState != wantRadarLook)
             {
                 _radarLookEventState = wantRadarLook;
@@ -759,19 +636,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 radarTargetRotation = ClampPresentationCameraPitch(radarTargetRotation);
             }
 
-            // Entry, normal control and radar glance share one pose authority.
-            // Releasing to the legacy body yaw/cameraUp at blend zero discarded
-            // the arrival angle and hid the controls below the screen.
+            // Entry, normal control and radar glance share one pose authority, so blend
+            // zero holds the arrival angle instead of releasing to the body yaw/cameraUp.
             Quaternion steadyRotation = BlendLevelStationView(focusRotation, radarTargetRotation, eased);
             _physicalFocusCameraTransform.SetPositionAndRotation(focusPosition, steadyRotation);
             _physicalFocusCamera.fieldOfView = GetPreservedFocusFov();
             ApplyStationViewpointThroughVanillaChannels(steadyRotation);
-            _radarEditDiagBranch = $"steadyGlance(blend={_stationRadarLookBlend:0.00})";
-            _radarEditDiagWrotePreviousFrame = true;
-            _radarEditDiagLastWrittenRotation = steadyRotation;
         }
 
-        // Save/restore for the viewpoint-edit override of the station pose channels.
+        // Save/restore for the station viewpoint override of the player's vertical clamps.
         private static bool _stationViewpointChannelOverrideActive;
         private static float _stationViewpointSavedMinVerticalClamp;
         private static float _stationViewpointSavedMaxVerticalClamp;
@@ -781,22 +654,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// channels the station camera model actually honours: <b>yaw on the player
         /// body root</b> and <b>pitch on the publicized <c>cameraUp</c></b>.
         ///
-        /// Writing <c>gameplayCamera.transform.rotation</c> does not work here and
-        /// never did. <see cref="ApplyStationPlayerPoseLock"/> holds
+        /// Writing <c>gameplayCamera.transform.rotation</c> does not work here.
+        /// <see cref="ApplyStationPlayerPoseLock"/> holds
         /// <c>inSpecialInteractAnimation = true</c>, which keeps vanilla's
         /// special-animation LateUpdate branch live; that branch rewrites the
         /// camera's local Euler from <c>cameraUp</c> every frame, and it runs after
-        /// this plugin's LateUpdate. Measured 2026-08-01 during a radar edit: the
-        /// anchor swung ±21 deg per sample while <c>camLocalEuler</c> stayed exactly
-        /// (0,0,0) and <c>camEuler</c> stayed pinned to the body yaw, with
-        /// ~100 deg of drift off our write every single frame. The position half of
-        /// the SetPositionAndRotation call does survive — the mod owns camera
-        /// position (that is what CCTVLocalCameraPositionStabilizer exists for),
-        /// which is why this looked like a partial failure rather than a total one.
+        /// this plugin's LateUpdate, so a direct write is overwritten every frame.
+        /// The position half of the SetPositionAndRotation call does survive — the mod
+        /// owns camera position (that is what CCTVLocalCameraPositionStabilizer exists for).
         ///
         /// Roll has no channel in this model — vanilla zeroes the camera's local Z
-        /// unconditionally — so an authored roll cannot be presented. The editor
-        /// still records it on the anchor; it simply will not render.
+        /// unconditionally — so an authored roll cannot be presented.
         /// </summary>
         private static void ApplyStationViewpointThroughVanillaChannels(Quaternion worldRotation)
         {
@@ -818,10 +686,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Body yaw is consumed by ApplyStationPlayerPoseLock, which runs earlier
             // in TickFrame (Tick.cs step order: pose lock, then ApplyPhysicalFocusView),
             // so the target alone would land the turn on the NEXT frame while the
-            // cameraUp pitch below lands on THIS one. That split the glance across two
-            // frames and left a residual yaw step after the ease had stopped. Apply the
-            // rotation directly as well so both halves render together; position is
-            // untouched, so this cannot fight the pose lock's placement.
+            // cameraUp pitch below lands on THIS one, splitting the glance across two
+            // frames. Apply the rotation directly as well so both halves render
+            // together; position is untouched, so this cannot fight the pose lock's
+            // placement.
             _stationPlayerPoseTargetRotation = Quaternion.Euler(0f, yaw, 0f);
             player.transform.rotation = _stationPlayerPoseTargetRotation;
 
@@ -845,37 +713,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             position = anchor != null ? anchor.position : Vector3.zero;
             rotation = anchor != null ? anchor.rotation : Quaternion.identity;
             bool sessionPose = _physicalFocusViewActive && anchor == CCTVOperatorStation.FocusViewAnchor && anchor != null;
-            bool editing = CCTVOperatorStation.IsEditingDebugPlacement("focus");
-            if (editing) _sessionFocusPoseValid = false;
-            if (sessionPose && _sessionFocusPoseValid && !editing)
+            if (sessionPose && _sessionFocusPoseValid)
             {
                 position = anchor.parent.TransformPoint(_sessionFocusLocalPosition);
                 rotation = anchor.parent.rotation * _sessionFocusLocalRotation;
                 return;
             }
-            // Saved station viewpoints are authored camera poses. Applying the
-            // general presentation clamp here made the editor's angle change
-            // while the rendered camera appeared stuck at the clamp boundary.
-            // Non-station fallback anchors retain the safety clamp.
+            // Station viewpoints are authored camera poses and skip the general
+            // presentation clamp. Non-station fallback anchors retain the safety clamp.
             bool exactStationView = anchor != null &&
                 CCTVOperatorStation.ShouldUseExactStationFocusPose(anchor);
             if (!exactStationView)
                 rotation = ClampPresentationCameraPitch(rotation);
             rotation = BlendLevelStationView(rotation, rotation, 1f);
-            if (sessionPose && !editing)
+            if (sessionPose)
             {
                 FitSessionMonitor(ref position, rotation);
                 _sessionFocusLocalPosition = anchor.parent.InverseTransformPoint(position);
                 _sessionFocusLocalRotation = Quaternion.Inverse(anchor.parent.rotation) * rotation;
                 _sessionFocusPoseValid = true;
             }
-        }
-
-        internal static void ApplyLegacyFocusPresentationOffset(ref Vector3 position, ref Quaternion rotation)
-        {
-            rotation *= Quaternion.Euler(-STATION_FOCUS_EYE_PITCH_UP_DEG, 0f, 0f);
-            position += FlattenToYaw(rotation) * Vector3.back * STATION_FOCUS_EYE_PULLBACK_M +
-                Vector3.up * STATION_FOCUS_EYE_RAISE_M;
         }
 
         // Evaluate once at entry using the actual screen face, preserving player FOV.
@@ -886,14 +743,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (camera == null || !CCTVOperatorStation.TryResolveMainMonitorScreenFrame(
                 out Vector3 center, out _, out Vector3 right, out Vector3 up,
                 out float halfWidth, out float halfHeight)) return;
+            float centerDistance = Vector3.Distance(center, eye);
+            if (!CctvMonitorFitPolicy.IsPlausibleScreenFrame(centerDistance, halfWidth, halfHeight))
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][MonitorFit] rejected screen frame center={FormatDebugVector(center)} " +
+                    $"distance={centerDistance:0.000} halfWidth={halfWidth:0.000} halfHeight={halfHeight:0.000} (#1418)");
+                return;
+            }
+
+            float fov = GetPreservedFocusFov();
+            float aspect = camera.aspect;
+            Vector3 before = eye;
             eye = CctvControlGeometry.FitMonitorEye(eye, rotation, center, right, up,
-                halfWidth, halfHeight, GetPreservedFocusFov(), camera.aspect);
+                halfWidth, halfHeight, fov, aspect);
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][MonitorFit] center={FormatDebugVector(center)} distance={centerDistance:0.000} " +
+                $"halfWidth={halfWidth:0.000} halfHeight={halfHeight:0.000} fov={fov:0.0} aspect={aspect:0.000} " +
+                $"pullback={Vector3.Distance(before, eye):0.000}");
         }
 
         /// <summary>
         /// The fitted session eye used by entry, operation and radar return.
-        /// Legacy saved placements retain their presentation offset before the
-        /// one-time fit; new placements use their authored eye directly.
         /// </summary>
         internal static bool TryGetStationFocusPresentationEye(out Vector3 position, out Quaternion rotation)
         {
@@ -906,78 +777,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             ResolveStationFocusCameraPose(anchor, out position, out rotation);
             return true;
-        }
-
-        private static void ApplyStationThirdPersonPreviewView(Transform fallbackAnchor)
-        {
-            Transform pose = CCTVOperatorStation.OperatorPoseAnchor;
-            Transform basis = pose != null ? pose : fallbackAnchor;
-            if (basis == null || _physicalFocusCameraTransform == null || _physicalFocusCamera == null)
-                return;
-
-            Renderer previewRenderer = ForceLocalPlayerThirdPersonPreviewRenderers(_focusedPlayer);
-            bool framedRendererBounds = TryGetPreviewRendererBounds(previewRenderer, out Bounds bounds);
-            Vector3 target = framedRendererBounds
-                ? bounds.center
-                : basis.position + Vector3.up * STATION_THIRD_PERSON_PREVIEW_TARGET_HEIGHT;
-            float span = framedRendererBounds
-                ? Mathf.Max(bounds.size.x, Mathf.Max(bounds.size.y, bounds.size.z))
-                : 0.9f;
-            float distance = framedRendererBounds
-                ? Mathf.Clamp(span * 1.45f + 0.55f, 1.05f, 2.45f)
-                : STATION_THIRD_PERSON_PREVIEW_DISTANCE;
-            float sideOffset = framedRendererBounds
-                ? Mathf.Clamp(span * 0.48f, 0.45f, 0.95f)
-                : STATION_THIRD_PERSON_PREVIEW_SIDE_OFFSET;
-            float heightOffset = framedRendererBounds
-                ? Mathf.Clamp(bounds.size.y * 0.18f + 0.16f, 0.24f, 0.62f)
-                : STATION_THIRD_PERSON_PREVIEW_HEIGHT_OFFSET;
-
-            Vector3 forward = basis.forward.sqrMagnitude > 0.0001f ? basis.forward.normalized : Vector3.forward;
-            Vector3 right = basis.right.sqrMagnitude > 0.0001f ? basis.right.normalized : Vector3.right;
-            Vector3 baseOffset =
-                -forward * distance +
-                right * sideOffset +
-                Vector3.up * heightOffset;
-            Vector3 cameraPosition = target + ApplyStationThirdPersonOrbit(baseOffset);
-
-            Quaternion cameraRotation = Quaternion.LookRotation((target - cameraPosition).normalized, Vector3.up);
-            _physicalFocusCameraTransform.SetPositionAndRotation(cameraPosition, cameraRotation);
-            _physicalFocusCamera.fieldOfView = Mathf.Clamp(GetPreservedFocusFov() + 8f, 40f, 78f);
-            LogStationThirdPersonPreviewFraming(previewRenderer, framedRendererBounds, bounds, target, cameraPosition);
-        }
-
-        internal static void ApplyStationThirdPersonOrbitDelta(Vector2 lookDeltaDeg)
-        {
-            _stationThirdPersonOrbitYawDeg = Mathf.Clamp(
-                _stationThirdPersonOrbitYawDeg + lookDeltaDeg.x,
-                STATION_THIRD_PERSON_ORBIT_YAW_MIN,
-                STATION_THIRD_PERSON_ORBIT_YAW_MAX);
-            _stationThirdPersonOrbitPitchDeg = Mathf.Clamp(
-                _stationThirdPersonOrbitPitchDeg - lookDeltaDeg.y,
-                STATION_THIRD_PERSON_ORBIT_PITCH_MIN,
-                STATION_THIRD_PERSON_ORBIT_PITCH_MAX);
-            _previewCameraFramingLogged = false;
-        }
-
-        private static Vector3 ApplyStationThirdPersonOrbit(Vector3 baseOffset)
-        {
-            if (baseOffset.sqrMagnitude < 0.0001f)
-                baseOffset = Vector3.back;
-
-            Vector3 yawed = Quaternion.AngleAxis(_stationThirdPersonOrbitYawDeg, Vector3.up) * baseOffset;
-            Vector3 pitchAxis = Vector3.Cross(Vector3.up, -yawed.normalized);
-            if (pitchAxis.sqrMagnitude < 0.0001f)
-                pitchAxis = Vector3.right;
-            return Quaternion.AngleAxis(_stationThirdPersonOrbitPitchDeg, pitchAxis.normalized) * yawed;
-        }
-
-        private static void ResetStationThirdPersonOrbit()
-        {
-            _stationThirdPersonOrbitYawDeg = 0f;
-            _stationThirdPersonOrbitPitchDeg = 0f;
-            _previewCameraFramingLogged = false;
-            _stationGlobalThirdPersonFramingLogged = false;
         }
 
         private static void StartFocusViewAnimation(
@@ -1056,13 +855,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _exitHandbackAnimationCompletePoseCaptured = false;
             _exitHandbackAnimationCompletePosition = Vector3.zero;
             _exitHandbackAnimationCompleteRotation = Quaternion.identity;
-            _exitSeamReferenceRotation = startRotation;
-            _exitSeamStartedAt = Time.unscaledTime;
-            _exitSeamLogUntil = Time.unscaledTime +
-                STATION_FOCUS_EXIT_HAND_RELEASE_DELAY +
-                STATION_FOCUS_EXIT_SECONDS +
-                1.6f;
-            _exitSeamNextLogAt = 0f;
+            // The exit-seam pose sampling is a Performance Timing Logging diagnostic;
+            // with it off it is not armed, so TickExitSeamSampling never samples.
+            bool exitSeamTiming = SurveillanceBootstrap.PerformanceTimingEnabled;
+            _exitSeamDiagnosticArmed = exitSeamTiming;
+            if (exitSeamTiming)
+            {
+                _exitSeamReferenceRotation = startRotation;
+                _exitSeamStartedAt = Time.unscaledTime;
+                _exitSeamLogUntil = Time.unscaledTime +
+                    STATION_FOCUS_EXIT_HAND_RELEASE_DELAY +
+                    STATION_FOCUS_EXIT_SECONDS +
+                    1.6f;
+                _exitSeamNextLogAt = 0f;
+            }
 
             StartFocusViewAnimation(
                 startPosition,
@@ -1074,17 +880,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 STATION_FOCUS_EXIT_SECONDS,
                 exiting: true,
                 delaySeconds: STATION_FOCUS_EXIT_HAND_RELEASE_DELAY);
-            SurveillanceBootstrap.Log?.LogInfo(
-                $"[LethalCCTV][ExitSeam] exit anim begin: start={FormatDebugVector(startPosition)} " +
-                $"rotStart={FormatDebugVector(startRotation.eulerAngles)} " +
-                $"rotTarget={FormatDebugVector(handbackRotation.eulerAngles)} " +
-                $"-> handbackTarget={FormatDebugVector(stationTargetPosition)} " +
-                $"rotationDelta={Quaternion.Angle(startRotation, handbackRotation):F3}deg " +
-                $"(savedWorld={FormatDebugVector(_stationPlayerPoseSavedPosition)}, " +
-                $"savedBodyYaw={_stationPlayerPoseSavedRotation.eulerAngles.y:F1}, " +
-                $"handbackBodyYaw={handbackBodyRotation.eulerAngles.y:F1}, " +
-                $"cameraUp={_stationPlayerPoseHandbackCameraPitch:F1}, " +
-                $"cameraPlayerLocal={FormatDebugVector(_stationPlayerCameraPlayerLocalPosition)}).");
+            if (exitSeamTiming)
+            {
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][ExitSeam] exit anim begin: start={FormatDebugVector(startPosition)} " +
+                    $"rotStart={FormatDebugVector(startRotation.eulerAngles)} " +
+                    $"rotTarget={FormatDebugVector(handbackRotation.eulerAngles)} " +
+                    $"-> handbackTarget={FormatDebugVector(stationTargetPosition)} " +
+                    $"rotationDelta={Quaternion.Angle(startRotation, handbackRotation):F3}deg " +
+                    $"(savedWorld={FormatDebugVector(_stationPlayerPoseSavedPosition)}, " +
+                    $"savedBodyYaw={_stationPlayerPoseSavedRotation.eulerAngles.y:F1}, " +
+                    $"handbackBodyYaw={handbackBodyRotation.eulerAngles.y:F1}, " +
+                    $"cameraUp={_stationPlayerPoseHandbackCameraPitch:F1}, " +
+                    $"cameraPlayerLocal={FormatDebugVector(_stationPlayerCameraPlayerLocalPosition)}).");
+            }
             return true;
         }
 
@@ -1116,41 +925,46 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (handbackPlayer != null)
                     handbackPlayer.cameraUp = handbackCameraPitch;
                 // Establish the invariant once at the initial pose restore;
-                // the deferred vanilla rig rebuild reasserts it after Build
-                // plus Animator.Update(0f), then once more next frame.
+                // the Interactions session teardown reasserts it, then once
+                // more next frame.
                 EnforceExitCameraLocalYawInvariant(
                     handbackPlayer,
                     "focus-view-restored");
                 _physicalFocusCamera.fieldOfView = _priorFocusCameraFov;
-                string handbackDelta = "<anim-complete-not-captured>";
-                string positionDeltaTrace = "<anim-complete-not-captured>";
-                string rotationDeltaTrace = "<anim-complete-not-captured>";
-                if (_exitHandbackAnimationCompletePoseCaptured)
+                // The post-restore seam deltas and line are Performance Timing Logging
+                // diagnostics; with it off nothing is measured, formatted or armed.
+                if (_exitSeamDiagnosticArmed && SurveillanceBootstrap.PerformanceTimingEnabled)
                 {
-                    float positionDelta = Vector3.Distance(
-                        _exitHandbackAnimationCompletePosition,
-                        _physicalFocusCameraTransform.position);
-                    float rotationDelta = Quaternion.Angle(
-                        _exitHandbackAnimationCompleteRotation,
-                        _physicalFocusCameraTransform.rotation);
-                    handbackDelta = $"{positionDelta:F4}m/{rotationDelta:F3}deg";
-                    positionDeltaTrace = $"{positionDelta:F4}m";
-                    rotationDeltaTrace = $"{rotationDelta:F3}deg";
+                    string handbackDelta = "<anim-complete-not-captured>";
+                    string positionDeltaTrace = "<anim-complete-not-captured>";
+                    string rotationDeltaTrace = "<anim-complete-not-captured>";
+                    if (_exitHandbackAnimationCompletePoseCaptured)
+                    {
+                        float positionDelta = Vector3.Distance(
+                            _exitHandbackAnimationCompletePosition,
+                            _physicalFocusCameraTransform.position);
+                        float rotationDelta = Quaternion.Angle(
+                            _exitHandbackAnimationCompleteRotation,
+                            _physicalFocusCameraTransform.rotation);
+                        handbackDelta = $"{positionDelta:F4}m/{rotationDelta:F3}deg";
+                        positionDeltaTrace = $"{positionDelta:F4}m";
+                        rotationDeltaTrace = $"{rotationDelta:F3}deg";
+                    }
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV][ExitSeam] post-restore: cam={FormatDebugVector(_physicalFocusCameraTransform.position)} " +
+                        $"yaw={GetPlanarYaw(_physicalFocusCameraTransform.forward):F1} " +
+                        $"pitch={GetSignedCameraPitchDegrees(_physicalFocusCameraTransform.rotation):F1} " +
+                        $"localRoll={_physicalFocusCameraTransform.localEulerAngles.z:F2} " +
+                        $"positionDelta={positionDeltaTrace} rotationDelta={rotationDeltaTrace} " +
+                        $"handbackDelta={handbackDelta} " +
+                        "(handback pose restored under restored root).");
+                    if (_exitSeamStartedAt <= 0f)
+                        _exitSeamStartedAt = Time.unscaledTime;
+                    _exitSeamLogUntil = Mathf.Max(
+                        _exitSeamLogUntil,
+                        Time.unscaledTime + 1.6f);
+                    _exitSeamNextLogAt = 0f;
                 }
-                SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV][ExitSeam] post-restore: cam={FormatDebugVector(_physicalFocusCameraTransform.position)} " +
-                    $"yaw={GetPlanarYaw(_physicalFocusCameraTransform.forward):F1} " +
-                    $"pitch={GetSignedCameraPitchDegrees(_physicalFocusCameraTransform.rotation):F1} " +
-                    $"localRoll={_physicalFocusCameraTransform.localEulerAngles.z:F2} " +
-                    $"positionDelta={positionDeltaTrace} rotationDelta={rotationDeltaTrace} " +
-                    $"handbackDelta={handbackDelta} " +
-                    "(handback pose restored under restored root).");
-                if (_exitSeamStartedAt <= 0f)
-                    _exitSeamStartedAt = Time.unscaledTime;
-                _exitSeamLogUntil = Mathf.Max(
-                    _exitSeamLogUntil,
-                    Time.unscaledTime + 1.6f);
-                _exitSeamNextLogAt = 0f;
             }
             RestoreStationFocusRenderBudget();
 

@@ -1,15 +1,17 @@
 using System;
 using System.Collections.Generic;
 using GameNetcodeStuff;
-using LethalNetworkAPI;
+using Unity.Netcode;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
+using Y4NGZCompany.Experience.UITheme;
+using Y4NGZCompany.Facility.Cameras;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    [Serializable]
     public sealed class CCTVMarkerMessage
     {
         public int Id;
@@ -20,21 +22,43 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public string Label;
         public float Lifetime;
         public int CameraIndex;
+
+        internal static void Write(FastBufferWriter writer, CCTVMarkerMessage message)
+        {
+            writer.WriteValueSafe(message.Id);
+            writer.WriteValueSafe(message.Kind);
+            writer.WriteValueSafe(message.Position);
+            writer.WriteValueSafe(message.Radius);
+            writer.WriteValueSafe(message.ColorKind);
+            CctvMessageChannel.WriteString(writer, message.Label);
+            writer.WriteValueSafe(message.Lifetime);
+            writer.WriteValueSafe(message.CameraIndex);
+        }
+
+        internal static CCTVMarkerMessage Read(FastBufferReader reader)
+        {
+            var message = new CCTVMarkerMessage();
+            reader.ReadValueSafe(out message.Id);
+            reader.ReadValueSafe(out message.Kind);
+            reader.ReadValueSafe(out message.Position);
+            reader.ReadValueSafe(out message.Radius);
+            reader.ReadValueSafe(out message.ColorKind);
+            message.Label = CctvMessageChannel.ReadString(reader);
+            reader.ReadValueSafe(out message.Lifetime);
+            reader.ReadValueSafe(out message.CameraIndex);
+            return message;
+        }
     }
 
     internal static class CCTVMarkerManager
     {
         private const float DEFAULT_SCAN_LIFETIME = 8.0f;
-        private const float DEFAULT_PING_LIFETIME = 10.0f;
         private const float MAX_SCREEN_SIZE = 128f;
         private const float MIN_SCREEN_SIZE = 26f;
 
-        private static readonly Color MARKER_GREEN = new Color(0.10f, 1f, 0.35f, 1f);
-        private static readonly Color MARKER_RED = new Color(1f, 0.12f, 0.12f, 1f);
-
         private static GameObject _root;
         private static Canvas _canvas;
-        private static LNetworkMessage<CCTVMarkerMessage> _message;
+        private static CctvMessageChannel<CCTVMarkerMessage> _message;
         private static readonly List<MarkerVisual> _markers = new List<MarkerVisual>(32);
         private static readonly HashSet<int> _seenIds = new HashSet<int>();
         private static int _nextMarkerId;
@@ -45,6 +69,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             public int Id;
             public int Kind;
+            public int ColorKind;
             public Vector3 Position;
             public float Radius;
             public float ExpiresAt;
@@ -56,6 +81,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             public Image Left;
             public Image Right;
             public Image Dot;
+            public HudSurfaceSlot ThemeSlot;
             public TextMeshProUGUI Text;
         }
 
@@ -83,8 +109,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             scaler.referenceResolution = new Vector2(1920f, 1080f);
             scaler.matchWidthOrHeight = 0.5f;
 
-            _message = LNetworkMessage<CCTVMarkerMessage>.Connect(
+            _message = new CctvMessageChannel<CCTVMarkerMessage>(
                 "cctv_marker_v1",
+                CCTVMarkerMessage.Write,
+                CCTVMarkerMessage.Read,
                 onServerReceived: OnServerReceived,
                 onClientReceived: OnClientReceived);
         }
@@ -93,7 +121,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             CctvSquadPing.Shutdown();
             ClearAll();
-            _message?.ClearSubscriptions();
+            _message?.Shutdown();
             _message = null;
 
             if (_root != null)
@@ -109,28 +137,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CctvSquadPing.Clear();
             for (int i = 0; i < _markers.Count; i++)
             {
-                if (_markers[i]?.Root != null)
-                {
-                    UnityEngine.Object.Destroy(_markers[i].Root.gameObject);
-                }
+                DestroyMarker(_markers[i]);
             }
             _markers.Clear();
             _seenIds.Clear();
-        }
-
-        internal static void PublishPing(Vector3 position, int cameraIndex)
-        {
-            Publish(new CCTVMarkerMessage
-            {
-                Id = NextId(),
-                Kind = 1,
-                Position = position,
-                Radius = 0.55f,
-                ColorKind = 0,
-                Label = "CCTV PING",
-                Lifetime = DEFAULT_PING_LIFETIME,
-                CameraIndex = cameraIndex,
-            });
         }
 
         internal static void PublishContextMarker(Vector3 position, float radius, string label, int colorKind, int cameraIndex)
@@ -160,11 +170,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 MarkerVisual marker = _markers[i];
                 if (marker == null || Time.unscaledTime >= marker.ExpiresAt)
                 {
-                    if (marker?.Root != null) UnityEngine.Object.Destroy(marker.Root.gameObject);
+                    DestroyMarker(marker);
                     _markers.RemoveAt(i);
                     continue;
                 }
 
+                marker.ThemeSlot.SyncIfChanged();
                 UpdateMarker(marker, camera, hideForOperator);
             }
         }
@@ -253,11 +264,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             rect.pivot = new Vector2(0.5f, 0.5f);
             rect.sizeDelta = new Vector2(64f, 64f);
 
-            Color color = data.ColorKind == 1 ? MARKER_RED : MARKER_GREEN;
+            Color color = CctvHudSkinState.Colors.Marker(data.ColorKind);
+            color.a = 1f;
             var marker = new MarkerVisual
             {
                 Id = data.Id,
                 Kind = data.Kind,
+                ColorKind = data.ColorKind,
                 Position = data.Position,
                 Radius = Mathf.Clamp(data.Radius, 0.25f, 4f),
                 ExpiresAt = Time.unscaledTime + Mathf.Clamp(data.Lifetime, 1f, 15f),
@@ -272,7 +285,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             marker.Right = CreateLine(rect, "Right", color);
             marker.Dot = CreateLine(rect, "Dot", color);
             marker.Text = CreateText(rect, "Label", marker.Label, color);
+            marker.ThemeSlot = new HudSurfaceSlot(HudSurface.CctvMarker);
+            marker.ThemeSlot.Bind(rect);
             return marker;
+        }
+
+        // Unbind before destroying: the slot compares the root by reference and must restore the view first.
+        private static void DestroyMarker(MarkerVisual marker)
+        {
+            if (marker == null) return;
+            marker.ThemeSlot?.Unbind();
+            if (marker.Root != null) UnityEngine.Object.Destroy(marker.Root.gameObject);
         }
 
         private static Image CreateLine(RectTransform parent, string name, Color color)

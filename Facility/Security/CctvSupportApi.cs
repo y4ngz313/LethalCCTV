@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 
+using Y4NGZCompany.Facility.Lockdown;
 using Y4NGZCompany.Facility.Mainframe;
 namespace Y4NGZCompany.Facility.Security
 {
@@ -23,15 +24,13 @@ namespace Y4NGZCompany.Facility.Security
             {
                 return Mathf.Max(0.01f, provider(player));
             }
-            catch
+            catch (System.Exception ex)
             {
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.SupportApi.detectionMultiplier"))
+                    Y4NGZCompany.Bootstrap.CctvModuleConfig.Log?.LogWarning(
+                        $"[MoonContracts.CctvSecurity] DetectionTimeMultiplierProvider threw: {ex.Message}; cameras detect at vanilla speed; check the companion mod that set it.");
                 return 1f;
             }
-        }
-
-        internal static float ResolveLocalDetectionTimeMultiplier()
-        {
-            return ResolveDetectionTimeMultiplier(StartOfRound.Instance?.localPlayerController);
         }
 
         public static bool IsMainframeHacked => CctvSupportState.IsMainframeHacked;
@@ -154,18 +153,17 @@ namespace Y4NGZCompany.Facility.Security
 
         /// <summary>
         /// Whether the facility lockdown gates are currently held down by any
-        /// holder (manual/scheduled lockdown drill, CCTV security alarm, or the
+        /// holder (lockdown drill, CCTV security alarm, or the
         /// Containment Breach contract).
         /// </summary>
         public static bool IsLockdownActive =>
-            CctvLockdownGateService.LockdownActive;
+            LockdownGates.Active;
 
         /// <summary>
-        /// Begins a facility lockdown drill for companion mods (Y4NGZUpgrades'
-        /// Field Operations tablet) — the same MainframeProtocolDirector manual
-        /// LockdownDrill event the ship mainframe OS "Lockdown" menu drives:
-        /// announcer tip, security light pulse, and the containment gates slam
-        /// shut. Host-only: returns false on clients or if the machinery throws.
+        /// Begins the MainframeProtocolDirector manual LockdownDrill event for
+        /// companion mods (Y4NGZUpgrades' Field Operations tablet): an announcer
+        /// tip, a security light pulse, and the containment gates slam shut.
+        /// Host-only: returns false on clients or if the machinery throws.
         /// </summary>
         public static bool TryBeginLockdown()
         {
@@ -215,11 +213,11 @@ namespace Y4NGZCompany.Facility.Security
             return GetStashCodeDebugReport();
         }
 
-        /// <summary>#716 G4. Delegates to the round-lifecycle reset so an external caller gets
-        /// the same eight-system reset the vanilla round boundaries run. It previously reset
-        /// only support state, the security director, the camera registry and the shutdown
-        /// sync, leaving the alarm system, spawned alarm fixtures, mainframe protocol state
-        /// and interior support state holding the previous round.</summary>
+        /// <summary>Delegates to the round-lifecycle reset so an external caller gets the same
+        /// reset the vanilla round boundaries run: support state, the security director, the
+        /// camera registry, the shutdown sync, the alarm system, spawned alarm fixtures,
+        /// mainframe protocol state and interior support state. It also ends Core's lockdown,
+        /// opening the gates even while a Containment Breach holds them.</summary>
         public static void ResetRound()
         {
             CctvRoundLifecyclePatches.ResetRound();

@@ -6,7 +6,7 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// Focus-ENTRY frame attribution (#291). Steady-state focused timing (the
+    /// Focus-ENTRY frame attribution. Steady-state focused timing (the
     /// LateUpdate slow-pass report) buries the one-off ~230ms entry frame; this
     /// probe times the entry tick step by step and emits ONE line per entry so
     /// the buckets sum to the measured TickFrame total.
@@ -113,9 +113,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 LogEntryPerfFrame(enteredThisFrame ? "entry" : "entry+1");
             }
-            catch
+            catch (System.Exception ex)
             {
                 // Instrumentation must never break the entry path.
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.EntryPerf.log", Y4NGZCore.Diagnostics.LogScope.Round))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Focus entry timing line failed; the entry still completes: {ex.Message}");
             }
         }
 
@@ -123,6 +125,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             double ticksToMs = 1000.0 / Stopwatch.Frequency;
             double totalMs = (_entryPerfLastMarkAt - _entryPerfFrameStartedAt) * ticksToMs;
+
+            // Warning only for a frame above 20 ms; Info only with Performance Timing
+            // Logging on; otherwise no line, so nothing is formatted.
+            CctvLogTier tier = CctvDiagnosticLogPolicy.FocusProbe(totalMs, SurveillanceBootstrap.PerformanceTimingEnabled);
+            if (tier == CctvLogTier.None)
+                return;
 
             _entryPerfBuilder.Length = 0;
             _entryPerfBuilder.Append("[LethalCCTV][EntryPerf] phase=").Append(phase)
@@ -153,9 +161,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _entryPerfBuilder.Append(" sub-floor-steps=").Append(belowFloorMs.ToString("F2"));
             }
 
-            // LogWarning, not LogInfo: the profiling profile's BepInEx.cfg drops
-            // Info, and this line is the whole point of the entry-frame probe.
-            SurveillanceBootstrap.Log?.LogWarning(_entryPerfBuilder.ToString());
+            SurveillanceBootstrap.LogAt(SurveillanceBootstrap.Log, tier, _entryPerfBuilder.ToString());
         }
     }
 }

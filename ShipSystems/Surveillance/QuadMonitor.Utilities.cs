@@ -57,7 +57,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static TMP_FontAsset ResolveTMPFontAsset()
         {
-            // Chain per Phase 1.5a SPEC Q5: TMP_Settings.defaultFontAsset → HUDManager
+            // The game's true distance-field 3270 first; the chain below is the fallback.
+            // Font only: world-space TextMeshPro draws with (a clone of) the font's own material.
+            if (CctvVanillaFont.TryGetSdf3270("quad-monitor", out TMP_FontAsset sdf))
+                return sdf;
+
+            // Chain: TMP_Settings.defaultFontAsset → HUDManager
             // controlTipLines[0].font → null (fall through to TextMesh).
             try
             {
@@ -71,21 +76,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log.LogWarning($"[LethalCCTV] TMP_Settings.defaultFontAsset read threw: {ex.Message}");
             }
 
-            try
+            var hud = HUDManager.Instance;
+            if (hud != null && hud.controlTipLines != null && hud.controlTipLines.Length > 0)
             {
-                var hud = HUDManager.Instance;
-                if (hud != null && hud.controlTipLines != null && hud.controlTipLines.Length > 0)
+                var line = hud.controlTipLines[0];
+                if (line != null && line.font != null)
                 {
-                    var line = hud.controlTipLines[0];
-                    if (line != null && line.font != null)
-                    {
-                        return line.font;
-                    }
+                    return line.font;
                 }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log.LogWarning($"[LethalCCTV] HUDManager.controlTipLines[0].font read threw: {ex.Message}");
             }
 
             return null;

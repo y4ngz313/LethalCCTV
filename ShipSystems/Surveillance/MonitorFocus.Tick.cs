@@ -29,7 +29,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         internal static void TickFrame()
         {
-            // #291: the focus-entry tick costs ~230ms. BeginEntryPerfFrame arms
+            // The focus-entry tick is expensive. BeginEntryPerfFrame arms
             // step bucketing only on frames that can complete an entry (and the
             // frame after); every other tick pays one bool test.
             bool entryPerfOwner = BeginEntryPerfFrame();
@@ -46,16 +46,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void TickFrameCore()
         {
+            long childStartedAt = CctvChildTiming.Start();
             CctvDeviceCommandLine.Tick();
+            childStartedAt = CctvChildTiming.Record("MonitorFocus.TickFrame.DeviceCommandLine", childStartedAt);
             TickEntryPoseSettle();
             EntryPerfMark("TickEntryPoseSettle.rest");
             if (_enterPerfLogPending && Time.frameCount > _enterPerfFrame)
             {
                 _enterPerfLogPending = false;
-                // unscaledDeltaTime on the frame after EnterFocus spans the enter
-                // frame's full engine cost (mod work + animator rebind + render).
-                SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV][EnterPerf] engine frame time spanning enter: {Time.unscaledDeltaTime * 1000f:F0}ms");
+                // The flag is only set while Performance Timing Logging was on at
+                // entry; re-check so a switch-off in between prints nothing.
+                if (SurveillanceBootstrap.PerformanceTimingEnabled)
+                {
+                    // unscaledDeltaTime on the frame after EnterFocus spans the enter
+                    // frame's full engine cost (mod work + animator rebind + render).
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV][EnterPerf] engine frame time spanning enter: {Time.unscaledDeltaTime * 1000f:F0}ms");
+                }
             }
             TickExitSeamSampling();
             TickExitCameraLocalYawInvariantReassert();
@@ -65,25 +72,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             EntryPerfMark("TickPendingStationFeedFlip");
             TickPendingLocalObstructorRestore();
             EntryPerfMark("TickPendingLocalObstructorRestore");
-            // #541 - read once per frame and gate at the tick sites, never inside
-            // the handlers: every one of them already carries the
-            // IsStationEditInputActive / _placementEditorOpen / _reviewMenuOpen
-            // guards that the rest of MonitorFocus.Input depends on.
-            bool operatorDebugTools = IsOperatorDebugToolsEnabled;
-            TickOperatorDebugToolsGate(operatorDebugTools);
-            if (operatorDebugTools)
-            {
-                TickStationThirdPersonDebugHotkey();
-                TickLocalFirstPersonOperatorAnimationHotkey();
-            }
+            TickRadarTargetSync();
+            childStartedAt = CctvChildTiming.Record("MonitorFocus.TickFrame.PreDebugAndGate", childStartedAt);
             if (!IsFocused)
             {
-                // Deliberately ungated: this is the restore path for the F4
-                // camera as well as its per-frame drive. Gating it while the
-                // debug view was active would leave the player's view hijacked
-                // with nothing left to hand it back.
-                TickStationGlobalThirdPersonDebugView();
                 TickFocusHudScanRearm();
+                childStartedAt = CctvChildTiming.Record("MonitorFocus.TickFrame.HudScanRearm", childStartedAt);
             }
             EntryPerfMark("debug-hotkeys");
             if (WasActiveThisFrame && Time.frameCount > _wasActiveSetFrame)
@@ -95,9 +89,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 EnforceFocusInputLock();
                 EntryPerfMark("EnforceFocusInputLock");
                 RunFocusPerfStep("ApplyStationPlayerPoseLock", ApplyStationPlayerPoseLock);
-                if (operatorDebugTools && !_stationEditMenuOpen)
-                    TickFirstPersonArmsOffsetHotkeys();
-                EntryPerfMark("TickFirstPersonArmsOffsetHotkeys");
                 RunFocusPerfStep("ReassertLocalPlayerObstructors", ReassertLocalPlayerObstructors);
                 RunFocusPerfStep("ApplyPhysicalFocusView", ApplyPhysicalFocusView);
                 // The vanilla arms-only mesh is a truncated first-person
@@ -115,63 +106,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     EntryPerfMark("exit-pending-render");
                     return;
                 }
-                bool stationHackingOpen = IsHackingOverlayOpen;
-                bool stationMainframeOpen = IsMainframeOverlayOpen;
-                if (operatorDebugTools)
-                    TickStationFocusAnchorHotkeys();
-                EntryPerfMark("TickStationFocusAnchorHotkeys");
-                if (operatorDebugTools && !stationHackingOpen && !stationMainframeOpen)
-                    TickPlacementEditorInput();
-                EntryPerfMark("TickPlacementEditorInput");
-                if (operatorDebugTools && !stationHackingOpen && !stationMainframeOpen && !_placementEditorOpen)
-                    TickCameraReviewInput();
-                EntryPerfMark("TickCameraReviewInput");
-                if (IsStationEditInputActive())
-                {
-                    TickStationFocusMaintenance();
-                    EntryPerfMark("TickStationFocusMaintenance.rest");
-                    return;
-                }
-                if (_placementEditorOpen || _reviewMenuOpen)
-                {
-                    TickStationFocusMaintenance();
-                    EntryPerfMark("TickStationFocusMaintenance.rest");
-                    return;
-                }
-                if (stationHackingOpen || stationMainframeOpen)
-                {
-                    TickInteractiveOverlays();
-                    EntryPerfMark("TickInteractiveOverlays");
-                }
-                else
-                {
-                    TickStationRadarZoomInput();
-                    EntryPerfMark("TickStationRadarZoomInput");
-                }
+                TickStationRadarZoomInput();
+                EntryPerfMark("TickStationRadarZoomInput");
                 TickStationFocusMaintenance();
                 EntryPerfMark("TickStationFocusMaintenance.rest");
             }
             else
             {
                 RestoreFocusHudDimming();
+                PumpFocusHudPendingDestroy();
                 CctvOutlineManager.Tick(null, false);
                 CctvScreenOutlineOverlay.Tick(false);
                 if (_cameraAudioProxyListener != null && _cameraAudioProxyListener.enabled)
                 {
                     RestoreAudioListenerToPlayer();
                 }
+                CctvChildTiming.Record("MonitorFocus.TickFrame.UnfocusedRestore", childStartedAt);
             }
         }
 
         /// <summary>
         /// Samples camera/body pose every ~0.15s for 1.6s after the exit camera
-        /// lerp completes, spanning the vanilla-controller restore and deferred
-        /// rig rebuild.
-        /// A yaw step between samples pinpoints the exit-seam drift (#20).
+        /// lerp completes, spanning the vanilla-controller restore.
+        /// A yaw step between samples pinpoints the exit-seam drift.
         /// </summary>
         private static void TickExitSeamSampling()
         {
-            if (Time.unscaledTime >= _exitSeamLogUntil || Time.unscaledTime < _exitSeamNextLogAt)
+            if (!_exitSeamDiagnosticArmed)
+                return;
+            if (!SurveillanceBootstrap.PerformanceTimingEnabled || Time.unscaledTime >= _exitSeamLogUntil)
+            {
+                _exitSeamDiagnosticArmed = false;
+                return;
+            }
+            if (Time.unscaledTime < _exitSeamNextLogAt)
                 return;
 
             _exitSeamNextLogAt = Time.unscaledTime + 0.15f;
@@ -226,7 +194,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            try
+            // The sample is a Performance Timing Logging diagnostic; with it off the
+            // transforms are not read and nothing is formatted. The Warning above stays.
+            if (SurveillanceBootstrap.PerformanceTimingEnabled)
             {
                 Transform gameplayCamera = player.gameplayCamera != null
                     ? player.gameplayCamera.transform
@@ -253,11 +223,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     $"playerModelArmsMetarig.localEulerAngles={armsMetarigEuler} " +
                     $"inSpecialInteractAnimation={player.inSpecialInteractAnimation} " +
                     $"enteringSpecialAnimation={player.enteringSpecialAnimation}.");
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][ExitPosture] sample failed: {ex.Message}");
             }
 
             if (_exitPostureSampleIndex == 0)
@@ -293,52 +258,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player == null || player.gameplayCamera == null)
                 return;
 
-            try
+            Transform playerRoot = player.transform;
+            Transform gameplayCamera = player.gameplayCamera.transform;
+            Vector3 beforeLocalEuler = gameplayCamera.localEulerAngles;
+            float residualYaw = Mathf.DeltaAngle(0f, beforeLocalEuler.y);
+            float beforeBodyYaw = playerRoot.eulerAngles.y;
+            float beforeViewYaw = GetPlanarYaw(gameplayCamera.forward);
+
+            if (Mathf.Abs(residualYaw) > 0.0001f)
             {
-                Transform playerRoot = player.transform;
-                Transform gameplayCamera = player.gameplayCamera.transform;
-                Vector3 beforeLocalEuler = gameplayCamera.localEulerAngles;
-                float residualYaw = Mathf.DeltaAngle(0f, beforeLocalEuler.y);
-                float beforeBodyYaw = playerRoot.eulerAngles.y;
-                float beforeViewYaw = GetPlanarYaw(gameplayCamera.forward);
+                playerRoot.rotation =
+                    Quaternion.AngleAxis(residualYaw, Vector3.up) * playerRoot.rotation;
+            }
 
-                if (Mathf.Abs(residualYaw) > 0.0001f)
-                {
-                    playerRoot.rotation =
-                        Quaternion.AngleAxis(residualYaw, Vector3.up) * playerRoot.rotation;
-                }
+            gameplayCamera.localEulerAngles = new Vector3(beforeLocalEuler.x, 0f, 0f);
 
+            // Euler decomposition and a non-identity intermediate camera
+            // parent can leave a tiny world-yaw error. Correct it on the body,
+            // never on the camera, so the local-yaw invariant remains exact.
+            float viewYawCorrection = Mathf.DeltaAngle(
+                GetPlanarYaw(gameplayCamera.forward),
+                beforeViewYaw);
+            if (Mathf.Abs(viewYawCorrection) > 0.0001f)
+            {
+                playerRoot.rotation =
+                    Quaternion.AngleAxis(viewYawCorrection, Vector3.up) * playerRoot.rotation;
                 gameplayCamera.localEulerAngles = new Vector3(beforeLocalEuler.x, 0f, 0f);
-
-                // Euler decomposition and a non-identity intermediate camera
-                // parent can leave a tiny world-yaw error. Correct it on the body,
-                // never on the camera, so the local-yaw invariant remains exact.
-                float viewYawCorrection = Mathf.DeltaAngle(
-                    GetPlanarYaw(gameplayCamera.forward),
-                    beforeViewYaw);
-                if (Mathf.Abs(viewYawCorrection) > 0.0001f)
-                {
-                    playerRoot.rotation =
-                        Quaternion.AngleAxis(viewYawCorrection, Vector3.up) * playerRoot.rotation;
-                    gameplayCamera.localEulerAngles = new Vector3(beforeLocalEuler.x, 0f, 0f);
-                }
-
-                // LogMessage, not LogInfo: the test profile's BepInEx.cfg drops Info,
-                // and whether this invariant fires during an F1 viewpoint edit is the
-                // single question the radar-editor investigation needs answered.
-                SurveillanceBootstrap.Log?.LogMessage(
-                    $"[LethalCCTV][ExitCameraInvariant] reason={reason} " +
-                    $"residualLocalYaw={residualYaw:F2} viewYawCorrection={viewYawCorrection:F3} " +
-                    $"bodyYaw={beforeBodyYaw:F1}->{playerRoot.eulerAngles.y:F1} " +
-                    $"viewYaw={beforeViewYaw:F1}->{GetPlanarYaw(gameplayCamera.forward):F1} " +
-                    $"cameraLocal={FormatDebugVector(beforeLocalEuler)}->{FormatDebugVector(gameplayCamera.localEulerAngles)} " +
-                    $"reassertNextFrame={reassertNextFrame}.");
             }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV][ExitCameraInvariant] enforcement failed ({reason}): {ex.Message}");
-            }
+
+            // LogMessage, not LogInfo: the test profile's BepInEx.cfg drops Info.
+            SurveillanceBootstrap.Log?.LogMessage(
+                $"[LethalCCTV][ExitCameraInvariant] reason={reason} " +
+                $"residualLocalYaw={residualYaw:F2} viewYawCorrection={viewYawCorrection:F3} " +
+                $"bodyYaw={beforeBodyYaw:F1}->{playerRoot.eulerAngles.y:F1} " +
+                $"viewYaw={beforeViewYaw:F1}->{GetPlanarYaw(gameplayCamera.forward):F1} " +
+                $"cameraLocal={FormatDebugVector(beforeLocalEuler)}->{FormatDebugVector(gameplayCamera.localEulerAngles)} " +
+                $"reassertNextFrame={reassertNextFrame}.");
         }
 
         private static void TickExitCameraLocalYawInvariantReassert()
@@ -372,9 +327,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return Mathf.Atan2(-forward.y, planarMagnitude) * Mathf.Rad2Deg;
         }
 
-        // Presentation calibration, promoted from config to a constant for 1.0
-        // (#575). 16 degrees is the settle/enter/monitor-arrival pitch the
-        // first-person arms were authored against.
+        // Presentation calibration constant: 16 degrees is the
+        // settle/enter/monitor-arrival pitch the first-person arms were authored against.
         private const float MAX_PRESENTATION_CAMERA_PITCH_DEGREES = 16f;
 
         private static float GetMaxPresentationCameraPitchDegrees()
@@ -451,25 +405,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        // T6b — arrow handlers. ←/→ and ↑/↓ both step the single station feed
-        // (see NavigateSingleCamera).
         private static void TickStationFocusMaintenance(bool force = false)
         {
-            float now = Time.unscaledTime;
-
             RunFocusPerfStep("EnsureActiveFeedAvailable", EnsureActiveFeedAvailable);
 
             RunFocusPerfStep("ApplyFocusHudDimming", () => ApplyFocusHudDimming(force));
 
             RunFocusPerfStep("SyncCameraAudioProxy", SyncCameraAudioProxy);
-
-            if (force || now >= _nextStationFocusOverlayRefreshAt)
-            {
-                _nextStationFocusOverlayRefreshAt = now + STATION_FOCUS_OVERLAY_REFRESH_INTERVAL;
-                RunFocusPerfStep("RefreshTurretFocusPage", RefreshTurretFocusPage);
-                RunFocusPerfStep("RefreshBodycamFocusSlot", RefreshBodycamFocusSlot);
-            }
-
         }
 
         private static void RunFocusPerfStep(string stepName, Action action)

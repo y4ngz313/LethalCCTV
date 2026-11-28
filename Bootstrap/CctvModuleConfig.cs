@@ -1,22 +1,16 @@
-﻿using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Text;
-using BepInEx;
-using BepInEx.Configuration;
+﻿using BepInEx.Configuration;
 using BepInEx.Logging;
+using Y4NGZCompany.Facility.Mainframe;
 
 namespace Y4NGZCompany.Bootstrap
 {
     /// <summary>
-    /// Settings the CCTV systems used to read off <c>ContractsBootstrap</c> while this code
-    /// lived inside Y4NGZCompany (#393). <see cref="TryImportLegacyConfig"/> seeds this
-    /// plugin's file once from the old shared config, then
-    /// <see cref="CctvConfigSurfaceMigration"/> moves those legacy headings and keys onto
-    /// the current player-facing config surface before entries bind.
+    /// Settings the CCTV systems bind. <see cref="CctvConfigSurfaceMigration"/> moves the
+    /// older headings and keys in this plugin's file onto the current player-facing config
+    /// surface before entries bind.
     ///
-    /// <see cref="Log"/> stands in for the old <c>ContractsBootstrap.Log</c> so every moved
-    /// log line keeps its exact prefix and wording, now on LethalCCTV's own log source.
+    /// <see cref="Log"/> is LethalCCTV's own log source; moved log lines keep their exact
+    /// prefix and wording.
     /// </summary>
     internal static class CctvModuleConfig
     {
@@ -67,10 +61,7 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<bool> CctvSecuritySpottingAlertEnabled;
         internal static ConfigEntry<float> CctvSecuritySpottingAlertIntensity;
         internal static ConfigEntry<float> CctvSecurityAlarmDurationSeconds;
-        internal static ConfigEntry<bool> CctvSecurityProtocolEventsEnabled;
-        internal static ConfigEntry<float> CctvSecurityProtocolBlackoutSeconds;
         internal static ConfigEntry<float> CctvSecurityAlarmBlackoutSeconds;
-        internal static ConfigEntry<float> CctvSecurityLockdownDrillCooldownSeconds;
         internal static ConfigEntry<bool> CctvSecurityWallAlarmFixturesEnabled;
         internal static ConfigEntry<float> CctvSecurityAlarmLightIntensity;
         internal static ConfigEntry<float> CctvSecurityAlarmAudioVolume;
@@ -80,6 +71,32 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<float> CctvSecurityAlarmAwarenessPingLoudness;
         internal static ConfigEntry<bool> CctvSecurityAlarmAwarenessSecondPingEnabled;
         internal static ConfigEntry<float> CctvSecurityAlarmAwarenessSecondPingDelaySeconds;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskD;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskC;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskB;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskA;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskS;
+        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskUnknown;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskD;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskC;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskB;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskA;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskS;
+        internal static ConfigEntry<string> CctvSecurityTripResponsesRiskUnknown;
+        internal static ConfigEntry<float> CctvSecurityHeatGraceSeconds;
+        internal static ConfigEntry<float> CctvSecurityHeatDecayDelaySeconds;
+        internal static ConfigEntry<float> CctvSecurityHeatDecayPerSecond;
+        internal static ConfigEntry<float> CctvSecurityMarkDurationSeconds;
+        internal static ConfigEntry<bool> CctvSecurityShutdownClosesSecurityDoors;
+
+        internal static ConfigEntry<float> MainframeSpawnSuppressMinutes;
+        internal static ConfigEntry<float> MainframeScrapScanCooldownSeconds;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyLogin;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyOpenStashes;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultySecurityOff;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyScrapScan;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyEntranceBeacon;
+        internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultySpawnSuppress;
 
         private static bool _bound;
 
@@ -111,14 +128,8 @@ namespace Y4NGZCompany.Bootstrap
             StashLootPool = config.Bind(
                 CompanyStashesSection,
                 "Loot Pool",
-                // Refreshed 2026-08-06 (Y4NGZUpgrades release prep). The previous default still named
-                // ".357 Rounds" and "Crossbow Bolt", two display names Y4NGZUpgrades retired in #148
-                // and #150 — both rolls resolved to nothing. This set is the live Upgrades item names,
-                // plus the three renamed firearms as rarer stash finds. Names are resolved by
-                // Item.itemName at round time; a missing item is logged and skipped, so the stash
-                // still works with Y4NGZUpgrades absent.
-                DefaultStashLootPool,
-                "Items a Company Stash can draw for Loot Rolls, as entries split by semicolons, each written Name|weight|count: the item's in-game name, how likely it is next to the other entries (bigger is more likely), and how many copies one draw gives. Items that are not in the game are skipped, so items from other mods are safe to list; the default makes ammo and fuel common finds and the three guns rare ones. Host decides.");
+                StashLootPools.Default,
+                "Items a Company Stash can draw for Loot Rolls, as entries split by semicolons, each written Name|weight|count: the item's in-game name, how likely it is next to the other entries (bigger is more likely), and how many copies one draw gives. Weight and count must be whole numbers above 0; an entry that breaks that is ignored. A name that is not in the game is skipped and the other weights carry on, so items from other mods are safe to list. Draws are with replacement, so one entry can come up twice, and 2 draws are not 2 items when a count is above 1. The default is extra gold bars and Y4NGZUpgrades token coins as the common finds and Better Armory weapons as the rest; a pool that exactly equals an earlier shipped default is replaced by the current default at every start (the retired Heavy Caliber Rounds name counts as Rifle Rounds), and any other edit keeps your pool. Host decides.");
 
             StashMinimumRiskD = BindStashCount(config, "Minimum Stashes - Risk D", 1, true, "moons rated D", "Maximum Stashes - Risk D");
             StashMaximumRiskD = BindStashCount(config, "Maximum Stashes - Risk D", 4, false, "moons rated D", "Minimum Stashes - Risk D");
@@ -137,13 +148,11 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 "Security Enabled",
                 true,
-                "Master switch for camera security: watching cameras, alarms, lockdown gates and drills. On by default; each moon also needs its matching Security Enabled - Risk D, C, B, A or S switch on, except moons whose risk level is not recognised, where only this switch counts. Host decides.");
+                "Master switch for camera security: watching cameras, alarms and lockdown gates. On by default; each moon also needs its matching Security Enabled - Risk D, C, B, A or S switch on, except moons whose risk level is not recognised, where only this switch counts. Host decides.");
 
-            // #466 per-risk-level security block. The master Security Enabled above still gates
+            // Per-risk-level security block. The master Security Enabled above still gates
             // everything; these decide whether a landed moon's tier runs hostile security
-            // at all. #575: D and C now default on - play testing landed on hostile
-            // security running at every risk tier, so a fresh install matches the tuned
-            // profile instead of drifting from it.
+            // at all. Every tier defaults on.
             CctvSecurityEnabledRiskD = config.Bind(
                 SecuritySystemsSection,
                 "Security Enabled - Risk D",
@@ -173,6 +182,20 @@ namespace Y4NGZCompany.Bootstrap
                 "Security Enabled - Risk S",
                 true,
                 "Turns camera security (watching cameras, alarms and lockdowns) on for moons rated S. On by default; it only matters while Security Enabled is on. Host decides.");
+
+            // The per-landing security lottery and the trip ladder, per risk tier.
+            CctvSecurityActiveChanceRiskD = BindSecurityActiveChance(config, "Security Active Chance - Risk D", 25f, "moons rated D", "Security Enabled - Risk D");
+            CctvSecurityActiveChanceRiskC = BindSecurityActiveChance(config, "Security Active Chance - Risk C", 40f, "moons rated C", "Security Enabled - Risk C");
+            CctvSecurityActiveChanceRiskB = BindSecurityActiveChance(config, "Security Active Chance - Risk B", 55f, "moons rated B", "Security Enabled - Risk B");
+            CctvSecurityActiveChanceRiskA = BindSecurityActiveChance(config, "Security Active Chance - Risk A", 70f, "moons rated A", "Security Enabled - Risk A");
+            CctvSecurityActiveChanceRiskS = BindSecurityActiveChance(config, "Security Active Chance - Risk S", 85f, "moons rated S", "Security Enabled - Risk S");
+            CctvSecurityActiveChanceRiskUnknown = BindSecurityActiveChance(config, "Security Active Chance - Unknown Risk", 50f, "moons whose risk level is not recognised", null);
+            CctvSecurityTripResponsesRiskD = BindTripResponses(config, "Trip Responses - Risk D", "moons rated D");
+            CctvSecurityTripResponsesRiskC = BindTripResponses(config, "Trip Responses - Risk C", "moons rated C");
+            CctvSecurityTripResponsesRiskB = BindTripResponses(config, "Trip Responses - Risk B", "moons rated B");
+            CctvSecurityTripResponsesRiskA = BindTripResponses(config, "Trip Responses - Risk A", "moons rated A");
+            CctvSecurityTripResponsesRiskS = BindTripResponses(config, "Trip Responses - Risk S", "moons rated S");
+            CctvSecurityTripResponsesRiskUnknown = BindTripResponses(config, "Trip Responses - Unknown Risk", "moons whose risk level is not recognised");
 
             CctvSecurityActiveCameraRatio = config.Bind(
                 SecuritySystemsSection,
@@ -254,7 +277,7 @@ namespace Y4NGZCompany.Bootstrap
                     "How long a watching camera must see a player without a break before it raises the alarm, on moons whose risk level is not recognised; the mod adds a quarter on top, so the default of 1.5 takes about 1.9 seconds. The five Detection Seconds - Risk settings start at this value when the file is first created. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 5f)));
 
-            // #466. Each tier's default is the Detection Seconds - Unknown Risk key *as it
+            // Each tier's default is the Detection Seconds - Unknown Risk key *as it
             // currently stands in this profile*, not the shipped 1.5 - that key is bound above,
             // so a player who already dialled it in has that value adopted by all five
             // tiers on the first run that writes them, and an untouched config keeps the
@@ -318,26 +341,48 @@ namespace Y4NGZCompany.Bootstrap
             CctvSecurityAlarmDurationSeconds = config.Bind(
                 SecuritySystemsSection,
                 "Alarm Duration Seconds",
-                15f,
+                10f,
                 new ConfigDescription(
-                    "How long an alarm keeps going after a camera last spotted a player. At the default of 15 the alarm ends 15 seconds after the last sighting. Host decides.",
+                    "How long an alarm keeps going after a camera last spotted a player. At the default of 10 the alarm ends 10 seconds after the last sighting. Host decides.",
                     new AcceptableValueRange<float>(3f, 120f)));
 
-            // #575: defaults off - protocol events fired often enough to read as
-            // background noise, so a fresh install now matches the tuned profile.
-            CctvSecurityProtocolEventsEnabled = config.Bind(
-                MainframeSection,
-                "Security Protocols Enabled",
-                false,
-                "Lets the security mainframe run surprise lockdown drills: an announcement, then the lights go out and gates close over the main entrance and fire exits for 10 seconds. Off by default. Your own setting.");
-
-            CctvSecurityProtocolBlackoutSeconds = config.Bind(
-                MainframeSection,
-                "Protocol Blackout Seconds",
-                2.5f,
+            CctvSecurityHeatGraceSeconds = config.Bind(
+                SecuritySystemsSection,
+                "Heat Grace Seconds",
+                10f,
                 new ConfigDescription(
-                    "The shortest time the facility lights go out when a lockdown drill starts. Drills already keep the lights off for their full 10 seconds, so at the default of 2.5 this changes nothing you can see. Your own setting.",
-                    new AcceptableValueRange<float>(0f, 8f)));
+                    "Seconds after a counted trip during which cameras cannot trip security again. Host decides.",
+                    new AcceptableValueRange<float>(0f, 60f)));
+
+            CctvSecurityHeatDecayDelaySeconds = config.Bind(
+                SecuritySystemsSection,
+                "Heat Decay Delay Seconds",
+                60f,
+                new ConfigDescription(
+                    "Seconds without a trip before security heat starts to fall. Host decides.",
+                    new AcceptableValueRange<float>(0f, 600f)));
+
+            CctvSecurityHeatDecayPerSecond = config.Bind(
+                SecuritySystemsSection,
+                "Heat Decay Per Second",
+                0.5f,
+                new ConfigDescription(
+                    "How much security heat falls each second once it is falling, where every 25 heat is one tier and 100 is the most. Host decides.",
+                    new AcceptableValueRange<float>(0f, 25f)));
+
+            CctvSecurityMarkDurationSeconds = config.Bind(
+                SecuritySystemsSection,
+                "Mark Duration Seconds",
+                30f,
+                new ConfigDescription(
+                    "How many seconds a player stays marked after a mark response, with each new mark restarting the time. Host decides.",
+                    new AcceptableValueRange<float>(5f, 120f)));
+
+            CctvSecurityShutdownClosesSecurityDoors = config.Bind(
+                SecuritySystemsSection,
+                "Shutdown Closes Security Doors",
+                true,
+                "Closes and locks every security door in the facility while a security shutdown lasts. Host decides.");
 
             CctvSecurityAlarmBlackoutSeconds = config.Bind(
                 SecuritySystemsSection,
@@ -347,13 +392,28 @@ namespace Y4NGZCompany.Bootstrap
                     "When an alarm goes off the facility lights stay out for the whole alarm, and for at least this many seconds. At the default of 5 even a very short alarm keeps the lights off for 5 seconds. Your own setting.",
                     new AcceptableValueRange<float>(0f, 8f)));
 
-            CctvSecurityLockdownDrillCooldownSeconds = config.Bind(
+            MainframeSpawnSuppressMinutes = config.Bind(
                 MainframeSection,
-                "Lockdown Drill Cooldown Seconds",
-                300f,
+                "Spawn Suppress Minutes",
+                4f,
                 new ConfigDescription(
-                    "Base wait between lockdown drills; each wait is a random 2.5 to 4.5 times this. At the default of 300 a drill comes roughly every 12 to 22 minutes, while Security Protocols Enabled is on. Your own setting.",
-                    new AcceptableValueRange<float>(60f, 1200f)));
+                    "How many minutes of game time on the host the mainframe's spawn suppress action keeps monsters from coming out of the vents; it follows the game's time scale. Host decides.",
+                    new AcceptableValueRange<float>(0.5f, 15f)));
+
+            MainframeScrapScanCooldownSeconds = config.Bind(
+                MainframeSection,
+                "Scrap Scan Cooldown Seconds",
+                60f,
+                new ConfigDescription(
+                    "Seconds before the mainframe's scrap scan can run again. Host decides.",
+                    new AcceptableValueRange<float>(0f, 600f)));
+
+            MainframeActionDifficultyLogin = BindActionDifficulty(config, "Action Difficulty - Login", MainframeActionDifficulty.Easy, "logging in");
+            MainframeActionDifficultyOpenStashes = BindActionDifficulty(config, "Action Difficulty - Open Stashes", MainframeActionDifficulty.Medium, "opening the Company Stashes");
+            MainframeActionDifficultySecurityOff = BindActionDifficulty(config, "Action Difficulty - Security Off", MainframeActionDifficulty.Hard, "turning security off");
+            MainframeActionDifficultyScrapScan = BindActionDifficulty(config, "Action Difficulty - Scrap Scan", MainframeActionDifficulty.Hard, "the scrap scan");
+            MainframeActionDifficultyEntranceBeacon = BindActionDifficulty(config, "Action Difficulty - Entrance Beacon", MainframeActionDifficulty.Medium, "the entrance beacon");
+            MainframeActionDifficultySpawnSuppress = BindActionDifficulty(config, "Action Difficulty - Spawn Suppress", MainframeActionDifficulty.Hard, "spawn suppress");
 
             CctvSecurityWallAlarmFixturesEnabled = config.Bind(
                 SecuritySystemsSection,
@@ -382,7 +442,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Cooldown Seconds",
                 60f,
                 new ConfigDescription(
-                    "After an alarm ends, cameras stop watching and no new alarm can start for this many seconds. At the default of 60 players get a minute of quiet; 0 turns the pause off. Host decides.",
+                    "Seconds after a siren ends before a trip can sound the siren again; detection and the other trip responses are not paused. At the default of 60 the siren rests for a minute; 0 turns the pause off. Host decides.",
                     new AcceptableValueRange<float>(0f, 600f)));
 
             CctvSecurityAlarmAwarenessPingEnabled = config.Bind(
@@ -422,11 +482,6 @@ namespace Y4NGZCompany.Bootstrap
                     new AcceptableValueRange<float>(1f, 20f)));
         }
 
-        // Kept verbatim from ContractsBootstrap so companion-mod ammo remains available by
-        // default while the surrounding setting is generalized to any stash loot item.
-        private const string DefaultStashLootPool =
-            "Shotgun Shells|30|1;Small Caliber Rounds|30|1;Heavy Caliber Rounds|30|1;Fuel Tank|15|1;Pistol|10|1;Bolt-Action Rifle|8|1;Assault Rifle|6|1";
-
         private static ConfigEntry<int> BindStashCount(
             ConfigFile config, string key, int defaultValue, bool isMinimum, string moons, string pairedKey)
         {
@@ -442,149 +497,36 @@ namespace Y4NGZCompany.Bootstrap
                     new AcceptableValueRange<int>(0, 12)));
         }
 
-        /// <summary>
-        /// Sections this plugin now owns but which were written into the shared
-        /// <c>com.y4ngz.company.cfg</c> before the #393 split. Both LethalCCTVConfig's own
-        /// entries (the 8x - CCTV blocks) and the security/stash entries that used to be
-        /// bound by ContractsBootstrap are covered.
-        /// </summary>
-        private static readonly string[] LegacySections =
+        private static ConfigEntry<float> BindSecurityActiveChance(
+            ConfigFile config, string key, float defaultValue, string moons, string tierSwitch)
         {
-            "80 - CCTV - Ship Terminal",
-            "81 - CCTV - Camera Selection",
-            "82 - CCTV - Camera Placement",
-            "83 - CCTV - Ship Monitor",
-            "84 - CCTV - Rendering",
-            "85 - CCTV - Display and Lighting",
-            "86 - CCTV - Physical Cameras",
-            "87 - CCTV - Operator Controls",
-            "88 - CCTV - Exposure",
-            "88 - CCTV - Station Props",
-            "89 - CCTV - Diagnostics",
-            "90 - CCTV - Radar",
-            "CCTV Radar",
-            "95 - Interior Support",
-            "96 - CCTV Security - Shared",
-            "97 - CCTV Security - Alarms",
-            "98 - CCTV Security - Protocols",
-            "StashLoot",
-        };
+            string switches = tierSwitch == null ? "Security Enabled is" : $"Security Enabled and {tierSwitch} are";
+            return config.Bind(
+                SecuritySystemsSection,
+                key,
+                defaultValue,
+                new ConfigDescription(
+                    $"Chance in percent that camera security is armed on {moons}, rolled once per landing while {switches} on. Host decides.",
+                    new AcceptableValueRange<float>(0f, 100f)));
+        }
 
-        /// <summary>
-        /// One-way, best-effort import of the settings these systems had while they lived
-        /// inside Y4NGZCompany. The imported legacy names are normalized by
-        /// <see cref="CctvConfigSurfaceMigration"/> immediately afterward.
-        ///
-        /// A section is imported only when this plugin's own file does not already carry it,
-        /// so a value edited here is never overwritten by the stale copy left behind in the
-        /// old file. The old file is read as text and never written: Y4NGZCompany still owns
-        /// it. Every failure is swallowed - a config that cannot be imported must not stop
-        /// the plugin.
-        /// </summary>
-        internal static void TryImportLegacyConfig(ConfigFile config, ManualLogSource logger)
+        private static ConfigEntry<string> BindTripResponses(ConfigFile config, string key, string moons)
         {
-            const string legacyConfigFileName = "com.y4ngz.company.cfg";
+            return config.Bind(
+                SecuritySystemsSection,
+                key,
+                Y4NGZCompany.Facility.Security.CctvSecurityConfig.DefaultTripResponses,
+                $"What camera security does each time it is tripped on {moons}, written as comma-separated steps for heat tiers 1 to 4 where each step joins drone, mark, siren and shutdown with +. Host decides.");
+        }
 
-            try
-            {
-                string targetPath = config?.ConfigFilePath;
-                if (string.IsNullOrEmpty(targetPath))
-                    return;
-
-                string existing = File.Exists(targetPath) ? File.ReadAllText(targetPath) : string.Empty;
-
-                string legacyPath = Path.Combine(Paths.ConfigPath, legacyConfigFileName);
-                if (!File.Exists(legacyPath))
-                    return;
-
-                var wanted = new HashSet<string>(StringComparer.Ordinal);
-                for (int i = 0; i < LegacySections.Length; i++)
-                {
-                    string header = "[" + LegacySections[i] + "]";
-                    if (existing.IndexOf(header, StringComparison.Ordinal) < 0)
-                        wanted.Add(LegacySections[i]);
-                }
-
-                if (wanted.Count == 0)
-                    return;
-
-                var imported = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-                string currentSection = null;
-                foreach (string rawLine in File.ReadAllLines(legacyPath))
-                {
-                    string line = rawLine.Trim();
-                    if (line.StartsWith("[", StringComparison.Ordinal) &&
-                        line.EndsWith("]", StringComparison.Ordinal))
-                    {
-                        string name = line.Substring(1, line.Length - 2);
-                        currentSection = wanted.Contains(name) ? name : null;
-                        continue;
-                    }
-
-                    if (currentSection == null || line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
-                        continue;
-
-                    int split = line.IndexOf('=');
-                    if (split <= 0)
-                        continue;
-
-                    string key = line.Substring(0, split).Trim();
-                    string value = line.Substring(split + 1).Trim();
-                    if (key.Length == 0)
-                        continue;
-
-                    if (!imported.TryGetValue(currentSection, out List<string> entries))
-                    {
-                        entries = new List<string>();
-                        imported[currentSection] = entries;
-                    }
-
-                    entries.Add(key + " = " + value);
-                }
-
-                if (imported.Count == 0)
-                    return;
-
-                var text = new StringBuilder();
-                if (File.Exists(targetPath))
-                {
-                    text.Append(existing);
-                    text.AppendLine();
-                }
-                else
-                {
-                    string directory = Path.GetDirectoryName(targetPath);
-                    if (!string.IsNullOrEmpty(directory))
-                        Directory.CreateDirectory(directory);
-                }
-
-                int total = 0;
-                foreach (KeyValuePair<string, List<string>> section in imported)
-                {
-                    text.AppendLine("[" + section.Key + "]");
-                    text.AppendLine();
-                    for (int i = 0; i < section.Value.Count; i++)
-                    {
-                        text.AppendLine(section.Value[i]);
-                        total++;
-                    }
-
-                    text.AppendLine();
-                }
-
-                File.WriteAllText(targetPath, text.ToString());
-                config.Reload();
-
-                logger?.LogInfo(
-                    $"[LethalCCTV] Imported {total} setting(s) across {imported.Count} section(s) from "
-                    + $"'{legacyConfigFileName}' into '{Path.GetFileName(targetPath)}'.");
-            }
-            catch (Exception e)
-            {
-                logger?.LogWarning(
-                    "[LethalCCTV] Legacy config import skipped ("
-                    + e.GetType().Name + ": " + e.Message + "); defaults are in force.");
-            }
+        private static ConfigEntry<MainframeActionDifficulty> BindActionDifficulty(
+            ConfigFile config, string key, MainframeActionDifficulty defaultValue, string action)
+        {
+            return config.Bind(
+                MainframeSection,
+                key,
+                defaultValue,
+                $"How hard the mainframe password game is for {action}: Easy, Medium or Hard. Host decides.");
         }
     }
 }

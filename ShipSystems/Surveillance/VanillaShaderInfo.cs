@@ -3,13 +3,14 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// Phase 1.5 probe. Reads the vanilla on-wall monitor's material at first construction
+    /// Probe. Reads the vanilla on-wall monitor's material at first construction
     /// time and caches the shader + texture-property name to use when cloning for our Quad
-    /// MeshRenderers. The pivot replaces UI RawImage display with HDRP/Unlit mesh display;
+    /// MeshRenderers (HDRP/Unlit mesh display);
     /// this class knows what to bind on the clone.
     /// </summary>
     internal static class VanillaShaderInfo
@@ -20,6 +21,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static string MainTexturePropertyName { get; private set; }
 
         private static bool _probed;
+
+        /// <summary>True once <see cref="EnsureProbed"/> has run, so the bootstrap stages the
+        /// probe on its own frame only the first time.</summary>
+        internal static bool Probed => _probed;
 
         internal static void EnsureProbed()
         {
@@ -59,7 +64,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             // Selection precedence: HDRP/Unlit's canonical _UnlitColorMap, then HDRP/Lit's
             // _BaseColorMap, then first texture property by shader-declared order. If we
-            // end up on the index-0 fallback the WARNING flags that for Round 2 attention.
+            // end up on the index-0 fallback the WARNING flags it.
             string chosen;
             if (textureProps.Contains("_UnlitColorMap"))
             {
@@ -85,20 +90,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static Material TryResolveVanillaScreenMaterial()
         {
-            // Primary path — the wall mesh holding the on-wall monitor material, proven in
-            // the Phase 1.2/1.3 diagnostic (QuadCameraAssignment.LogVanillaWallMaterials).
+            // Primary path — the wall mesh holding the on-wall monitor material
+            // (see QuadCameraAssignment.LogVanillaWallMaterials).
             try
             {
-                const string monitorWallPath = "Environment/HangarShip/ShipModels2b/MonitorWall/Cube.001";
-                GameObject wallGO = GameObject.Find(monitorWallPath);
-                if (wallGO != null)
+                var renderer = MonitorWallLookup.FindScreenRenderer(MonitorWallScreen.Cube001);
+                if (renderer != null)
                 {
-                    var renderer = wallGO.GetComponent<MeshRenderer>();
-                    if (renderer != null)
-                    {
-                        Material picked = PickScreenMaterial(renderer.sharedMaterials);
-                        if (picked != null) return picked;
-                    }
+                    Material picked = PickScreenMaterial(renderer.sharedMaterials);
+                    if (picked != null) return picked;
                 }
             }
             catch (Exception ex)
@@ -132,7 +132,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Material PickScreenMaterial(Material[] mats)
         {
             if (mats == null) return null;
-            // Phase 1.2/1.3 diagnostic confirmed index 1 is the screen material on Cube.001.
+            // Index 1 is the screen material on Cube.001.
             if (mats.Length > 1 && mats[1] != null && mats[1].shader != null)
             {
                 return mats[1];

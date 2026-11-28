@@ -5,12 +5,14 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Security;
+using Y4NGZCompany.Facility.Security.Drone;
 using Y4NGZCompany.Facility.Shared;
 namespace Y4NGZCompany.Facility.Cameras
 {
     internal sealed class CctvBreakableCamera : MonoBehaviour, IHittable
     {
-        private const string HitAudioFileName = "blunt_hit_wood_ufx_1.ogg";
+        private const string HitAudioFileName = "cctv_camera_hit.wav";
+        private const string BreakAudioFileName = "cctv_camera_break.wav";
         private const string StaticAudioFileName = "radio_static_mx_1_loop.wav";
         // Vanilla melee (Shovel/KnifeItem) resolves IHittable from the transform the
         // collider itself sits on, and its cast mask (1084754248 = bits 3/6/8/11/19/21/
@@ -23,7 +25,7 @@ namespace Y4NGZCompany.Facility.Cameras
         // .Ignore so the hitbox can never shadow itself. A solid Props-layer box would
         // instead snag players walking past and, because every camera-placement overlap
         // in this module runs with QueryTriggerInteraction.Ignore (SurfaceMount,
-        // PlacementProbe, InteriorSupportSpawner, CameraPlacementReviewStore), would be
+        // InteriorSupportSpawner, CameraPlacementReviewStore), would be
         // seen by later mount passes as blocking geometry. A trigger is invisible to all
         // of them, so no name/component exclusion is needed anywhere.
         private const string HitboxChildName = "LethalCCTV_CameraHitbox";
@@ -53,13 +55,9 @@ namespace Y4NGZCompany.Facility.Cameras
         private static bool _propsLayerResolved;
         private static bool _propsLayerWarned;
 
-        // #563: damage feedback. A wounded camera smokes from half health onward, which
-        // reuses the same code-built emitter the shutdown sequence already spawns rather
-        // than introducing a new effect asset.
+        // A wounded camera smokes from half health onward using the
+        // same code-built emitter as the shutdown sequence.
         private const float DamagedSmokeThreshold01 = 0.5f;
-        private static AudioClip _fallbackHitClip;
-        private static bool _fallbackHitClipResolved;
-        private static bool _silentHitWarned;
 
         private CCTVCamera _camera;
         private Collider _hitboxCollider;
@@ -71,11 +69,14 @@ namespace Y4NGZCompany.Facility.Cameras
         private CCTVCameraVisual _visual;
         private bool _visualResolved;
         private ParticleSystem _damageSmoke;
+        private ParticleSystem _hitSparks;
+        private ParticleSystem _breakSparks;
         private bool _breakRequested;
         private float _breakRequestedAt;
         private bool _broken;
         private bool _shutdownComplete;
         private AudioClip _hitClip;
+        private AudioClip _breakClip;
         private AudioClip _staticClip;
         private AudioSource _hitSource;
         private AudioSource _staticSource;
@@ -89,12 +90,15 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (camera == null || target == null || target.GetComponentInChildren<CctvBreakableCamera>(true) != null)
                 return;
+            // The exterior feed has no security registry state, so the host would reject its break.
+            if (camera.IsExteriorEntranceFeed)
+                return;
 
             if (!TryResolvePropsLayer(out int propsLayer))
                 return;
 
-            // The visual build removes every prefab/primitive collider (immediately since
-            // #1271), so this child owns the prop's only collider. It is created
+            // The visual build removes every prefab/primitive collider immediately,
+            // so this child owns the prop's only collider. It is created
             // unconditionally instead of probing for an existing collider.
             var hitbox = new GameObject(HitboxChildName).transform;
             hitbox.SetParent(target.transform, worldPositionStays: false);
@@ -110,7 +114,7 @@ namespace Y4NGZCompany.Facility.Cameras
             collider.center = Vector3.zero;
             collider.size = localSize;
 
-            // #563: melee and gunfire both resolve their target through
+            // Melee and gunfire both resolve their target through
             // RaycastHit.transform, and Unity retargets that to the attached Rigidbody's
             // transform when the collider has no body of its own - which, for a hitbox
             // parented into a dungeon tile, can be a body several levels up that carries
@@ -126,8 +130,13 @@ namespace Y4NGZCompany.Facility.Cameras
             breakable._health = CctvSecurityConfig.Current.CameraHealth;
             breakable._maxHealth = Mathf.Max(1f, breakable._health);
             BreakablesByIndex[camera.CameraIndex] = breakable;
+            breakable._hitSparks = FacilitySparksEffectBuilder.BuildSparks(target.transform, "CameraHitSparks");
+            breakable._hitSparks.transform.localPosition = localCenter;
+            breakable._breakSparks = FacilitySparksEffectBuilder.BuildSparks(target.transform, "CameraBreakSparks", 2f);
+            breakable._breakSparks.transform.localPosition = localCenter;
             breakable.EnsureHitSource();
             FacilityAudioClipLoader.Request(breakable, HitAudioFileName, clip => breakable._hitClip = clip);
+            FacilityAudioClipLoader.Request(breakable, BreakAudioFileName, clip => breakable._breakClip = clip);
             FacilityAudioClipLoader.Request(breakable, StaticAudioFileName, breakable.OnStaticClipLoaded);
 
             if (ShouldLogVerbose())
@@ -348,10 +357,16 @@ namespace Y4NGZCompany.Facility.Cameras
 
             int damage = Mathf.Max(1, force);
             _health -= damage;
-            PlayHitSfx();
+            if (playHitSFX)
+                PlayHitSfx();
+            if (_hitSparks != null)
+            {
+                _hitSparks.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                _hitSparks.Play();
+            }
             PlayHitFeedback(hitDirection);
 
-            // #563: the first hit on each camera always logs, verbose or not. "I swung and
+            // The first hit on each camera always logs, verbose or not. "I swung and
             // nothing happened" is indistinguishable in a log from "the hitbox was never
             // reached", and that ambiguity is exactly what this line exists to remove; the
             // once-per-camera gate keeps a sustained beating from flooding the file.
@@ -380,6 +395,15 @@ namespace Y4NGZCompany.Facility.Cameras
             _breakRequested = true;
             _broken = true;
             _camera.MarkSecurityBroken();
+            if (_hitSparks != null)
+                _hitSparks.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            if (_breakSparks != null)
+            {
+                _breakSparks.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                _breakSparks.Play();
+            }
+            if (_hitSource != null && _breakClip != null)
+                _hitSource.PlayOneShot(_breakClip, 1f);
             CctvSecurityCameraRegistry.MarkCameraBroken(_camera);
             QuadCameraAssignment.OnCameraBroken(_camera);
             StartCoroutine(RunShutdownSequence());
@@ -428,64 +452,15 @@ namespace Y4NGZCompany.Facility.Cameras
             ConfigureSpatialSource(_hitSource, HitVolume, 0.75f, 12f, loop: false);
         }
 
-        // #563: a hit must never be silent. The bundled wood-hit clip loads asynchronously
-        // and can fail outright, and the old body simply skipped the one-shot when it was
-        // missing - so a camera that had lost its clip absorbed swings with no sound at
-        // all. Vanilla's own surface hit SFX is the fallback; if even that is unreachable
-        // the failure is logged once instead of disappearing.
         private void PlayHitSfx()
         {
-            EnsureHitSource();
-            // Unity's overloaded != , not ??: a destroyed clip is fake-null and the
-            // null-coalescing operator would hand it straight to PlayOneShot.
-            AudioClip clip = _hitClip != null ? _hitClip : ResolveFallbackHitClip();
-            if (clip != null)
-            {
-                _hitSource.PlayOneShot(clip, 1f);
-                return;
-            }
-
-            if (!_silentHitWarned)
-            {
-                _silentHitWarned = true;
-                SurveillanceBootstrap.Log?.LogWarning(
-                    $"[LethalCCTV] Camera hit SFX unavailable ('{HitAudioFileName}' not loaded and no vanilla "
-                    + "footstep surface clip resolved); camera hits are silent this session.");
-            }
+            if (_hitSource != null && _hitClip != null)
+                _hitSource.PlayOneShot(_hitClip, 1f);
         }
 
-        // StartOfRound.footstepSurfaces is the same table Shovel.HitShovel plays its
-        // surface impact from, so this is a clip vanilla itself uses for melee contact and
-        // is guaranteed loaded whenever a round is running.
-        private static AudioClip ResolveFallbackHitClip()
-        {
-            if (_fallbackHitClipResolved)
-                return _fallbackHitClip;
-
-            StartOfRound round = StartOfRound.Instance;
-            FootstepSurface[] surfaces = round != null ? round.footstepSurfaces : null;
-            if (surfaces != null)
-            {
-                for (int i = 0; i < surfaces.Length; i++)
-                {
-                    if (surfaces[i] != null && surfaces[i].hitSurfaceSFX != null)
-                    {
-                        _fallbackHitClip = surfaces[i].hitSurfaceSFX;
-                        break;
-                    }
-                }
-            }
-
-            // Only latch once a round exists; before that the table is legitimately null
-            // and a permanent cache of "nothing" would outlive the reason for it.
-            _fallbackHitClipResolved = round != null;
-            return _fallbackHitClip;
-        }
-
-        // The three non-audio halves of "that swing landed": the lens glitches, the head
-        // physically flinches, and past half damage the housing starts smoking. All local
-        // to the client that registered the hit, which is the same client vanilla runs
-        // Shovel.HitShovel and ShotgunItem's damage pass on.
+        // Alongside the hit sparks, a registered swing glitches the lens, kicks the
+        // head, and starts smoke past half damage. These are local to the client that
+        // registered the hit, as with vanilla's shovel and shotgun damage passes.
         private void PlayHitFeedback(Vector3 hitDirection)
         {
             float damage01 = Mathf.Clamp01(1f - Mathf.Max(0f, _health) / Mathf.Max(1f, _maxHealth));
@@ -583,6 +558,7 @@ namespace Y4NGZCompany.Facility.Cameras
             source.minDistance = minDistance;
             source.maxDistance = maxDistance;
             source.dopplerLevel = 0f;
+            SecurityDroneAssets.RouteToWorldMixer(source);
         }
     }
 }

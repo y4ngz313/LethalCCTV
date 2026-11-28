@@ -9,22 +9,21 @@ namespace Y4NGZCompany.Core
     /// <summary>
     /// #600. A modpack or a hand-built profile can resolve an OLDER copy of one of our hard
     /// dependencies than we compiled against, because some other mod pins it: LethalPhones,
-    /// for example, pins Evaisa-LethalLib-0.16.2 and Rune580-LethalCompany_InputUtils-0.6.3,
-    /// and Gale happily resolves those over our 1.2.0 / 0.7.13.
+    /// for example, pins Rune580-LethalCompany_InputUtils-0.6.3,
+    /// and Gale happily resolves that over our 0.7.13.
     ///
     /// BepInEx does not check dependency *versions* for us — <c>BepInDependency</c> without a
     /// version range is satisfied by any build carrying the GUID — so the first sign of the
     /// mismatch is a <see cref="TypeLoadException"/> or <see cref="MissingMethodException"/>
     /// deep inside our own code, naming a type the user has never heard of. Worse, the old
     /// dependency itself may simply have failed to load against the current game, in which
-    /// case its API calls succeed and quietly do nothing (LethalLib 0.16.2's terminal patches
-    /// never run, so a store registration made through it never materialises).
+    /// case its API calls succeed and quietly do nothing.
     ///
     /// This audit runs once at plugin Awake and turns that into one loud, readable error line
     /// per outdated package. It changes no behaviour when every dependency is current.
     ///
     /// Caveat worth knowing before adding entries: the version compared here is the plugin's
-    /// own <c>BepInPlugin</c> version, which for these five packages matches the Thunderstore
+    /// own <c>BepInPlugin</c> version, which for these three packages matches the Thunderstore
     /// version. A package whose internal version lags its listing would produce a false
     /// positive, so only add dependencies whose numbering is known to line up.
     /// </summary>
@@ -33,12 +32,10 @@ namespace Y4NGZCompany.Core
         /// <summary>The one sentence every mismatch ends with. Users read this, not the stack.</summary>
         internal const string UpdateAdvice =
             "Update it in your mod manager; another installed mod may be pinning an old version " +
-            "(e.g. LethalPhones pins LethalLib 0.16.2 / InputUtils 0.6.3).";
+            "(e.g. LethalPhones pins InputUtils 0.6.3).";
 
-        internal const string LethalLibGuid = "evaisa.lethallib";
         internal const string InputUtilsGuid = "com.rune580.LethalCompanyInputUtils";
         internal const string CSyncGuid = "com.sigurd.csync";
-        internal const string LethalNetworkApiGuid = "LethalNetworkAPI";
         internal const string DawnLibGuid = "com.github.teamxiaolan.dawnlib";
 
         /// <summary>
@@ -50,14 +47,10 @@ namespace Y4NGZCompany.Core
         /// </summary>
         private static readonly Requirement[] LethalCCTVRequirements =
         {
-            new Requirement(LethalLibGuid, "LethalLib", "1.2.0",
-                "the CCTV Terminal will be missing from the ship store"),
             new Requirement(InputUtilsGuid, "LethalCompanyInputUtils", "0.7.13",
                 "the CCTV monitor's keyboard controls will not work"),
             new Requirement(CSyncGuid, "CSync", "5.0.1",
                 "host-synced CCTV config values may fail to sync"),
-            new Requirement(LethalNetworkApiGuid, "LethalNetworkAPI", "3.4.2",
-                "CCTV networking may fail in multiplayer"),
             new Requirement(DawnLibGuid, "DawnLib", "0.9.25",
                 "facility CCTV content may fail to register"),
         };
@@ -108,22 +101,6 @@ namespace Y4NGZCompany.Core
                 return description;
 
             return null;
-        }
-
-        /// <summary>
-        /// True when the plugin is registered but has no live instance — i.e. BepInEx accepted
-        /// the assembly and then its own <c>Awake</c> threw, which is exactly how LethalLib
-        /// 0.16.2 fails on the current game (TypeLoadException on DunGen.TileSet). A GUID
-        /// presence check cannot see this; the null instance can.
-        /// </summary>
-        internal static bool IsLoadedButDead(string guid)
-        {
-            if (guid == null || Chainloader.PluginInfos == null)
-                return false;
-
-            return Chainloader.PluginInfos.TryGetValue(guid, out PluginInfo info) &&
-                   info != null &&
-                   info.Instance == null;
         }
 
         private static Version TryGetInstalledVersion(string guid)

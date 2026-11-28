@@ -10,15 +10,14 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// Phase 1.5 standalone CCTV monitor: 4 Quad MeshRenderers bound to runtime-cloned
+    /// Standalone CCTV monitor: 4 Quad MeshRenderers bound to runtime-cloned
     /// HDRP/Unlit materials, each material's texture slot pointing at one of 4
     /// RenderTextures. Rendering goes through the same HDRP shader path vanilla LC's
-    /// on-wall map screen uses — closing the wrong-pipeline display bug (Bug B / Mistake
-    /// 12) that Phase 1's Canvas+RawImage architecture surfaced as uniform whiteout.
+    /// on-wall map screen uses, so the quads do not whiteout the way a Canvas+RawImage did.
     ///
-    /// Phase 1.5a adds: HDMaterial.ValidateMaterial to honour the _DOUBLESIDED_ON keyword,
-    /// a static 4×4 black RT shared by empty slots on the last page, a TMP 3D page
-    /// indicator below the 2×2 grid, and BindRTToSlot / BindEmptyToSlot APIs that
+    /// HDMaterial.ValidateMaterial honours the _DOUBLESIDED_ON keyword, empty slots on the
+    /// last page share a static 4×4 black RT, a TMP 3D page indicator sits below the 2×2
+    /// grid, and BindRTToSlot / BindEmptyToSlot are the APIs
     /// QuadCameraAssignment calls during page rotation.
     /// </summary>
     internal static partial class QuadMonitor
@@ -47,24 +46,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const int MIN_RT_WIDTH = 64;
         private const int MAX_RT_WIDTH = 1024;
 
-        // Empty-slot fallback RT. Deliberately plain black: the old generated
-        // standby target looked like a strange camera overlay in focus mode.
+        // Empty-slot fallback RT. Deliberately plain black.
         private const int EMPTY_RT_SIZE = 256;
 
         // TMP page indicator placement: just below the 2×2 grid (grid bottom = -QUADRANT_HEIGHT_M),
-        // with a small margin. Font size in world units (3D TextMeshPro). 0.0.12 — scaled
-        // ×0.30 with the grid; the indicator sits below the TV chassis. Phase 3 may move
-        // it into a header strip inside the TV bezel.
+        // with a small margin. Font size in world units (3D TextMeshPro); the indicator sits
+        // below the TV chassis.
         private const float PAGE_INDICATOR_MARGIN_M = 0.035f;
         private const float PAGE_INDICATOR_FONT_SIZE = 0.034f;
 
-        // Phase 1.7 — per-quad camera-number label. Parented to MonitorRoot (not the
+        // Per-quad camera-number label. Parented to MonitorRoot (not the
         // Quadrant) at the quad's top-left interior corner with a small +Z offset so it
         // sits microscopically in front of the quad mesh. Identity localScale avoids the
         // Quadrant's non-uniform scale stretching the text vertically. The night-vision
         // shader applies only to the quad's HDRP/Unlit-cloned material; the label uses
-        // TMP's own fontMaterial and is therefore unaffected by grayscale/gain. 0.0.12 —
-        // scaled ×0.30 with the grid. Phase 2 will revisit label sync + sizing.
+        // TMP's own fontMaterial and is therefore unaffected by grayscale/gain.
         private const float LABEL_INSET_X_M = 0.018f;
         private const float LABEL_INSET_Y_M = 0.018f;
         private const float LABEL_FORWARD_Z_OFFSET_M = 0.005f;
@@ -80,16 +76,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static GameObject MonitorRoot { get; private set; }
         internal static Material[] QuadMaterials { get; private set; }
 
-        // Phase 1.7b — current display texture per slot, mirrored to MonitorFocus
-        // overlay RawImages on every transition. With dual-RT there are three RTs
+        // Current display texture per slot, mirrored to
+        // CCTVVanillaMonitorDisplay on every transition. With dual-RT there are three RTs
         // per slot (RawRTs[i], QuadRTs[i] display, shared _emptySlotBlackRT); this
-        // tracks which one is the active display target so the focus overlay never
+        // tracks which one is the active display target so no reader
         // shows a stale baked frame after a slot goes empty.
         private static Texture[] _slotCurrentDisplayTex = new Texture[4];
 
-        // T8 — per-slot wall-side outline material. NEVER bound to any RT and
+        // Per-slot wall-side outline material. NEVER bound to any RT and
         // NEVER consumed by BindRTToSlot / BindEmptyToSlot / ApplyNightVisionParams.
-        // Requirement B: outline lives on a separate mesh with a separate material;
+        // The outline lives on a separate mesh with a separate material;
         // the shared QuadRTs are untouched. PaneHighlight reads this array to
         // tint the active slot.
         internal static Material[] QuadOutlineMaterials { get; private set; }
@@ -97,9 +93,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // Outline visual constants. The outline quad sits microscopically behind
         // the main quad in monitor-local Z (smaller Z = farther from viewer
         // given the main-quad +Z normal), and is slightly larger in XY so the
-        // border peeks out around the main quad's edges when colored. 0.0.12 —
-        // border scaled ×0.30 with the grid; Z offset unchanged (it's a
-        // z-fight clearance margin, not a visual size).
+        // border peeks out around the main quad's edges when colored. The Z offset
+        // is a z-fight clearance margin, not a visual size.
         private const float OUTLINE_BORDER_M = 0.012f;
         private const float OUTLINE_Z_OFFSET_M = 0.0005f;
         private static readonly string[] DisplayTexturePropertyNames =

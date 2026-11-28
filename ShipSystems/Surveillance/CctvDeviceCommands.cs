@@ -1,15 +1,14 @@
 using System;
 using System.Collections.Generic;
 using GameNetcodeStuff;
-using LethalNetworkAPI;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 using Y4NGZCompany.Facility.Cameras;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    [Serializable]
     public sealed class CctvDeviceCommandMessage
     {
         public bool IsResult;
@@ -17,12 +16,44 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public ulong TargetId, ClientId;
         public int CameraIndex, MapSeed;
         public Vector3 CameraPosition, Direction;
+
+        internal static void Write(FastBufferWriter writer, CctvDeviceCommandMessage message)
+        {
+            writer.WriteValueSafe(message.IsResult);
+            CctvMessageChannel.WriteString(writer, message.RequestId);
+            CctvMessageChannel.WriteString(writer, message.Code);
+            CctvMessageChannel.WriteString(writer, message.Command);
+            CctvMessageChannel.WriteString(writer, message.Status);
+            writer.WriteValueSafe(message.TargetId);
+            writer.WriteValueSafe(message.ClientId);
+            writer.WriteValueSafe(message.CameraIndex);
+            writer.WriteValueSafe(message.MapSeed);
+            writer.WriteValueSafe(message.CameraPosition);
+            writer.WriteValueSafe(message.Direction);
+        }
+
+        internal static CctvDeviceCommandMessage Read(FastBufferReader reader)
+        {
+            var message = new CctvDeviceCommandMessage();
+            reader.ReadValueSafe(out message.IsResult);
+            message.RequestId = CctvMessageChannel.ReadString(reader);
+            message.Code = CctvMessageChannel.ReadString(reader);
+            message.Command = CctvMessageChannel.ReadString(reader);
+            message.Status = CctvMessageChannel.ReadString(reader);
+            reader.ReadValueSafe(out message.TargetId);
+            reader.ReadValueSafe(out message.ClientId);
+            reader.ReadValueSafe(out message.CameraIndex);
+            reader.ReadValueSafe(out message.MapSeed);
+            reader.ReadValueSafe(out message.CameraPosition);
+            reader.ReadValueSafe(out message.Direction);
+            return message;
+        }
     }
 
     /// <summary>Local selection; host validation and vanilla device execution.</summary>
     internal static class CctvDeviceCommands
     {
-        private static LNetworkMessage<CctvDeviceCommandMessage> _channel;
+        private static CctvMessageChannel<CctvDeviceCommandMessage> _channel;
         private static readonly Dictionary<ulong, float> NextRequest = new Dictionary<ulong, float>();
         private static readonly Dictionary<ulong, string> LastRequest = new Dictionary<ulong, string>();
 
@@ -31,7 +62,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_channel != null) return;
             try
             {
-                _channel = LNetworkMessage<CctvDeviceCommandMessage>.Connect("y4ngz_cctv_device_v1",
+                _channel = new CctvMessageChannel<CctvDeviceCommandMessage>("y4ngz_cctv_device_v1",
+                    CctvDeviceCommandMessage.Write, CctvDeviceCommandMessage.Read,
                     onServerReceived: ReceiveRequest, onClientReceived: ReceiveResult);
             }
             catch (Exception ex)
@@ -50,7 +82,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void Shutdown()
         {
             Reset();
-            _channel?.ClearSubscriptions();
+            _channel?.Shutdown();
             _channel = null;
             CctvDeviceCommandLine.Shutdown();
         }
@@ -140,7 +172,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return "OPERATOR REQUIRED";
             Transform station = CCTVOperatorStation.OperatorPoseAnchor;
             if (station == null || Vector3.Distance(player.transform.position, station.position) > 5f) return "OPERATOR OUT OF RANGE";
-            if (!CCTVShipSystemsBridge.CanUseRemoteOperations(out string blocked)) return blocked;
             if (SurveillanceBootstrap.Config?.AllowTargetScanning?.Value == false) return "TARGET COMMANDS DISABLED BY HOST";
             if (!CCTVShipSystemsBridge.IsShipPowerOnline()) return "NO SHIP POWER";
             CCTVCamera camera = null;
@@ -174,12 +205,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (action == CctvDeviceAction.Cooldown) return "DEVICE IN COOLDOWN";
             if (target.isBigDoor)
             {
-                if (!CCTVShipSystemsBridge.TrySpendRemoteOperationPower()) return "INSUFFICIENT POWER";
                 target.SetDoorLocalClient(true);
                 return target.isDoorOpen ? "DOOR OPEN" : "DOOR DID NOT OPEN";
             }
             if (turret == null || target.codeAccessCooldownTimer <= 0f) return "DEVICE UNAVAILABLE";
-            if (!CCTVShipSystemsBridge.TrySpendRemoteOperationPower()) return "INSUFFICIENT POWER";
             target.CallFunctionFromTerminal();
             return !turret.turretActive && target.inCooldown ? "TURRET TEMPORARILY DISABLED" : "DEVICE DID NOT RESPOND";
         }

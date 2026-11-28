@@ -14,7 +14,6 @@ namespace Y4NGZCompany.Facility.Security
         public const int VaultCodeDigits = StashCodeDigits;
         public const int MaxMainframeAttempts = 4;
         public const float MainframeLockoutSeconds = 60f;
-        public const float AlarmTickIntervalSeconds = 0.4f;
 
         private static bool _initialized;
         private static bool _vaultCodesConfigured;

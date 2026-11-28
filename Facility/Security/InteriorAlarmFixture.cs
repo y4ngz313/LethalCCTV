@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using BepInEx;
+using DunGen;
 using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.Rendering;
@@ -43,13 +44,11 @@ namespace Y4NGZCompany.Facility.Security
         // global Time.unscaledTime so every camera lens and every light bar
         // blinks on the same clock/frequency during an alarm.
         private const float AlarmStrobePeriodSeconds = 0.18f;
-        // Applied on top of the config volume: the siren was judged ~15% too
-        // loud in play, and lowering the multiplier (not the config default)
-        // reaches existing installs whose profile already stores the old value.
+        // Scales the config volume down; a constant (not the config default) reaches
+        // installs whose profile already stores a volume.
         private const float AlarmVolumeScale = 0.85f;
-        // #466: a further -20% on top of the above, for the same reason and by the same
-        // route - the siren was still overbearing once alarms became frequent, and a
-        // constant reaches profiles that already store a hand-set Wall Alarm Volume.
+        // A further -20% on top of AlarmVolumeScale, by the same route: a constant reaches
+        // profiles that already store a hand-set Wall Alarm Volume.
         private const float AlarmVolumeRebalance = 0.8f;
         // End-of-alarm ramp. The stop is allowed early at a loudness valley
         // (between beeps) once most of the ramp has elapsed, so the tail
@@ -58,6 +57,15 @@ namespace Y4NGZCompany.Facility.Security
         private const float AlarmFadeOutSeconds = 1.1f;
         private const float FadeOutValleyLoudness = 0.22f;
         private const float FadeOutMinFractionForValleyStop = 0.35f;
+        // A camera lock holds the bar steady red, between the idle glow and the alarm
+        // strobe's peak. The native-emissive clone puts each lamp's own captured level on the red
+        // channel; the synthetic fallback runs its red at a fixed steady pulse.
+        private const float TripRedNativeEmissiveFactor = 1.6f;
+        private const float TripRedNativeLightFactor = 1.2f;
+        private const float TripRedSyntheticPulse = 0.6f;
+
+        // Every enabled bar, for the lock's nearest-bar pick (CctvTripTileReaction).
+        private static readonly List<InteriorAlarmFixture> Registered = new List<InteriorAlarmFixture>();
 
         private static bool _loadStarted;
         private static bool _loadFailed;
@@ -77,6 +85,48 @@ namespace Y4NGZCompany.Facility.Security
         private float _nativeLightBaseIntensity;
         private bool _usingNativeLight;
         private float _fadeOutStartedAt = -1f;
+        private readonly CctvTripTileReactionModel.BarOverride _tripOverride = new CctvTripTileReactionModel.BarOverride();
+        private bool _tripRedShown;
+        private Tile _owningTile;
+        private bool _owningTileResolved;
+
+        internal static IReadOnlyList<InteriorAlarmFixture> RegisteredFixtures => Registered;
+
+        /// <summary>Bumped whenever a bar joins or leaves <see cref="RegisteredFixtures"/>, so a lock
+        /// still waiting for its bar (the spawner builds bars over several frames) retries only then.</summary>
+        internal static int RegistryVersion { get; private set; }
+
+        /// <summary>The DunGen tile the bar hangs in (the spawner parents it to the tile before it adds
+        /// this component), looked up once.</summary>
+        internal Tile OwningTile
+        {
+            get
+            {
+                if (!_owningTileResolved)
+                {
+                    _owningTileResolved = true;
+                    _owningTile = GetComponentInParent<Tile>();
+                }
+
+                return _owningTile;
+            }
+        }
+
+        private void OnEnable()
+        {
+            if (!Registered.Contains(this))
+            {
+                Registered.Add(this);
+                RegistryVersion++;
+            }
+        }
+
+        private void OnDisable()
+        {
+            EndTripRed();
+            if (Registered.Remove(this))
+                RegistryVersion++;
+        }
 
         internal void Initialize(bool repairImportedMaterials = true, bool scaleNativeEmissive = false)
         {
@@ -371,34 +421,6 @@ namespace Y4NGZCompany.Facility.Security
                 material.SetFloat(property, value);
         }
 
-        private static void ConfigureAlarmEmissionMaterial(Material material)
-        {
-            if (material == null) return;
-
-            material.EnableKeyword("_EMISSION");
-            SetTextureIfPresent(material, "_EmissiveColorMap", Texture2D.whiteTexture);
-            SetColorIfPresent(material, "_EmissionColor", Color.black);
-            SetColorIfPresent(material, "_EmissiveColor", Color.black);
-            SetColorIfPresent(material, "_EmissiveColorLDR", Color.black);
-            SetFloatIfPresent(material, "_EmissiveIntensity", 0f);
-            SetFloatIfPresent(material, "_UseEmissiveIntensity", 1f);
-            ValidateAlarmMaterial(material);
-        }
-
-        private static void ValidateAlarmMaterial(Material material)
-        {
-            if (material == null) return;
-
-            try
-            {
-                HDMaterial.ValidateMaterial(material);
-            }
-            catch
-            {
-                // Non-HDRP fallback shaders do not need HDRP material validation.
-            }
-        }
-
         private void Update()
         {
             bool securityActive = CctvSecurityDirector.IsTimedAlarmActive || MainframeProtocolDirector.IsProtocolAlarmVisualActive;
@@ -409,6 +431,9 @@ namespace Y4NGZCompany.Facility.Security
             // both somehow apply, so the klaxon still means "camera saw you".
             bool meltdownActive = !securityActive && FacilityMeltdownCompat.EmergencyLightsOn;
             bool active = securityActive || meltdownActive;
+            // A camera lock's steady red, outranked by the siren, a protocol alarm and
+            // the meltdown warning; it ends at the lock's end on the server clock.
+            bool tripRed = ResolveTripRed(active);
 
             // Audio follows security only — the meltdown blink is silent, and Meltdown's
             // own announcer and music carry that sequence.
@@ -430,7 +455,11 @@ namespace Y4NGZCompany.Facility.Security
                 ? (active ? (strobeOn ? 1f : 0.12f) : 0f)
                 : pulse;
 
-            if (_usingNativeLight)
+            if (tripRed)
+            {
+                ApplyTripRedLight(configuredLightScale);
+            }
+            else if (_usingNativeLight)
             {
                 // Idle: authored vanilla brightness. Alarm: strobe between a
                 // near-vanilla floor and a bright peak, synced to the cameras.
@@ -481,10 +510,107 @@ namespace Y4NGZCompany.Facility.Security
                 }
             }
 
-            if (alreadyAppliedIdleEmission)
+            // The trip red wrote its emission once, on its first frame.
+            if (tripRed || alreadyAppliedIdleEmission)
                 return;
 
             ApplyAlarmEmission(nativePulse);
+        }
+
+        /// <summary>
+        /// Every peer: holds this bar steady red until <paramref name="untilServerTime"/>
+        /// (<see cref="CctvSecurityDirector.SecurityTimeSeconds"/>). The first call saves the
+        /// light's colour; an overlapping call only extends the end and keeps that first colour.
+        /// </summary>
+        internal void ShowTripRed(float untilServerTime)
+        {
+            Color current = _redLight != null ? _redLight.color : Color.red;
+            _tripOverride.Begin(CctvSecurityDirector.SecurityTimeSeconds(), untilServerTime,
+                new CctvTripTileReactionModel.Rgba(current.r, current.g, current.b, current.a));
+        }
+
+        /// <summary>Ends the trip red now; the light gets back the colour saved at the
+        /// first <see cref="ShowTripRed"/> and the next frame rewrites the normal emission.</summary>
+        internal void EndTripRed()
+        {
+            if (!_tripOverride.End(out CctvTripTileReactionModel.Rgba saved))
+                return;
+            if (_tripRedShown)
+                LeaveTripRed(saved);
+        }
+
+        // Per frame, before the light and emission writes: the lock's end ends the override, an
+        // alarm hands the bar back to its strobe path (the override keeps its saved colour), and
+        // the first red frame writes the red colour and emission.
+        private bool ResolveTripRed(bool alarm)
+        {
+            if (!_tripOverride.Active)
+                return false;
+
+            float now = CctvSecurityDirector.SecurityTimeSeconds();
+            if (_tripOverride.IsExpired(now))
+            {
+                EndTripRed();
+                return false;
+            }
+
+            bool tripRed = _tripOverride.Resolve(now, alarm) == CctvTripTileReactionModel.BarMode.TripRed;
+            if (tripRed && !_tripRedShown)
+                EnterTripRed();
+            else if (!tripRed && _tripRedShown)
+                LeaveTripRed(_tripOverride.SavedColour);
+            return tripRed;
+        }
+
+        private void EnterTripRed()
+        {
+            _tripRedShown = true;
+            if (_redLight != null)
+                _redLight.color = Color.red;
+            ApplyTripRedEmission();
+        }
+
+        // Back to the normal path: the light takes the saved colour and the idle or alarm emission
+        // is written fresh on the next emission pass.
+        private void LeaveTripRed(CctvTripTileReactionModel.Rgba saved)
+        {
+            _tripRedShown = false;
+            if (_redLight != null)
+                _redLight.color = new Color(saved.R, saved.G, saved.B, saved.A);
+            _lastAppliedPulse = -1f;
+        }
+
+        private void ApplyTripRedLight(float configuredLightScale)
+        {
+            if (_usingNativeLight)
+                SetNativeLightIntensity(_nativeLightBaseIntensity * TripRedNativeLightFactor * configuredLightScale);
+            else if (_redLight != null)
+                _redLight.intensity = TripRedSyntheticPulse * CctvSecurityConfig.Current.AlarmLightIntensity * AlarmRoomLightIntensityMultiplier;
+        }
+
+        private void ApplyTripRedEmission()
+        {
+            if (!_scaleNativeEmissive)
+            {
+                ApplyAlarmEmission(TripRedSyntheticPulse);
+                return;
+            }
+
+            float factor = TripRedNativeEmissiveFactor * Mathf.Max(0f, CctvSecurityConfig.Current.AlarmLightIntensity) / 8f;
+            Material[] materials = _alarmMaterials ?? Array.Empty<Material>();
+            for (int i = 0; i < materials.Length; i++)
+            {
+                Material material = materials[i];
+                if (material == null || i >= _baseEmissiveColors.Length) continue;
+                // Housing/frame materials stay as authored, as in the alarm pulse.
+                float level = _baseEmissiveColors[i].maxColorComponent;
+                if (level <= NativeEmissiveLampThreshold) continue;
+
+                if (material.HasProperty("_EmissiveColor"))
+                    material.SetColor("_EmissiveColor", new Color(level * factor, 0f, 0f, 1f));
+            }
+
+            _lastAppliedPulse = -1f;
         }
 
         private void ApplyAlarmEmission(float pulse)
@@ -581,8 +707,8 @@ namespace Y4NGZCompany.Facility.Security
                     : Color.black;
                 // A ~black baseline means housing/frame, not lamp: record
                 // black so the pulse skips the material entirely. Forcing a
-                // red baseline here (the old behaviour) is what made the
-                // whole asset flush red during an alarm.
+                // red baseline here would flush the whole asset red during an
+                // alarm.
                 if (baseline.maxColorComponent <= NativeEmissiveLampThreshold)
                     baseline = Color.black;
                 else

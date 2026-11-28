@@ -7,14 +7,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// control terminal are authored against a fixed design height and a runtime design width,
     /// so a dock of any aspect fills edge to edge instead of aspect-fitting into a letterbox.
     /// The constants and the dock resolve used to be copied between the two overlays and had
-    /// already drifted apart, so they live here once.
+    /// already drifted apart, so they live here once. The design constants and the pure dock
+    /// math sit in CrtDockLayout.Math.cs so the regression harness can run them without Unity.
     /// </summary>
-    internal static class CrtDockLayout
+    internal static partial class CrtDockLayout
     {
-        internal const float DesignHeight = 356f;
-        internal const float DefaultDesignWidth = 680f;
-        internal const float MinDesignWidth = 400f;
-        internal const float MaxDesignWidth = 1100f;
         internal const float ContentInset = 22f;
         internal const float FrameInset = 12f;
 
@@ -63,16 +60,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             rootRect.pivot = new Vector2(0.5f, 0.5f);
             rootRect.anchoredPosition = anchoredPosition;
 
-            float dockWidth = Mathf.Max(1f, dockSize.x);
-            float dockHeight = Mathf.Max(1f, dockSize.y);
-            float resolved = Mathf.Clamp(DesignHeight * (dockWidth / dockHeight), MinDesignWidth, MaxDesignWidth);
+            float resolved = ResolveDesignWidth(dockSize.x, dockSize.y);
             bool changed = Mathf.Abs(resolved - currentDesignWidth) > 0.5f;
             if (changed)
                 designWidth = resolved;
 
-            // Height drives the scale so glyph sizes stay predictable; the width term only bites
-            // for docks whose aspect fell outside the design-width clamp.
-            scale = Mathf.Min(dockHeight / DesignHeight, dockWidth / designWidth);
+            scale = ResolveScale(dockSize.x, dockSize.y, designWidth);
             return changed;
         }
 

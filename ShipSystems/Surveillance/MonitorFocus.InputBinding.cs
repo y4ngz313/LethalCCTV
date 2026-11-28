@@ -9,10 +9,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static partial class MonitorFocus
     {
         /// <summary>
-        /// #600. True when <see cref="LethalCCTVInputActions"/> could not be constructed, which
+        /// True when <see cref="LethalCCTVInputActions"/> could not be constructed, which
         /// in practice means an InputUtils older than the one we compile against won the version
         /// resolution (0.6.3 has no <c>BindingPathEnums.KeyboardControl</c>, so the type fails to
-        /// load). Everything else in the focus overlay still initialises; only the keyboard
+        /// load). Everything else in MonitorFocus still initialises; only the keyboard
         /// bindings are gone.
         /// </summary>
         internal static bool InputBindingsUnavailable { get; private set; }
@@ -30,6 +30,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static bool TryBindInputActions()
         {
+            RadarTargetSync.Initialize();
+            CCTVStationEvents.ChairEntered -= OnRadarSyncChairEntered;
+            CCTVStationEvents.ChairExited -= OnRadarSyncChairExited;
+            CCTVStationEvents.ChairEntered += OnRadarSyncChairEntered;
+            CCTVStationEvents.ChairExited += OnRadarSyncChairExited;
             try
             {
                 BindInputActionsCore();
@@ -60,6 +65,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static void UnbindInputActions()
         {
+            CCTVStationEvents.ChairEntered -= OnRadarSyncChairEntered;
+            CCTVStationEvents.ChairExited -= OnRadarSyncChairExited;
+            OnRadarSyncChairExited(null);
+            RadarTargetSync.Shutdown();
             if (_inputActions == null)
                 return;
 
@@ -85,12 +94,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _inputActions.CycleActiveNext.performed -= OnCycleActiveNextPerformed;
             _inputActions.PagePrev.performed -= OnPagePrevPerformed;
             _inputActions.PageNext.performed -= OnPageNextPerformed;
-            _inputActions.HackSubmitEnter.performed -= OnHackSubmitPerformed;
-            _inputActions.HackSubmitNumpadEnter.performed -= OnHackSubmitPerformed;
+            _inputActions.PageUpKey.performed -= OnPageUpKeyPerformed;
+            _inputActions.PageDownKey.performed -= OnPageDownKeyPerformed;
             _inputActions.PingMarker.performed -= OnPingMarkerPerformed;
             _inputActions.WalkiePushToTalk.performed -= OnWalkiePushToTalkPerformed;
             _inputActions.WalkiePushToTalk.canceled -= OnWalkiePushToTalkCanceled;
-            _inputActions.ToggleControlsOverlayKey.performed -= OnToggleControlsOverlayPerformed;
         }
 
         /// <summary>
@@ -109,18 +117,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _inputActions = new LethalCCTVInputActions();
             _inputActions.ExitFocusKeyE.performed += OnExitFocusPerformed;
             _inputActions.ExitFocusKeyEscape.performed += OnExitFocusPerformed;
-            // Arrow rebind (T6b): ←/→ cycle the active pane, ↑/↓ page.
-            // Breaking change vs Phase 1.5a paging bindings — release note.
+            // ←/→ cycle the active pane, ↑/↓ page.
             _inputActions.CycleActivePrev.performed += OnCycleActivePrevPerformed;
             _inputActions.CycleActiveNext.performed += OnCycleActiveNextPerformed;
             _inputActions.PagePrev.performed += OnPagePrevPerformed;
             _inputActions.PageNext.performed += OnPageNextPerformed;
-            _inputActions.HackSubmitEnter.performed += OnHackSubmitPerformed;
-            _inputActions.HackSubmitNumpadEnter.performed += OnHackSubmitPerformed;
+            _inputActions.PageUpKey.performed += OnPageUpKeyPerformed;
+            _inputActions.PageDownKey.performed += OnPageDownKeyPerformed;
             _inputActions.PingMarker.performed += OnPingMarkerPerformed;
             _inputActions.WalkiePushToTalk.performed += OnWalkiePushToTalkPerformed;
             _inputActions.WalkiePushToTalk.canceled += OnWalkiePushToTalkCanceled;
-            _inputActions.ToggleControlsOverlayKey.performed += OnToggleControlsOverlayPerformed;
         }
     }
 }

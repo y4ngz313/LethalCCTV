@@ -9,11 +9,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     public partial class LethalCCTVConfig
     {
-        // The six "83 - CCTV - Ship Monitor" transform entries were promoted to
-        // constants on LethalCCTVConfig for 1.0 (#575), and with them went the
-        // hot-reload event: there is no longer a runtime value to reload. See
-        // MonitorPosition / MonitorRotation in LethalCCTVConfig.Core.cs.
-
         [SyncedEntryField] public SyncedEntry<bool> ShipStartsWithCctvTerminal;
 
         // Seller registration is identical on every peer, regardless of this host setting.
@@ -29,18 +24,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDefinition(GeneralSection, "CCTV Terminal Price"),
                 200,
                 new ConfigDescription(
-                    "Credits the CCTV terminal costs in the ship store when Ship Starts With CCTV Terminal is off; the default is 200, and a change takes effect the next time you start the game. If both Y4NGZ Ship Systems and the Y4NGZ terminal shop are installed, their shop uses its own price instead. Host decides."));
+                    "Credits the vanilla store, and any terminal that lists vanilla unlockables such as ShipSystems, charges for the CCTV terminal when Ship Starts With CCTV Terminal is off. The default is 200; a change applies the next time the store shows or sells the terminal. Host decides."));
         }
 
         private void BindShipMonitorHijack(ConfigFile cfg)
         {
-            // === Phase 2 — Ship-Side Hijack ===
-            CycleSeconds = cfg.BindSyncedEntry(
-                new ConfigDefinition(ShipMonitorSection, "Camera Cycle Seconds"),
-                8.0f,
-                new ConfigDescription("Seconds before the ship monitor moves on to the next camera; everyone on the ship sees the same camera at the same time. The default is 8. Host decides."));
-
-            // === #597 — GeneralImprovements "UseBetterMonitors" screen placement ===
+            // === GeneralImprovements "UseBetterMonitors" screen placement ===
             // Deliberately NOT synced. GI's UseBetterMonitors / AddMoreBetterMonitors are
             // per-client settings, so a host that runs 14 screens and a client that runs 9
             // do not even have the same set of indices; forcing one client's choice onto
@@ -60,6 +49,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDescription(
                     "Picks which General Improvements screen shows the radar, using the same numbers as General Improvements Feed Screen: 0 is its first monitor (ShipMonitor1), 12 and 13 are the big left and right screens when its extra monitors are on, and -2 is its big middle map screen. At the default of -1 the mod chooses, which puts the radar on the big right screen; picking the same screen as the feed leaves the radar off, and this is only used when General Improvements replaces the monitor wall. Your own setting.",
                     new AcceptableValueRange<int>(-2, 13)));
+
+            // Own setting: it only gates this client's vanilla monitor cameras.
+            VanillaMonitorRenderGateEnabled = cfg.Bind(
+                ShipMonitorSection,
+                "Vanilla Monitor Render Gate",
+                true,
+                "Stops the vanilla ship monitor cameras (radar map, head cam, front-door and interior cams) from rendering while none of their screens is in your view within 20 m, you are not at the terminal and you are not seated at the CCTV station. Saves about 2 ms per frame away from the ship. Turn it off to restore vanilla behaviour. Your own setting.");
         }
     }
 }

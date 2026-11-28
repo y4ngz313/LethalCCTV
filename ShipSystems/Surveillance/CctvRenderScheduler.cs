@@ -2,54 +2,57 @@ using System;
 using System.Diagnostics;
 using UnityEngine;
 using Y4NGZCore.Modules;
+using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Cameras;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// #1219 G4. The only caller of <c>Camera.Render()</c> in LethalCCTV. Producers state
+    /// The only caller of <c>Camera.Render()</c> in LethalCCTV. Producers state
     /// what they want with <see cref="Request"/>; <see cref="Pump"/> runs once per frame at
     /// the end of <c>SurveillanceBootstrap.LateUpdateCore</c> and performs at most one
     /// manual render per <see cref="Time.frameCount"/>, across every producer.
     ///
     /// Cadence: a request is eligible once <c>cadenceSeconds</c> have passed since that
     /// producer's last render. A bypass request (dirty content, a switch flash, an outline
-    /// fade, an interactive turret) shortens the wait to
-    /// <see cref="DirtyBypassMinIntervalSeconds"/> but never below it, so animation cannot
-    /// turn into a per-frame render.
+    /// fade) shortens the wait to
+    /// <see cref="CctvRenderQueue.DirtyBypassMinIntervalSeconds"/> but never below it, so
+    /// animation cannot turn into a per-frame render.
+    ///
+    /// Unfocused budget: while the local player is not at the station
+    /// (<see cref="MonitorFocus.IsFocused"/> false), every wait is raised to one period of
+    /// <c>Unmanned Idle Render Hz</c> (1 s when that is 0), and no producer renders until that
+    /// period has passed since the last manual render of any producer, so the unmanned ship
+    /// monitors together stay within that rate.
     ///
     /// Fairness: eligible requests are served oldest-eligible first, ties by
-    /// <see cref="CctvRenderClient"/> order, so with four producers every eligible request is
-    /// served within four frames. A request stays pending until it is served or cancelled,
+    /// <see cref="CctvRenderClient"/> order, so with three producers every eligible request is
+    /// served within three frames while in station focus; unfocused, requests also wait out the
+    /// shared floor. A request stays pending until it is served or cancelled,
     /// so a delayed snapshot still lands; producers keep their own dirty flags until their
-    /// render callback actually runs.
+    /// render callback actually runs. The request state and selection live in
+    /// <see cref="CctvRenderQueue"/>.
     ///
     /// The render callbacks are fixed static methods held in one array, so requesting and
     /// pumping allocate nothing.
     /// </summary>
     internal static class CctvRenderScheduler
     {
-        internal const float DirtyBypassMinIntervalSeconds = 1f / 30f;
-        private const int ClientCount = 4;
-        private const int NotEligible = int.MaxValue;
+        private const int ClientCount = 3;
 
-        private struct ClientState
-        {
-            internal bool Pending;
-            internal bool Bypass;
-            internal float CadenceSeconds;
-            internal float LastRenderAt;
-            internal int EligibleSinceFrame;
-            internal long Renders;
-        }
-
-        private static readonly ClientState[] _clients = CreateClients();
+        private static readonly CctvRenderQueue Queue = new CctvRenderQueue(ClientCount);
         private static readonly string[] RenderErrorKeys =
         {
             "cctv.render.snapshot",
-            "cctv.render.turret",
             "cctv.render.left",
             "cctv.render.right",
+        };
+        // Nested timing names on the LateUpdate Slow/EXTREME line, CctvRenderClient order.
+        private static readonly string[] ClientStepNames =
+        {
+            "Pump.FeedSnapshot",
+            "Pump.LeftCompositor",
+            "Pump.RightCompositor",
         };
 
         // Each returns true when it issued a Camera.Render, false when its target has gone
@@ -57,7 +60,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static readonly Func<bool>[] _renderers =
         {
             QuadCameraAssignment.RenderScheduledFeedSnapshot,
-            ShipTurretController.RenderScheduledView,
             CCTVVanillaMonitorDisplay.RenderScheduledLeftCompositor,
             CCTVVanillaMonitorDisplay.RenderScheduledRightCompositor,
         };
@@ -69,12 +71,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static long TotalRenders { get; private set; }
         /// <summary>Highest number of manual renders observed in one frame; the contract is 1.</summary>
         internal static int MaxRendersInOneFrame { get; private set; }
-        internal static int LastRenderFrame => _lastRenderFrame;
         internal static long LastPumpElapsedTicks { get; private set; }
         internal static long WorstPumpElapsedTicks { get; private set; }
 
-        internal static long GetRenderCount(CctvRenderClient client) => _clients[(int)client].Renders;
-        internal static bool IsPending(CctvRenderClient client) => _clients[(int)client].Pending;
+        internal static long GetRenderCount(CctvRenderClient client) => Queue.GetRenderCount((int)client);
+        internal static bool IsPending(CctvRenderClient client) => Queue.IsPending((int)client);
 
         /// <summary>
         /// Asks for one render of <paramref name="client"/>. Repeating the request while it
@@ -82,22 +83,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         internal static void Request(CctvRenderClient client, float cadenceSeconds, bool bypassCadence)
         {
-            ref ClientState state = ref _clients[(int)client];
-            if (!state.Pending)
-            {
-                state.Pending = true;
-                state.EligibleSinceFrame = NotEligible;
-            }
-            state.CadenceSeconds = Mathf.Max(0f, cadenceSeconds);
-            state.Bypass |= bypassCadence;
+            Queue.Request((int)client, cadenceSeconds, bypassCadence);
         }
 
         internal static void Cancel(CctvRenderClient client)
         {
-            ref ClientState state = ref _clients[(int)client];
-            state.Pending = false;
-            state.Bypass = false;
-            state.EligibleSinceFrame = NotEligible;
+            Queue.Cancel((int)client);
         }
 
         internal static void CancelAll()
@@ -117,14 +108,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float now = Time.unscaledTime;
             try
             {
-                for (int i = 0; i < ClientCount; i++)
-                    MarkEligible(ref _clients[i], now, frame);
+                float floorSeconds = CctvRenderQueue.ResolveUnfocusedFloorSeconds(
+                    MonitorFocus.IsFocused,
+                    QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
 
                 // A callback that finds nothing to render does not spend the frame's
                 // render, so the next-oldest request gets it. Bounded by ClientCount.
                 for (int attempt = 0; attempt < ClientCount; attempt++)
                 {
-                    int chosen = SelectOldestEligible();
+                    int chosen = Queue.SelectForFrame(now, frame, floorSeconds);
                     if (chosen < 0)
                         break;
                     if (Serve(chosen, now, frame))
@@ -148,44 +140,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             WorstPumpElapsedTicks = 0;
             _lastRenderFrame = -1;
             _rendersInLastRenderFrame = 0;
-            for (int i = 0; i < ClientCount; i++)
-                _clients[i].Renders = 0;
-        }
-
-        private static void MarkEligible(ref ClientState state, float now, int frame)
-        {
-            if (!state.Pending || state.EligibleSinceFrame != NotEligible)
-                return;
-            float wait = state.Bypass
-                ? DirtyBypassMinIntervalSeconds
-                : state.CadenceSeconds;
-            if (now - state.LastRenderAt >= wait)
-                state.EligibleSinceFrame = frame;
-        }
-
-        private static int SelectOldestEligible()
-        {
-            int chosen = -1;
-            int oldest = NotEligible;
-            for (int i = 0; i < ClientCount; i++)
-            {
-                ref ClientState state = ref _clients[i];
-                if (!state.Pending || state.EligibleSinceFrame >= oldest)
-                    continue;
-                oldest = state.EligibleSinceFrame;
-                chosen = i;
-            }
-            return chosen;
+            Queue.ResetRenderCounts();
         }
 
         private static bool Serve(int index, float now, int frame)
         {
-            ref ClientState state = ref _clients[index];
-            state.Pending = false;
-            state.Bypass = false;
-            state.EligibleSinceFrame = NotEligible;
-
             bool rendered = false;
+            long startedAt = Stopwatch.GetTimestamp();
             try
             {
                 rendered = _renderers[index]();
@@ -201,29 +162,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         $"[LethalCCTV] Scheduled {(CctvRenderClient)index} render failed: {ex.Message}");
                 }
             }
+            finally
+            {
+                SurveillanceBootstrap.RecordLateUpdateNestedStep(
+                    ClientStepNames[index], Stopwatch.GetTimestamp() - startedAt);
+            }
 
+            Queue.Complete(index, now, rendered);
             if (!rendered)
                 return false;
 
-            state.LastRenderAt = now;
-            state.Renders++;
             TotalRenders++;
             _rendersInLastRenderFrame = _lastRenderFrame == frame ? _rendersInLastRenderFrame + 1 : 1;
             _lastRenderFrame = frame;
             if (_rendersInLastRenderFrame > MaxRendersInOneFrame)
                 MaxRendersInOneFrame = _rendersInLastRenderFrame;
             return true;
-        }
-
-        private static ClientState[] CreateClients()
-        {
-            var clients = new ClientState[ClientCount];
-            for (int i = 0; i < ClientCount; i++)
-            {
-                clients[i].LastRenderAt = float.NegativeInfinity;
-                clients[i].EligibleSinceFrame = NotEligible;
-            }
-            return clients;
         }
     }
 }

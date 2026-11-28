@@ -16,6 +16,7 @@ using UnityEngine.Networking;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Fonts;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -25,112 +26,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] MonitorFocus.Initialize: starting.");
 
-            if (_overlayRoot != null)
-            {
-                SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] MonitorFocus.Initialize: already initialized — skipping.");
-                return;
-            }
-
             try
             {
-                _overlayRoot = new GameObject("LethalCCTV_PhysicalFocusOverlay", typeof(RectTransform));
-                // Parent to the BepInEx-managed plugin GameObject so the overlay inherits
-                // DDOL state via the parent chain. Phase 1.2 deploy used self-DDOL on a
-                // root GO and that silently failed (refSet=True at EnterFocus — the GO
-                // got destroyed during main-menu → moon scene transition). Parent-chain
-                // inheritance is the canonical "persistent root" pattern from the original
-                // Phase 1 SPEC. DontDestroyOnLoad on a parented child is a no-op + warning.
-                if (SurveillanceBootstrap.Instance != null)
-                {
-                    _overlayRoot.transform.SetParent(SurveillanceBootstrap.Instance.transform, worldPositionStays: false);
-                }
-                else
-                {
-                    // Fallback: should never hit (Initialize runs from SurveillanceBootstrap.Awake after
-                    // Instance is set), but if some future caller invokes Initialize
-                    // pre-Awake, fall back to self-DDOL on root.
-                    UnityEngine.Object.DontDestroyOnLoad(_overlayRoot);
-                    SurveillanceBootstrap.Log.LogWarning("[LethalCCTV] MonitorFocus.Initialize: SurveillanceBootstrap.Instance null — fell back to self-DDOL.");
-                }
-                SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] MonitorFocus.Initialize: overlay parent='{(_overlayRoot.transform.parent != null ? _overlayRoot.transform.parent.name : "<root>")}' scene='{_overlayRoot.scene.name}'.");
-                EnsurePhysicalFocusRenderRig();
-                if (_physicalFocusRenderRigRoot != null)
-                {
-                    _overlayRoot.transform.SetParent(_physicalFocusRenderRigRoot.transform, worldPositionStays: false);
-                    SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] MonitorFocus.Initialize: physical overlay parent='{_overlayRoot.transform.parent.name}' renderTexture={PHYSICAL_FOCUS_RT_WIDTH}x{PHYSICAL_FOCUS_RT_HEIGHT}.");
-                }
-
-                var canvas = _overlayRoot.AddComponent<Canvas>();
-                canvas.renderMode = RenderMode.WorldSpace;
-                canvas.worldCamera = _physicalFocusUiCamera;
-                canvas.sortingOrder = 0;
-
-                RectTransform rootRt = _overlayRoot.GetComponent<RectTransform>();
-                rootRt.anchorMin = new Vector2(0.5f, 0.5f);
-                rootRt.anchorMax = new Vector2(0.5f, 0.5f);
-                rootRt.pivot = new Vector2(0.5f, 0.5f);
-                rootRt.sizeDelta = new Vector2(OVERLAY_WIDTH, OVERLAY_HEIGHT);
-                rootRt.localPosition = Vector3.zero;
-                rootRt.localRotation = Quaternion.identity;
-                rootRt.localScale = Vector3.one;
-
-                var scaler = _overlayRoot.AddComponent<CanvasScaler>();
-                scaler.uiScaleMode = CanvasScaler.ScaleMode.ConstantPixelSize;
-                scaler.scaleFactor = 1f;
-
-                // No GraphicRaycaster — exit is keyboard-only via LcInputActions, no UI clicks.
-
-                CreateOverlayBackground(_overlayRoot.transform);
-                CreateOverlayWorkstationBackplate(_overlayRoot.transform);
-                _overlayRawImages = new RawImage[4];
-                _overlayPaneRects = new RectTransform[4];
-                _overlayOutlineRects = new RectTransform[4];
-                _overlayPaneFrames = new PaneFrame[4];
-                var outlines = new Image[4];
-                _overlayCameraLabels = new TextMeshProUGUI[4];
-                _overlayCameraLabelBackgrounds = new Image[4];
-                _overlayCameraLabelRects = new RectTransform[4];
-
-                // Back to a 2x2 CCTV grid, sized to dominate the terminal CRT
-                // while leaving a compact lower instrument strip.
-                for (int i = 0; i < 4; i++)
-                {
-                    _overlayRawImages[i] = CreateOverlayQuadrant(_overlayRoot.transform, i);
-                    outlines[i] = CreateOverlayOutline(_overlayRoot.transform, i);
-                    _overlayCameraLabelBackgrounds[i] = CreateOverlayCameraLabel(_overlayRoot.transform, i, out _overlayCameraLabels[i]);
-                }
-                OverlayOutlines = outlines;
-                CctvScreenOutlineOverlay.Initialize(_overlayRoot.transform);
-                for (int i = 0; i < _overlayCameraLabelBackgrounds.Length; i++)
-                {
-                    if (_overlayCameraLabelBackgrounds[i] != null)
-                        _overlayCameraLabelBackgrounds[i].transform.SetAsLastSibling();
-                }
-
-                CreateOverlayChrome(_overlayRoot.transform);
-                CreateSignalLogPanel(_overlayRoot.transform);
-                CreateRadarInset(_overlayRoot.transform);
-                CreateOperatorStatsPanel(_overlayRoot.transform);
-                CreateCameraScanOverlay(_overlayRoot.transform);
-                CreateCameraReviewMenu(_overlayRoot.transform);
-                CreatePlacementEditorMenu(_overlayRoot.transform);
-                CreateActivePaneReticle(_overlayRoot.transform);
+                // Plugin-load font scan and OpenBodyCams tick, ahead of the focus audio.
+                VanillaFonts.TryGetHud3270Sdf(out _);
+                OpenBodyCamsCompat.Tick();
                 EnsureFocusSfx();
                 EnsureProvidedFocusAudioLoading();
                 EnsureFocusMachineLoopSource();
                 EnsureCameraAudioProxy();
-                _hackingOverlay = new HackingOverlay(_overlayRoot.transform);
-                _hackingOverlay.EnsureBuilt();
-                _mainframeOverlay = new MainframeControlOverlay(_overlayRoot.transform);
-                _mainframeOverlay.EnsureBuilt();
                 CctvOutlineManager.Initialize();
-                SetLayerRecursive(_overlayRoot, PHYSICAL_FOCUS_UI_LAYER);
 
-                _overlayRoot.SetActive(false);
-
-                // #600: the binding set lives behind TryBindInputActions so an InputUtils older
-                // than the one we compile against costs only the keyboard controls, not the whole
-                // overlay. See MonitorFocus.InputBinding.cs for why the try/catch cannot live here.
+                // The binding set lives behind TryBindInputActions so an InputUtils older
+                // than the one we compile against costs only the keyboard controls, not the rest
+                // of Initialize. See MonitorFocus.InputBinding.cs for why the try/catch cannot live here.
                 TryBindInputActions();
 
                 FocusMouselook.Initialize();
@@ -141,94 +50,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
-                // Phase 1.1 deploy: 9× "overlay not initialized" warnings at E-press
-                // were the symptom of this silent path firing without a log. The
-                // catch logs the root cause; partial state is left alone — Shutdown
-                // can still clean up _overlayRoot if it was set before the throw.
+                // The catch logs the root cause; partial state is left alone for Shutdown to clean up.
                 SurveillanceBootstrap.Log.LogError($"[LethalCCTV] MonitorFocus.Initialize threw: {ex}");
-            }
-        }
-
-        private static void EnsurePhysicalFocusRenderRig()
-        {
-            if (_physicalFocusRenderRigRoot == null)
-            {
-                _physicalFocusRenderRigRoot = new GameObject("LethalCCTV_PhysicalFocusRenderRig");
-                if (SurveillanceBootstrap.Instance != null)
-                {
-                    _physicalFocusRenderRigRoot.transform.SetParent(SurveillanceBootstrap.Instance.transform, worldPositionStays: false);
-                }
-                else
-                {
-                    UnityEngine.Object.DontDestroyOnLoad(_physicalFocusRenderRigRoot);
-                }
-                _physicalFocusRenderRigRoot.transform.localPosition = new Vector3(12000f, -22000f, 6000f);
-                _physicalFocusRenderRigRoot.transform.localRotation = Quaternion.identity;
-                _physicalFocusRenderRigRoot.transform.localScale = Vector3.one;
-            }
-
-            if (_physicalFocusRenderTexture == null)
-            {
-                _physicalFocusRenderTexture = new RenderTexture(PHYSICAL_FOCUS_RT_WIDTH, PHYSICAL_FOCUS_RT_HEIGHT, 0, RenderTextureFormat.ARGB32)
-                {
-                    name = "LethalCCTV_PhysicalFocusRT",
-                    filterMode = FilterMode.Bilinear,
-                    wrapMode = TextureWrapMode.Clamp,
-                    autoGenerateMips = false,
-                    useDynamicScale = false,
-                };
-                _physicalFocusRenderTexture.Create();
-            }
-
-            if (_physicalFocusUiCamera == null)
-            {
-                GameObject cameraGo = new GameObject("PhysicalFocusUICamera");
-                cameraGo.transform.SetParent(_physicalFocusRenderRigRoot.transform, worldPositionStays: false);
-                cameraGo.transform.localPosition = new Vector3(0f, 0f, -10f);
-                cameraGo.transform.localRotation = Quaternion.identity;
-                cameraGo.transform.localScale = Vector3.one;
-
-                _physicalFocusUiCamera = cameraGo.AddComponent<Camera>();
-                _physicalFocusUiCamera.clearFlags = CameraClearFlags.Depth;
-                _physicalFocusUiCamera.backgroundColor = Color.clear;
-                _physicalFocusUiCamera.orthographic = true;
-                _physicalFocusUiCamera.orthographicSize = OVERLAY_HEIGHT * 0.5f;
-                _physicalFocusUiCamera.aspect = PHYSICAL_FOCUS_RT_WIDTH / (float)PHYSICAL_FOCUS_RT_HEIGHT;
-                _physicalFocusUiCamera.nearClipPlane = 0.1f;
-                _physicalFocusUiCamera.farClipPlane = 30f;
-                _physicalFocusUiCamera.cullingMask = 1 << PHYSICAL_FOCUS_UI_LAYER;
-                _physicalFocusUiCamera.targetTexture = _physicalFocusRenderTexture;
-                _physicalFocusUiCamera.allowHDR = false;
-                _physicalFocusUiCamera.allowMSAA = false;
-                _physicalFocusUiCamera.enabled = false;
-            }
-        }
-
-        private static void SetLayerRecursive(GameObject root, int layer)
-        {
-            if (root == null) return;
-            root.layer = layer;
-            Transform transform = root.transform;
-            for (int i = 0; i < transform.childCount; i++)
-            {
-                Transform child = transform.GetChild(i);
-                if (child != null) SetLayerRecursive(child.gameObject, layer);
             }
         }
 
         internal static void Shutdown()
         {
+            // A sliced prewarm replay may be mid-flight (CanvasGroups added, budget
+            // spent). Cancel it first so the sink rolls back its own registrations; the cleanup
+            // below returns early while nothing is dimmed and would never reach them.
+            CancelFocusHudPrewarm();
+            // Teardown lets the HUD go at once, ahead of ForceExit's cleanup, whose release
+            // would otherwise fade it back in after this plugin has gone.
+            _focusHudHold.ReleaseAllInstant();
             // If shutdown happens while focused (plugin reload, scene tear-down
             // during focus), route through ForceExit so disableLookInput is
             // restored. Without this the stash would leak to the next session
-            // with no way to recover. Runs BEFORE _overlayRoot is destroyed.
+            // with no way to recover.
             ForceExit("shutdown");
-            CloseStationEditMenu("shutdown");
-            SetStationThirdPersonDebugPersistent(false);
-            RestoreStationGlobalThirdPersonDebugView();
             // Immediate (not scheduled): TickFrame stops running after shutdown,
             // so a deferred restore would leave the player invisible.
-            RestoreLocalPlayerVisualStateAtControllerRestore(_controllerRestorePlayer);
+            RestoreLocalPlayerVisualStateAtControllerRestore();
             EndStationPlayerPoseTracking();
             RestoreAudioListenerToPlayer();
             // A pending exit-invariant reassert must not survive shutdown:
@@ -239,52 +82,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _exitCameraInvariantScheduledFrame = -1;
             Camera.onPreCull -= OnCameraPreCull;
 
-            // #600: the unsubscribe half lives beside the subscribe half, for the same
+            // The unsubscribe half lives beside the subscribe half, for the same
             // JIT-boundary reason. See MonitorFocus.InputBinding.cs.
             UnbindInputActions();
-            if (_overlayRoot != null)
-            {
-                UnityEngine.Object.Destroy(_overlayRoot);
-                _overlayRoot = null;
-            }
-            if (_physicalFocusRenderTexture != null)
-            {
-                // #502 — unbind first: the UI camera lives under
-                // _physicalFocusRenderRigRoot, which is only Destroy()ed below
-                // (and deferred to end of frame), so it would otherwise still
-                // point at the render texture being released here.
-                if (_physicalFocusUiCamera != null)
-                    _physicalFocusUiCamera.targetTexture = null;
-                _physicalFocusRenderTexture.Release();
-                UnityEngine.Object.Destroy(_physicalFocusRenderTexture);
-                _physicalFocusRenderTexture = null;
-            }
-            if (_physicalFocusRenderRigRoot != null)
-            {
-                UnityEngine.Object.Destroy(_physicalFocusRenderRigRoot);
-                _physicalFocusRenderRigRoot = null;
-            }
-            if (_crtScanlineSprite != null)
-            {
-                UnityEngine.Object.Destroy(_crtScanlineSprite);
-                _crtScanlineSprite = null;
-            }
-            if (_crtScanlineTexture != null)
-            {
-                UnityEngine.Object.Destroy(_crtScanlineTexture);
-                _crtScanlineTexture = null;
-            }
-            if (_terminalBackdropSprite != null)
-            {
-                UnityEngine.Object.Destroy(_terminalBackdropSprite);
-                _terminalBackdropSprite = null;
-            }
-            if (_terminalBackdropTexture != null)
-            {
-                UnityEngine.Object.Destroy(_terminalBackdropTexture);
-                _terminalBackdropTexture = null;
-            }
-            _physicalFocusUiCamera = null;
             RestoreStationFocusRenderBudget();
             if (_cameraAudioProxyRoot != null)
             {
@@ -301,37 +101,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             FocusMouselook.Shutdown();
             RestoreFocusHudDimming();
-            _overlayRawImages = null;
-            _overlayPaneRects = null;
-            _overlayOutlineRects = null;
-            _overlayPaneFrames = null;
-            OverlayOutlines = null;
-            _overlayCameraLabels = null;
-            _overlayCameraLabelBackgrounds = null;
-            _overlayCameraLabelRects = null;
-            _overlayHeaderText = null;
-            _overlayPageText = null;
-            _overlayClockText = null;
-            _overlayRecText = null;
-            _overlayRecDot = null;
-            _overlayActiveText = null;
-            _radarInsetImage = null;
-            _radarInsetRect = null;
-            _radarImageRect = null;
-            _radarInsetStatus = null;
-            _operatorStatsRect = null;
-            _operatorStatsText = null;
-            _signalLogRect = null;
-            _signalLogTitleText = null;
-            _signalLogText = null;
-            _scanStatusText = null;
-            _reviewMenuRoot = null;
-            _reviewMenuText = null;
-            _placementEditorRoot = null;
-            _placementEditorText = null;
-            _centerReticle = null;
-            _scanLabels = null;
-            _scanVisibleUntil = 0f;
+            ShutdownFocusHudHold();
             CctvOutlineManager.Shutdown();
             CctvScreenOutlineOverlay.Shutdown();
             _audioListenerPlayer = null;
@@ -370,7 +140,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationRadarLookBlend = 0f;
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;
-            _nextStationFocusOverlayRefreshAt = 0f;
+            _nextRadarInsetRefreshTime = 0f;
             _radarLookEventState = false;
             _holdLocalObstructorsForInteractionsApiRestore = false;
             _localObstructorCallLogs.Clear();
@@ -378,26 +148,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationCameraControlActive = false;
             _stationCameraControlEnablePending = false;
             _stationCameraControlEnableAt = 0f;
-            _cameraPlacementEditModeOpen = false;
-            _reviewMenuOpen = false;
-            _reviewMenuSelectedIndex = 0;
-            _placementEditorOpen = false;
-            _placementEditSession = null;
-            _nextStatsRefreshTime = 0f;
-            _nextRadarInsetRefreshTime = 0f;
-            _nextSignalLogRefreshTime = 0f;
-            _nextOverlayHeaderRefreshTime = 0f;
-            _overlayRecOn = false;
-            _lastHackDockState = false;
-            _lastDockTurretState = false;
-            _focusDockLayoutInitialized = false;
-            _hackingOverlay = null;
-            _mainframeOverlay = null;
-            _turretPageActive = false;
-            _turretHitmarkerUntil = 0f;
-            _turretHitmarkerEnemy = false;
             IsFocused = false;
             _isExitingFocus = false;
+            ClearEntryStandingShoulderRelation();
             ActiveSlot = 0;
             _activeFeedKind = SurveillanceFeedKind.Facility;
             _activeBodycamPlayerSlot = -1;
@@ -446,18 +199,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 || _focusViewAnimating
                 || _focusViewExitPending
                 || _stationPlayerPoseLockActive
-                // #452: pose settle owns the player before IsFocused flips, so an
+                // Pose settle owns the player before IsFocused flips, so an
                 // exit that lands mid-settle still has state to unwind.
                 || _stationPoseSettleActive
                 || _focusHudDimActive
-                || _stationThirdPersonPreviewActive
-                || _stationGlobalThirdPersonCameraActive
                 || _focusHiddenLocalRenderers.Count > 0
-                || _focusForcedLocalRenderers.Count > 0
-                || _previewForcedLocalRenderers.Count > 0
-                || _focusHiddenLocalVisor != null
-                || (_overlayRoot != null && _overlayRoot.activeSelf)
-                || (_physicalFocusUiCamera != null && _physicalFocusUiCamera.enabled);
+                || _focusForcedLocalRenderers.Count > 0;
         }
 
         /// <summary>
@@ -475,10 +222,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <summary>
         /// Someone other than the focus lock can explain an asserted input flag:
         /// a live vanilla special-animation context, the seated mainframe session,
-        /// one of the two in-plugin look+move placement captures, or death.
-        /// Gates the relaxed one-flag self-heal branch (#1082) and the exit-time
-        /// "is the captured owner still live" test; the all-three-flag branch keeps
-        /// its original #452 behaviour and is NOT gated on this.
+        /// or death.
+        /// Gates the relaxed one-flag self-heal branch and the exit-time
+        /// "is the captured owner still live" test; the all-three-flag branch is
+        /// NOT gated on this.
         /// </summary>
         private static bool HasOtherInputLockOwner(PlayerControllerB player)
         {
@@ -488,11 +235,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player.isClimbingLadder || player.inShockingMinigame || player.inVehicleAnimation) return true;
             if (player.inAnimationWithEnemy != null) return true;
             if (player.inSpecialMenu) return true;
-            // In-plugin owners that assert look+move without disableInteract and
-            // restore their own capture: the turret placement editor (static) and
-            // the in-focus camera placement editor (cancelled later in cleanup).
-            if (ShipTurretController.PlacementActive) return true;
-            if (_placementEditSession != null) return true;
             if (MainframeInteractionSession.IsAnyLocalSessionActive) return true;
             return false;
         }
@@ -526,15 +268,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] MonitorFocus special-animation reset failed ({reason}): {ex.Message}");
             }
 
-            try
-            {
-                player.inSpecialInteractAnimation = false;
-                player.enteringSpecialAnimation = false;
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] MonitorFocus special-animation flag clear failed ({reason}): {ex.Message}");
-            }
+            player.inSpecialInteractAnimation = false;
+            player.enteringSpecialAnimation = false;
         }
 
         private static void RecoverStaleFocusInputLock(PlayerControllerB player, string reason)
@@ -548,14 +283,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Lifecycle-boundary self-heal for a stuck local input lock (#452).
+        /// Lifecycle-boundary self-heal for a stuck local input lock.
         /// ForceExit's early-return branches are reached exactly when MonitorFocus
         /// owns no live session state, so nothing found here belongs to an in-flight
         /// focus session — only to one that already ended badly. RecoverStaleFocusInputLock
         /// is the guard that keeps this off legitimate non-CCTV state: it fires when
         /// look+move+interact are ALL asserted while no terminal, quick menu, or
         /// chat entry explains them, and ClearResidualFocusAnimation runs only from
-        /// inside that guard. #1082 added a second branch for a PARTIAL leak (one or
+        /// inside that guard. A second branch handles a PARTIAL leak (one or
         /// two flags), which additionally requires that no other owner can explain
         /// it — see HasOtherInputLockOwner. A non-CCTV special animation (ladder
         /// climb, teleporter beam) is therefore still left untouched, and the
@@ -588,13 +323,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (stashedPlayer != null)
             {
                 ClearResidualFocusAnimation(stashedPlayer, "exit-focus-stashed");
-                // #1082: replay a captured `true` only while its owner is still
+                // Replay a captured `true` only while its owner is still
                 // live. ClearResidualFocusAnimation above has already dropped OUR
                 // seated special-animation flags, so anything still asserting here
                 // belongs to someone else. Without this test a stash captured
                 // during a transient IsInSpecialAnimationClientRpc collision
-                // re-asserts a lock nobody owns (the 141 s disableMoveInput
-                // episode from the 2026-09-16 playtest). A captured `false` is
+                // re-asserts a lock nobody owns. A captured `false` is
                 // unaffected, so the normal enter/leave case is unchanged.
                 bool assertingContextLive = HasBlockingUiInputContext(stashedPlayer)
                     || HasOtherInputLockOwner(stashedPlayer);
@@ -627,34 +361,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _priorDisableInteract = false;
         }
 
-        // Signature kept compatible with the original InteractTrigger.onInteract
-        // wiring (InteractEvent : UnityEvent<PlayerControllerB>) — caller still
-        // passes the local player, we still ignore it and read GameNetworkManager
-        // instead so a future networked-interactor wouldn't accidentally use the
-        // remote client's state.
+        // Signature matches the InteractTrigger.onInteract wiring
+        // (InteractEvent : UnityEvent<PlayerControllerB>); the caller passes the local
+        // player and it is ignored: GameNetworkManager is read instead so a networked
+        // interactor cannot use a remote client's state.
         internal static void EnterFocus(PlayerControllerB requestedPlayer)
         {
-            long enterPerfStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            // The per-phase stamps and the phases line exist only for the
+            // Performance Timing Logging Info; with it off nothing is stamped or formatted.
+            // EntryPerfMark below still feeds the entry-frame bucket probe.
+            bool enterPerfTiming = SurveillanceBootstrap.PerformanceTimingEnabled;
+            long enterPerfStart = enterPerfTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long enterPerfPrev = enterPerfStart;
-            System.Text.StringBuilder enterPerfPhases = new System.Text.StringBuilder(256);
+            System.Text.StringBuilder enterPerfPhases = enterPerfTiming ? new System.Text.StringBuilder(256) : null;
             void MarkEnterPhase(string phaseName)
             {
-                long now = System.Diagnostics.Stopwatch.GetTimestamp();
-                double ms = (now - enterPerfPrev) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                enterPerfPrev = now;
-                enterPerfPhases.Append(phaseName).Append('=').Append(ms.ToString("F1")).Append("ms ");
-                // Same phases also feed the per-entry TickFrame bucket line (#291)
+                if (enterPerfPhases != null)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    double ms = (now - enterPerfPrev) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    enterPerfPrev = now;
+                    enterPerfPhases.Append(phaseName).Append('=').Append(ms.ToString("F1")).Append("ms ");
+                }
+                // Same phases also feed the per-entry TickFrame bucket line
                 // so one log line accounts for the whole entry tick.
                 EntryPerfMark("Enter." + phaseName);
-            }
-            if (_overlayRoot == null)
-            {
-                // Unity's == overload returns true for destroyed-but-referenced objects too.
-                // ReferenceEquals isolates literal-null (Initialize never ran / Shutdown
-                // nulled) from destroyed-object (DontDestroyOnLoad didn't stick across a
-                // scene transition).
-                bool refSet = !ReferenceEquals(_overlayRoot, null);
-                SurveillanceBootstrap.Log.LogWarning($"[LethalCCTV] MonitorFocus.EnterFocus: overlay not initialized (refSet={refSet}); continuing with physical focus view only.");
             }
             if (!TryEnterFocusPreflight(
                     allowPoseSettleOwner: true,
@@ -662,21 +393,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     out _))
                 return;
 
-            // Defensive re-bind: if Despawn/Spawn cycled the RTs while the overlay was
-            // alive, the cached texture references on the RawImages are stale. Reads
-            // GetCurrentDisplayTexture so empty slots resolve to the shared black RT
-            // rather than the slot's QuadRTs (which may hold a previously-bound
-            // camera's last baked frame in the dual-RT design).
-            if (_overlayRawImages != null)
-            {
-                for (int i = 0; i < _overlayRawImages.Length; i++)
-                {
-                    if (_overlayRawImages[i] != null)
-                    {
-                        _overlayRawImages[i].texture = QuadMonitor.GetCurrentDisplayTexture(i);
-                    }
-                }
-            }
             InitializeFeedSelection();
             _stationCameraControlActive = false;
             _stationCameraControlEnablePending = false;
@@ -686,23 +402,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;
             _radarLookEventState = false;
-            RefreshRadarInsetTexture();
+            if (Time.unscaledTime >= _nextRadarInsetRefreshTime)
+            {
+                _nextRadarInsetRefreshTime = Time.unscaledTime + RADAR_INSET_REFRESH_INTERVAL;
+                if (RadarOverlay.ResolveMapTexture() != null)
+                    RadarOverlay.GetActiveInteriorFloorLabel();
+            }
             MarkEnterPhase("radar-inset");
-            RefreshOverlayFonts();
+            VanillaFonts.TryGetHud3270Sdf(out _);
             MarkEnterPhase("overlay-fonts");
-            UpdatePageIndicator(QuadCameraAssignment.CurrentPage, QuadCameraAssignment.TotalPages);
             UpdateActiveSlotLabel(ActiveSlot);
-            RefreshTurretFocusPage();
-            RefreshBodycamFocusSlot();
             MarkEnterPhase("overlay-prep");
             QuadMonitor.SetPhysicalDisplayBlanked(false);
-            if (_overlayRoot != null)
-            {
-                SetLayerRecursive(_overlayRoot, PHYSICAL_FOCUS_UI_LAYER);
-                _overlayRoot.SetActive(false);
-            }
             MarkEnterPhase("overlay-layer+activate");
-            if (_physicalFocusUiCamera != null) _physicalFocusUiCamera.enabled = false;
             QuadMonitor.SetFocusScreenTexture(null, false);
             MarkEnterPhase("display");
 
@@ -710,7 +422,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // path can replay the player's pre-focus state faithfully — vanilla
             // may own a true here via inSpecialAnimation; restoring to that
             // captured value (rather than unconditional false) keeps us out of
-            // vanilla's way. SPEC Decision 3.
+            // vanilla's way.
             _focusedPlayer = lp;
             _priorDisableLook = lp.disableLookInput;
             _priorDisableMove = lp.disableMoveInput;
@@ -736,7 +448,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // settle-start snapshot before applying the existing seated pose lock.
             BeginPhysicalFocusView(lp);
             MarkEnterPhase("BeginPhysicalFocusView.rest");
-            if (_stationPoseSettleTransferToFocus && ReferenceEquals(_stationPoseSettlePlayer, lp))
+            if (SurveillanceBootstrap.PerformanceTimingEnabled &&
+                _stationPoseSettleTransferToFocus && ReferenceEquals(_stationPoseSettlePlayer, lp))
             {
                 SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV][PoseSettle] captured head={FormatDebugVector(_priorFocusCameraWorldPosition)}.");
@@ -750,9 +463,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             EnsureProvidedFocusAudioLoading();
             MarkEnterPhase("focus-audio-load");
 
-            // Cursor LOCKED per SPEC Decision 3: mouselook drives the active
-            // pane, so the cursor must not escape the window. Replaces the
-            // Phase 1 cursor-unlock policy.
+            // Cursor LOCKED: mouselook drives the active
+            // pane, so the cursor must not escape the window.
             Cursor.lockState = CursorLockMode.Locked;
             Cursor.visible = false;
 
@@ -766,11 +478,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // press-contact event (ScheduleStationFeedFlip above).
             MarkEnterPhase("cctv-mode-activate");
             _chairEventActive = true;
+            CctvChairEventTimer.Begin();
             CCTVStationEvents.RaiseChairEntered(lp);
+            CctvChairEventTimer.End();
             MarkEnterPhase("chair-event");
+            CctvChairEventTimer.Report();
             // Single-feed station: the operator drives the active camera the
-            // moment they sit down — there is no separate "press E to take
-            // control" mode anymore (E now stands up, same as ESC).
+            // moment they sit down; E stands up, same as ESC.
             ScheduleStationCameraControlActivation();
             BoostStationCameraRenderCadence(0.35f);
             MarkEnterPhase("render-cadence+boot-sfx");
@@ -778,37 +492,32 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             MarkEnterPhase("StartFocusMachineLoop");
             LogFocusRenderDiagnostics();
             MarkEnterPhase("LogFocusRenderDiagnostics");
-            RefreshTurretFocusPage();
-            RefreshBodycamFocusSlot();
-            MarkEnterPhase("bodycam+turret-page");
             CCTVWalkieTalkieBridge.EnterFocus(lp);
             MarkEnterPhase("walkie-bridge");
             PaneHighlight.SetActive(ActiveSlot);
-            ApplyActivePaneLayout();
-            RefreshFocusDockLayout();
-            MarkEnterPhase("pane-layout+dock");
+            MarkEnterPhase("pane-layout");
             ApplyPhysicalFocusView();
             SyncCameraAudioProxy();
-            UpdateActivePaneReticle();
             MarkEnterPhase("focus-view+audio+reticle");
-            RefreshOperatorStats(force: true);
-            MarkEnterPhase("RefreshOperatorStats");
             ApplyFocusHudDimming(force: true);
             MarkEnterPhase("hud-dim#2.rest");
 
-            // Rising-edge wake so the overlay opens with fresh content even when the
+            // Rising-edge wake so the feed opens with fresh content even when the
             // player entered focus while not looking at the wall mesh (which means the
             // throttle's visibility gate was holding the cameras idle). The throttle
             // wakes the bound camera on its next Update; no manual render happens here.
             QuadCameraAssignment.RequestWakeAllSlots();
             MarkEnterPhase("RequestWakeAllSlots");
             MarkEnterPhase("wake-render");
-            double enterTotalMs = (System.Diagnostics.Stopwatch.GetTimestamp() - enterPerfStart)
-                * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            SurveillanceBootstrap.Log?.LogInfo(
-                $"[LethalCCTV][EnterPerf] EnterFocus frame {Time.frameCount}: total={enterTotalMs:F1}ms | {enterPerfPhases}");
-            _enterPerfLogPending = true;
-            _enterPerfFrame = Time.frameCount;
+            if (enterPerfPhases != null)
+            {
+                double enterTotalMs = (System.Diagnostics.Stopwatch.GetTimestamp() - enterPerfStart)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][EnterPerf] EnterFocus frame {Time.frameCount}: total={enterTotalMs:F1}ms | {enterPerfPhases}");
+                _enterPerfLogPending = true;
+                _enterPerfFrame = Time.frameCount;
+            }
         }
 
         /// <summary>
@@ -835,9 +544,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Fired by the enter hand driver at the exact frame the finger meets
-        /// the button, so cap depress + SFX + feed flip land on visual contact
-        /// instead of a wall-clock guess. No-op if the flip already completed
+        /// Fired at the exact frame the finger meets the button, from
+        /// OperatorAnimSession.ApplyEntryButtonContact (hand pose past press contact)
+        /// and TickInteractionsApiSession (enter presentation clock past press contact),
+        /// so cap depress + SFX + feed flip land on visual contact instead of a
+        /// wall-clock guess. No-op if the flip already completed
         /// (the STATION_FOCUS_ENTER_FEED_FLIP_DELAY timer is the fallback).
         /// </summary>
         internal static void CompleteStationFeedFlipAtPressContact()
@@ -871,19 +582,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CctvDeviceCommandLine.Close(clearStatus: true);
             if (!HasFocusCleanupState()) return;
             if (_focusViewExitPending) return;
-            if (!_stationThirdPersonDebugPersistent)
-                SetStationThirdPersonPreview(false);
             DisableStationCameraControl();
-            // Build the exit glide while the station pose lock still holds. On
-            // the legacy path (Interactions API dead, no authored controller)
-            // the stand-up event synchronously ends the anim session, which
-            // restores AND CLEARS the saved station pose; raising it first
-            // sent the glide to a zeroed target at world origin (round-5
-            // Test 3 log: handbackTarget=(0.00,0.00,0.00)). The API path
-            // normally ends asynchronously so Contracted profiles rarely saw
-            // it, but its EndImmediate fallbacks (double-exit,
-            // api-exit-failed) run the same synchronous chain — this ordering
-            // fixes those edges too.
+            // Build the exit glide while the station pose lock still holds. The
+            // stand-up event can end the anim session synchronously (a failed API
+            // exit begin, a double exit), so the glide is built before that teardown.
             bool exitAnimationStarted = BeginPhysicalFocusExitAnimation();
             CCTVStationEvents.RaiseActionButtonPressed("stand-up");
             if (exitAnimationStarted) return;
@@ -903,9 +605,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Capture before RestoreFocusInputState nulls the stash; the exit event
             // fires at the bottom of the cleanup with the same player we seated.
             PlayerControllerB exitingPlayer = _focusedPlayer;
-            CloseStationEditMenu("focus-cleanup");
-            _cameraPlacementEditModeOpen = false;
-            SetStationThirdPersonPreview(false, keepPersistentDebug: _stationThirdPersonDebugPersistent);
 
             _isExitingFocus = true;
             try
@@ -925,55 +624,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             EndPhysicalFocusView();
             ScheduleExitPostureDiagnostic(exitingPlayer);
 
-            if (_hackingOverlay != null && _hackingOverlay.IsOpen)
-            {
-                _hackingOverlay.Close();
-                RefreshFocusDockLayout();
-            }
-            if (_mainframeOverlay != null && _mainframeOverlay.IsOpen)
-            {
-                _mainframeOverlay.Close("exit-focus");
-                RefreshFocusDockLayout();
-            }
-            CancelPlacementEditor(restore: true);
-            CloseCameraReviewMenu();
-
             RestoreAudioListenerToPlayer();
             CCTVWalkieTalkieBridge.ExitFocus();
             StopFocusMachineLoop();
 
-            if (_overlayRoot != null)
-            {
-                _overlayRoot.SetActive(false);
-            }
-            if (_physicalFocusUiCamera != null)
-            {
-                _physicalFocusUiCamera.enabled = false;
-            }
             QuadMonitor.SetFocusScreenTexture(null, false);
             QuadMonitor.SetPhysicalDisplayBlanked(QuadCameraAssignment.TotalCameraCount == 0);
             Cursor.lockState = CursorLockMode.Locked;
             Cursor.visible = false;
             PaneHighlight.ClearAll();
             HideCameraScanOverlay();
-            if (_centerReticle != null) _centerReticle.gameObject.SetActive(false);
-            _turretPageActive = false;
             _stationCameraControlActive = false;
             _stationCameraControlEnablePending = false;
             _stationCameraControlEnableAt = 0f;
             _stationRadarLookBlend = 0f;
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;
-            _nextStationFocusOverlayRefreshAt = 0f;
             if (_radarLookEventState)
             {
                 _radarLookEventState = false;
                 CCTVStationEvents.RaiseRadarViewChanged(false);
             }
-            RefreshTurretFocusPage();
             OpenBodyCamsCompat.SetFocusRenderingActive(false);
             _activeFeedKind = SurveillanceFeedKind.Facility;
             _activeBodycamPlayerSlot = -1;
+            RadarFloorTabs.ClearOverride();
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
             }
             finally
@@ -993,6 +668,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
                 IsFocused = false;
                 _isExitingFocus = false;
+                ClearEntryStandingShoulderRelation();
                 if (_chairEventActive)
                 {
                     _chairEventActive = false;
@@ -1007,21 +683,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// CCTVCamera GOs we may be panning) and from FocusMouselook.Tick
         /// (local player death — stops the suppressed-look state from
         /// surviving respawn). Routes through ExitFocus so cursor + the
-        /// disableLookInput stash-restore (added in T6c) both run.
+        /// disableLookInput stash-restore both run.
         /// </summary>
         internal static void ForceExit(string reason)
         {
             if (_stationPoseSettleActive)
                 AbortEntryPoseSettle(reason);
-
-            if (!IsFocused && !_physicalFocusViewActive && _stationGlobalThirdPersonCameraActive)
-            {
-                SetStationThirdPersonDebugPersistent(false);
-                RestoreLocalPlayerObstructors("force-exit-third-person:" + reason);
-                EndStationPlayerPoseTracking();
-                RecoverStaleFocusInputLockAtBoundary("force-exit-third-person:" + reason);
-                return;
-            }
 
             if (!HasFocusCleanupState())
             {
@@ -1053,63 +720,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // vanilla's OpenMenu_performed handler fires on the same frame.
                 WasActiveThisFrame = true;
                 _wasActiveSetFrame = Time.frameCount;
-                if (Y4NGZPlayerAnimationBridge.IsFirstPersonHandEditModeActive)
-                {
-                    if (isEscape)
-                        CloseStationEditMenu("focus-escape-action");
-                    return;
-                }
-                if (_stationEditMenuOpen)
-                {
-                    if (isEscape)
-                        CloseStationEditMenu("focus-escape-action");
-                    return;
-                }
-                if (_reviewMenuOpen)
-                {
-                    CloseCameraReviewMenu();
-                    return;
-                }
-                if (_placementEditorOpen)
-                {
-                    CancelPlacementEditor(restore: true);
-                    ShowTimedScanStatus("PLACEMENT CANCELED", OVERLAY_SCAN_RED, 1.4f);
-                    return;
-                }
-                if (_hackingOverlay != null && _hackingOverlay.IsOpen)
-                {
-                    if (isEscape)
-                    {
-                        _hackingOverlay.Close("escape-action");
-                        RefreshFocusDockLayout();
-                        ShowScanStatus("HACK CANCELED", OVERLAY_SCAN_RED);
-                    }
-                    else
-                    {
-                        SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][CCTVHackTerminal] Ignored E exit while hack terminal is open; use ESC to close.");
-                    }
-                    return;
-                }
-                if (_mainframeOverlay != null && _mainframeOverlay.IsOpen)
-                {
-                    if (isEscape)
-                    {
-                        // ESC backs out a submenu, or closes the mainframe menu (returns to focus).
-                        _mainframeOverlay.ConsumeEscapeIfOpen();
-                        RefreshFocusDockLayout();
-                    }
-                    else
-                    {
-                        SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV][MainframeControl] Ignored E exit while mainframe menu is open; use ESC.");
-                    }
-                    return;
-                }
-                if (CCTVOperatorStation.IsDebugPlacementActive)
-                {
-                    if (isEscape)
-                        CCTVOperatorStation.CancelDebugPlacement();
-                    return;
-                }
                 ExitFocus();
             }
         }

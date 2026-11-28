@@ -36,7 +36,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// A station action button was pressed. Known ids: "monitor-mode-toggle",
-        /// "camera-page", "station-action", "turret-fire", "stand-up".
+        /// "camera-page", "station-action", "stand-up".
         /// </summary>
         public static event Action<string> ActionButtonPressed;
 

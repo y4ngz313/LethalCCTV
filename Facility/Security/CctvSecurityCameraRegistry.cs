@@ -61,6 +61,41 @@ namespace Y4NGZCompany.Facility.Security
             CctvSecurityDirector.OnCamerasRegistered(Cameras);
         }
 
+        /// <summary>#1525 S7b: membership by reference, so a holder whose GameObject is already destroyed
+        /// (which <see cref="Find"/>'s Unity null check refuses) is still found for removal.</summary>
+        internal static bool Contains(Component camera)
+        {
+            if (ReferenceEquals(camera, null)) return false;
+            for (int i = 0; i < Cameras.Count; i++)
+            {
+                if (ReferenceEquals(Cameras[i].CameraComponent, camera))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>#1525 S7b: the one per-camera removal. Drops every state of the component from the list
+        /// and the instance-ID map, then hands the director the new list the way
+        /// <see cref="RegisterSupplementaryCamera"/> does, so its camera list and active set stay equal to ours.</summary>
+        internal static bool UnregisterCamera(Component camera)
+        {
+            if (ReferenceEquals(camera, null)) return false;
+
+            bool removed = false;
+            for (int i = Cameras.Count - 1; i >= 0; i--)
+            {
+                if (!ReferenceEquals(Cameras[i].CameraComponent, camera)) continue;
+                Cameras.RemoveAt(i);
+                removed = true;
+            }
+            if (!removed) return false;
+
+            // GetInstanceID reads the managed wrapper's cached id, so it also works for a destroyed component.
+            CamerasByInstanceId.Remove(camera.GetInstanceID());
+            CctvSecurityDirector.OnCamerasRegistered(Cameras);
+            return true;
+        }
+
         public static void SetCameraHasAlarmFixture(Component camera, bool hasAlarmFixture)
         {
             CctvSecurityCameraState state = Find(camera);
@@ -160,8 +195,11 @@ namespace Y4NGZCompany.Facility.Security
             target.TrackedPlayer = source.TrackedPlayer;
             target.PresentationIsSuspicious = source.PresentationIsSuspicious;
             target.PresentationTrackedPlayer = source.PresentationTrackedPlayer;
-            target.PresentationSuspicionStartedAt = source.PresentationSuspicionStartedAt;
             target.PresentationSeesLocalPlayer = source.PresentationSeesLocalPlayer;
+            target.SightingOnsetAt = source.SightingOnsetAt;
+            target.SightingWindowSeconds = source.SightingWindowSeconds;
+            target.SightingLockUntil = source.SightingLockUntil;
+            target.SightingDroneAlert = source.SightingDroneAlert;
         }
 
         private static int ReadIntProperty(Component component, string name, int fallback)

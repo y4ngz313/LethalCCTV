@@ -17,25 +17,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float StalePruneIntervalSeconds = 1f;
         private const int MaxLabelCharacters = 18;
         // Renderer resolution (GetComponentsInChildren + eligibility walks) over every
-        // item/enemy/player in a level cost 60-142ms when done in one pass
-        // (y4ngz313/Y4NGZCompany#279), so a rebuild processes at most this many roots
-        // per RefreshIfDue call and publishes only when complete.
+        // item/enemy/player in a level costs 60-142ms in one pass, so a rebuild processes at most
+        // this many roots per RefreshIfDue call and publishes only when complete.
         private const int MaxRootsPerRefreshSlice = 32;
-        // Even one-collector-per-pass left CollectItemTargets spiking 55-94ms
-        // (#279): it paid a scene-wide FindObjectsOfType<GrabbableObject> AND the
-        // per-item classification of every result in the same pass. The scan is now
-        // a copy of CctvTargetRegistry.Items (#1219 G4) and classification still runs
-        // this many items per pass.
+        // Classifying every item in one collector pass spikes at 55-94ms, so classification runs
+        // this many items per pass; the scan itself is a copy of CctvTargetRegistry.Items.
         private const int MaxItemsPerRefreshSlice = 64;
 
         private static List<RendererTarget> _rendererTargets = new List<RendererTarget>(320);
         private static List<ScreenTarget> _screenTargets = new List<ScreenTarget>(180);
-        private static List<GroundTarget> _groundTargets = new List<GroundTarget>(32);
         private static Dictionary<int, int> _rendererIndexById = new Dictionary<int, int>(320);
         private static Dictionary<int, int> _screenIndexByRoot = new Dictionary<int, int>(180);
         private static List<RendererTarget> _stagingRendererTargets = new List<RendererTarget>(320);
         private static List<ScreenTarget> _stagingScreenTargets = new List<ScreenTarget>(180);
-        private static List<GroundTarget> _stagingGroundTargets = new List<GroundTarget>(32);
         private static Dictionary<int, int> _stagingRendererIndexById = new Dictionary<int, int>(320);
         private static Dictionary<int, int> _stagingScreenIndexByRoot = new Dictionary<int, int>(180);
         private static readonly List<Renderer> _scratchRenderers = new List<Renderer>(16);
@@ -130,20 +124,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        internal readonly struct GroundTarget
-        {
-            internal readonly Vector3 Position;
-            internal readonly float Radius;
-            internal readonly TargetKind Kind;
-
-            internal GroundTarget(Vector3 position, float radius, TargetKind kind)
-            {
-                Position = position;
-                Radius = Mathf.Clamp(radius, 0.35f, 5f);
-                Kind = kind;
-            }
-        }
-
         private readonly struct PendingRootWork
         {
             internal readonly GameObject Root;
@@ -151,7 +131,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal readonly Vector3 FallbackPosition;
             internal readonly float FallbackRadius;
             internal readonly string Label;
-            internal readonly bool AddGroundWhenNoRenderer;
             internal readonly bool TryParentForRenderers;
 
             internal PendingRootWork(
@@ -160,7 +139,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Vector3 fallbackPosition,
                 float fallbackRadius,
                 string label,
-                bool addGroundWhenNoRenderer,
                 bool tryParentForRenderers)
             {
                 Root = root;
@@ -168,7 +146,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 FallbackPosition = fallbackPosition;
                 FallbackRadius = fallbackRadius;
                 Label = label;
-                AddGroundWhenNoRenderer = addGroundWhenNoRenderer;
                 TryParentForRenderers = tryParentForRenderers;
             }
         }
@@ -197,7 +174,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static IReadOnlyList<RendererTarget> RendererTargets => _rendererTargets;
         internal static IReadOnlyList<ScreenTarget> ScreenTargets => _screenTargets;
-        internal static IReadOnlyList<GroundTarget> GroundTargets => _groundTargets;
 
         internal static void RefreshIfDue(bool force = false)
         {
@@ -217,11 +193,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextRefreshAt = now + FallbackRefreshIntervalSeconds;
             _nextStalePruneAt = now + StalePruneIntervalSeconds;
 
-            // The first fill used to run synchronously so the first focused frame
-            // had targets, but that single pass cost 136-240ms at focus entry
-            // (#279). Boxes appearing a moment after focus entry is cheaper than
-            // the hitch, so every rebuild - including the first - is sliced and
-            // consumers serve the existing (possibly empty) cache meanwhile.
+            // Even the first fill is sliced: a single pass costs 136-240ms at focus entry, and
+            // boxes appearing a moment after focus entry are cheaper than the hitch. Consumers
+            // serve the existing (possibly empty) cache meanwhile.
             BeginSlicedRefresh();
             AdvanceSlicedRefresh();
         }
@@ -233,7 +207,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CancelSlicedRefresh();
             _rendererTargets.Clear();
             _screenTargets.Clear();
-            _groundTargets.Clear();
             _screenIndexByRoot.Clear();
             _objectiveMarkers.Clear();
             _rendererIndexById.Clear();
@@ -263,7 +236,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             _stagingRendererTargets.Clear();
             _stagingScreenTargets.Clear();
-            _stagingGroundTargets.Clear();
             _stagingRendererIndexById.Clear();
             _stagingScreenIndexByRoot.Clear();
             _pendingRoots.Clear();
@@ -279,10 +251,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_slicedRefreshActive)
                 return;
 
-            // Running every collector in one pass cost 73-78ms (the scene-wide
-            // FindObjectsOfType scans dominated before CctvTargetRegistry replaced them),
-            // so each pass runs a single collector; root renderer walks start only after
-            // the last one.
+            // Running every collector in one pass costs 73-78ms, so each pass runs a single
+            // collector; root renderer walks start only after the last one.
             if (_pendingCollectorIndex < SlicedCollectors.Length)
             {
                 // A throwing collector leaves this true so it cannot wedge the rebuild.
@@ -325,7 +295,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         work.FallbackPosition,
                         work.FallbackRadius,
                         work.Label,
-                        work.AddGroundWhenNoRenderer,
                         work.TryParentForRenderers);
                 }
             }
@@ -342,13 +311,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             (_rendererTargets, _stagingRendererTargets) = (_stagingRendererTargets, _rendererTargets);
             (_screenTargets, _stagingScreenTargets) = (_stagingScreenTargets, _screenTargets);
-            (_groundTargets, _stagingGroundTargets) = (_stagingGroundTargets, _groundTargets);
             (_rendererIndexById, _stagingRendererIndexById) = (_stagingRendererIndexById, _rendererIndexById);
             (_screenIndexByRoot, _stagingScreenIndexByRoot) = (_stagingScreenIndexByRoot, _screenIndexByRoot);
 
             _stagingRendererTargets.Clear();
             _stagingScreenTargets.Clear();
-            _stagingGroundTargets.Clear();
             _stagingRendererIndexById.Clear();
             _stagingScreenIndexByRoot.Clear();
             _pendingRoots.Clear();
@@ -362,7 +329,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             _stagingRendererTargets.Clear();
             _stagingScreenTargets.Clear();
-            _stagingGroundTargets.Clear();
             _stagingRendererIndexById.Clear();
             _stagingScreenIndexByRoot.Clear();
             _pendingRoots.Clear();
@@ -385,25 +351,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static bool CollectSystemTargets()
         {
-            List<CctvCommandTargetBridge.TargetInfo> commandTargets = CctvCommandTargetBridge.GetActiveTargets();
-            for (int i = 0; i < commandTargets.Count; i++)
-            {
-                CctvCommandTargetBridge.TargetInfo target = commandTargets[i];
-                if (target == null || target.Component == null) continue;
-                AddRootTarget(
-                    target.Component.gameObject,
-                    TargetKind.Objective,
-                    target.Position,
-                    target.Radius,
-                    target.DisplayName,
-                    addGroundWhenNoRenderer: true,
-                    tryParentForRenderers: true);
-            }
-
             MainframeSupport mainframe = MainframeSupport.Active;
             if (mainframe != null && mainframe.IsPhysicalMainframe)
                 AddRootTarget(mainframe.gameObject, TargetKind.Objective, mainframe.transform.position, 1.0f,
-                    "Mainframe", addGroundWhenNoRenderer: true);
+                    "Mainframe");
             AddStashTargets();
             TryAddApparatusTargets();
             TryAddRadarBoosterTargets();
@@ -427,8 +378,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     TargetKind.Objective,
                     position,
                     entrance.entranceId == 0 ? 1.25f : 0.95f,
-                    entrance.entranceId == 0 ? "MAIN ENTRANCE" : "FIRE EXIT",
-                    addGroundWhenNoRenderer: true);
+                    entrance.entranceId == 0 ? "MAIN ENTRANCE" : "FIRE EXIT");
             }
 
             return true;
@@ -469,7 +419,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         marker.Position,
                         marker.Radius,
                         marker.Label,
-                        addGroundWhenNoRenderer: true,
                         tryParentForRenderers: false);
                 }
                 else
@@ -478,7 +427,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         new Bounds(marker.Position, Vector3.one * Mathf.Max(0.7f, marker.Radius * 2f)),
                         TargetKind.Objective,
                         marker.Label, marker.Key);
-                    AddGroundTarget(marker.Position, marker.Radius, TargetKind.Objective);
                 }
             }
 
@@ -488,7 +436,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool CollectPlayerTargets()
         {
             // No round, no players: allPlayerScripts is the authoritative roster whenever
-            // StartOfRound exists, so there is no scene-scan fallback (#1219 G4).
+            // StartOfRound exists, so there is no scene-scan fallback.
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
             if (players == null)
                 return true;
@@ -595,8 +543,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     TargetKind.Objective,
                     stash.transform.position,
                     1.0f,
-                    "COMPANY STASH",
-                    addGroundWhenNoRenderer: true);
+                    "COMPANY STASH");
             }
         }
 
@@ -621,7 +568,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     apparatus.transform.position,
                     0.85f,
                     "APPARATUS",
-                    addGroundWhenNoRenderer: true,
                     tryParentForRenderers: false);
             }
         }
@@ -665,13 +611,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!(CctvTargetRegistry.Items[i] is RadarBoosterItem booster))
                     continue;
                 if (!booster.gameObject.activeInHierarchy) continue;
-                AddRootTarget(booster.gameObject, TargetKind.Objective, booster.transform.position, 0.9f, "RADAR", addGroundWhenNoRenderer: true);
+                AddRootTarget(booster.gameObject, TargetKind.Objective, booster.transform.position, 0.9f, "RADAR");
             }
         }
 
         private static List<RendererTarget> BuildRendererTargets => _writeToStaging ? _stagingRendererTargets : _rendererTargets;
         private static List<ScreenTarget> BuildScreenTargets => _writeToStaging ? _stagingScreenTargets : _screenTargets;
-        private static List<GroundTarget> BuildGroundTargets => _writeToStaging ? _stagingGroundTargets : _groundTargets;
         private static Dictionary<int, int> BuildRendererIndexById => _writeToStaging ? _stagingRendererIndexById : _rendererIndexById;
         private static Dictionary<int, int> BuildScreenIndexByRoot => _writeToStaging ? _stagingScreenIndexByRoot : _screenIndexByRoot;
 
@@ -681,22 +626,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Vector3 fallbackPosition,
             float fallbackRadius,
             string label = null,
-            bool addGroundWhenNoRenderer = false,
             bool tryParentForRenderers = false)
         {
             if (_enqueueRootTargets && root != null)
             {
                 _pendingRoots.Add(new PendingRootWork(
-                    root, kind, fallbackPosition, fallbackRadius, label,
-                    addGroundWhenNoRenderer, tryParentForRenderers));
+                    root, kind, fallbackPosition, fallbackRadius, label, tryParentForRenderers));
                 return;
             }
 
             if (root == null)
             {
                 AddBoundsTarget(new Bounds(fallbackPosition, Vector3.one * Mathf.Max(0.4f, fallbackRadius * 2f)), kind, label);
-                if (addGroundWhenNoRenderer)
-                    AddGroundTarget(fallbackPosition, fallbackRadius, kind);
                 return;
             }
 
@@ -709,9 +650,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ? bounds
                 : new Bounds(fallbackPosition, Vector3.one * Mathf.Max(0.4f, fallbackRadius * 2f));
             AddScreenRootTarget(screenRoot, screenBounds, kind, label, root.name);
-
-            if (rendererCount == 0 && addGroundWhenNoRenderer)
-                AddGroundTarget(fallbackPosition, fallbackRadius, kind);
         }
 
         private static int AddRenderersAndResolveBounds(GameObject root, TargetKind kind, out Bounds bounds, out Transform boundsRoot)
@@ -789,11 +727,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BuildScreenTargets.Add(new ScreenTarget(bounds, root, kind, id, NormalizeLabel(label, null, kind), isArea, radius));
         }
 
-        private static void AddGroundTarget(Vector3 position, float radius, TargetKind kind)
-        {
-            BuildGroundTargets.Add(new GroundTarget(position, radius, kind));
-        }
-
         private static bool CollectObjectiveMarkers()
         {
             if (!TryResolveObjectiveApi()) return true;
@@ -822,7 +755,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV target cache marker read failed: {ex.Message}");
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.TargetCache.objectiveMarkers", Y4NGZCore.Diagnostics.LogScope.Round))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] CCTV target cache could not read the Contracted objective markers; objective markers are missing from the CCTV target list this round; check that Contracted matches this LethalCCTV version.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV target cache marker read failed: {ex}");
+                }
             }
 
             return true;
@@ -834,8 +771,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return true;
 
             // One attempt, memoized: Contracted is a soft BepInEx dependency of this
-            // plugin, so its absence is already final here. Re-probing on a timer cost a
-            // Mono assembly-load probe every retry on a standalone install (#592).
+            // plugin, so its absence is already final here. Re-probing on a timer would cost a
+            // Mono assembly-load probe every retry on a standalone install.
             if (_objectiveApiResolveAttempted)
                 return false;
             _objectiveApiResolveAttempted = true;

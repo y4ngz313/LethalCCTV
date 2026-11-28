@@ -12,6 +12,16 @@ namespace Y4NGZCompany.Bootstrap
     {
         private const string V2BackupSuffix = ".pre-config-v2.bak";
         private const string V3BackupSuffix = ".pre-config-v3.bak";
+        private const string StationHudBackupSuffix = ".pre-station-hud.bak";
+        private const string StashLootBackupSuffix = ".pre-stash-loot.bak";
+
+        // #1523 (S2): the old per-mod `[HUD] Hide HUD On CCTV Focus` key is gone; the setting is
+        // Y4NGZUI's `[Hide HUD] At Stations`. Y4NGZUI migrates this line's value in its own
+        // Awake, which runs before this plugin's because LethalCCTVPlugin soft-depends on
+        // ModuleHarmonyIds.Ui (Y4NGZUI's plugin GUID). This pass only removes the orphan line (the
+        // rewrite below drops its generated comment block with every other comment).
+        private const string StationHudRetiredSection = "HUD";
+        private const string StationHudRetiredKey = "Hide HUD On CCTV Focus";
 
         // The one-time presentation revision markers live here since config v3. A marker
         // under its v2 section counts as applied too, so the value passes never run twice.
@@ -118,10 +128,6 @@ namespace Y4NGZCompany.Bootstrap
                 { "Physical Cameras", "Security Detection Indicator Intensity", "Security Systems", "Security Detection Indicator Intensity" },
                 { "Physical Cameras", "Security Idle Cone Intensity", "Security Systems", "Security Idle Cone Intensity" },
                 { "Physical Cameras", "Security Lens Dot Glow", "Security Systems", "Security Lens Dot Glow" },
-                { "Security Protocols", "Enabled", "Mainframe", "Security Protocols Enabled" },
-                { "Security Protocols", "ProtocolBlackoutSeconds", "Mainframe", "Protocol Blackout Seconds" },
-                { "Security Protocols", "LockdownDrillCooldownSeconds", "Mainframe", "Lockdown Drill Cooldown Seconds" },
-                { "Ship Monitor", "Cycle Seconds", "Ship Monitor", "Camera Cycle Seconds" },
                 { "Ship Monitor", "GeneralImprovements Feed Screen Index", "Ship Monitor", "General Improvements Feed Screen" },
                 { "Ship Monitor", "GeneralImprovements Radar Screen Index", "Ship Monitor", "General Improvements Radar Screen" },
                 { "Performance", "Render Hz Per Monitor", "Ship Monitor", "Render Hz Per Monitor" },
@@ -157,23 +163,40 @@ namespace Y4NGZCompany.Bootstrap
                 { "Tracking Boxes", "Show Fire Exit Tracking Boxes", "Ship Monitor", "Show Fire Exit Tracking Boxes" },
                 { "Tracking Boxes", "Show Apparatus Tracking Box", "Ship Monitor", "Show Apparatus Tracking Box" },
                 { "Operator Controls", "Show Operator Controls Overlay", "Ship Monitor", "Show Operator Controls Overlay" },
-                { "Operator Controls", "Enable Operator Debug Tools", "Ship Monitor", "Enable Operator Debug Tools" },
                 { "Operator Controls", "Mouselook Sensitivity Multiplier", "Ship Monitor", "Mouselook Sensitivity Multiplier" },
                 { "Operator Permissions", "Allow Radar View", "Ship Monitor", "Allow Radar View" },
                 { "Operator Permissions", "Allow Camera Pings", "Ship Monitor", "Allow Camera Pings" },
                 { "Operator Permissions", "Allow Walkie Talkie", "Ship Monitor", "Allow Walkie Talkie" },
                 { "Operator Permissions", "Allow Target Scanning", "Ship Monitor", "Allow Target Scanning" },
-                { "Operator Permissions", "Allow Remote Hacking", "Ship Monitor", "Allow Remote Hacking" },
                 { "Display and Lighting", "Low Light Revision", "Diagnostics", "Low Light Revision" },
                 { "Display and Lighting", "Machine Vision Revision", "Diagnostics", "Machine Vision Revision" },
                 { "Performance", "Feed Quality Revision", "Diagnostics", "Feed Quality Revision" },
             };
 
-        // Config v3 drops these (section, key) rows. Not LethalCCTV settings: leftovers of an old
-        // legacy import of `95 - Interior Support`; Y4NGZCompany owns them in its own file.
+        // Config v3 drops these (section, key) rows on every run, wherever they are present: keys no plugin binds. The
+        // Interior Support row is a leftover of an old legacy import of `95 - Interior Support` (Y4NGZCompany owns it in
+        // its own file); the two Ship Monitor rows are one setting nothing read, under its v2 name and its v3 name; the
+        // two Enable Operator Debug Tools rows are the removed station developer keys' switch, under its v2 section and
+        // its v3 section; the two Diagnostics rows are the removed operator arms trace's switch and the removed placement
+        // probe's switch (published in 1.0.x under `89 - CCTV - Diagnostics`, which the v2 pass renames to Diagnostics);
+        // the six drill rows are the removed scheduled lockdown drill's three settings, under their v2 section Security
+        // Protocols (published in 1.0.x as `98 - CCTV Security - Protocols`, which the v2 pass renames) and their v3
+        // names in Mainframe.
         private static readonly string[,] V3Retired =
             {
                 { "Interior Support", "DetailedPlacementRejectLogging" },
+                { "Ship Monitor", "Cycle Seconds" },
+                { "Ship Monitor", "Camera Cycle Seconds" },
+                { "Operator Controls", "Enable Operator Debug Tools" },
+                { "Ship Monitor", "Enable Operator Debug Tools" },
+                { "Diagnostics", "Operator Arms Trace Logging" },
+                { "Diagnostics", "Enable Placement Probe" },
+                { "Security Protocols", "Enabled" },
+                { "Security Protocols", "ProtocolBlackoutSeconds" },
+                { "Security Protocols", "LockdownDrillCooldownSeconds" },
+                { "Mainframe", "Security Protocols Enabled" },
+                { "Mainframe", "Protocol Blackout Seconds" },
+                { "Mainframe", "Lockdown Drill Cooldown Seconds" },
             };
 
         private static readonly Dictionary<string, Dictionary<string, KeyValuePair<string, string>>> V3Lookup =
@@ -201,6 +224,7 @@ namespace Y4NGZCompany.Bootstrap
                 int migrated = 0;
                 int retired = 0;
                 MigratedValue legacyFixtures = null;
+                bool stationHudRetired = false;
 
                 for (int i = 0; i < lines.Length; i++)
                 {
@@ -219,6 +243,11 @@ namespace Y4NGZCompany.Bootstrap
                     string value = line.Substring(split + 1).Trim();
                     if (sourceKey.Length == 0)
                         continue;
+                    if (sourceSection == StationHudRetiredSection && sourceKey == StationHudRetiredKey)
+                    {
+                        stationHudRetired = true;
+                        continue;
+                    }
                     if ((sourceSection == "Interior Support" || sourceSection == "95 - Interior Support") &&
                         sourceKey == "AutoSpawnFixtures")
                     {
@@ -292,6 +321,8 @@ namespace Y4NGZCompany.Bootstrap
                     SetLegacyDisabled(sections, sectionOrder, "Company Stashes", "Enabled");
                     SetLegacyDisabled(sections, sectionOrder, "Wall Alarms", "Spawn Wall Alarm Fixtures");
                 }
+
+                bool stashPoolChanged = MigrateStashLootPool(sections);
 
                 // Apply the new presentation once. Only replace the shipped analog
                 // defaults; deliberately customized strengths survive this migration.
@@ -380,7 +411,7 @@ namespace Y4NGZCompany.Bootstrap
                 }
 
                 bool v3Changed = v3Moved > 0 || v3Retired > 0;
-                if (!v2Changed && !v3Changed)
+                if (!v2Changed && !v3Changed && !stationHudRetired && !stashPoolChanged)
                     return;
 
                 // Both backups hold the file as it was on disk when this launch began.
@@ -390,6 +421,12 @@ namespace Y4NGZCompany.Bootstrap
                 string v3BackupPath = path + V3BackupSuffix;
                 if (v3Changed && !File.Exists(v3BackupPath))
                     File.Copy(path, v3BackupPath, overwrite: false);
+                string stationHudBackupPath = path + StationHudBackupSuffix;
+                if (stationHudRetired && !File.Exists(stationHudBackupPath))
+                    File.Copy(path, stationHudBackupPath, overwrite: false);
+                string stashLootBackupPath = path + StashLootBackupSuffix;
+                if (stashPoolChanged && !File.Exists(stashLootBackupPath))
+                    File.Copy(path, stashLootBackupPath, overwrite: false);
 
                 var output = new StringBuilder();
                 for (int sectionIndex = 0; sectionIndex < currentOrder.Count; sectionIndex++)
@@ -414,6 +451,12 @@ namespace Y4NGZCompany.Bootstrap
                 if (v3Changed)
                     logger?.LogInfo(
                         $"[LethalCCTV] Config v3 migration moved {v3Moved} and retired {v3Retired} setting(s), and saved backup '{Path.GetFileName(v3BackupPath)}'.");
+                if (stationHudRetired)
+                    logger?.LogInfo(
+                        $"[LethalCCTV] Removed the retired [{StationHudRetiredSection}] {StationHudRetiredKey} setting (now Y4NGZUI's [Hide HUD] At Stations) and saved backup '{Path.GetFileName(stationHudBackupPath)}'.");
+                if (stashPoolChanged)
+                    logger?.LogInfo(
+                        $"[LethalCCTV] Updated the [Company Stashes] Loot Pool setting (a shipped default is replaced by the current default; the retired Heavy Caliber Rounds name becomes Rifle Rounds) and saved backup '{Path.GetFileName(stashLootBackupPath)}'.");
             }
             catch (Exception exception)
             {
@@ -489,6 +532,42 @@ namespace Y4NGZCompany.Bootstrap
                 float.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) &&
                 Math.Abs(value - oldValue) < 0.00001f)
                 entry.Value = newValue.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // Runs after the legacy names are normalised and the current key has won over its legacy
+        // twin, so [StashLoot] Ammo Items arrives as the Company Stashes Loot Pool and a legacy
+        // default never replaces a current custom value. Better Armory's earlier Heavy Caliber
+        // Rounds name becomes its current Rifle Rounds first, so the default comparison sees the
+        // final text and one start gives the same result as two.
+        private static bool MigrateStashLootPool(Dictionary<string, Dictionary<string, MigratedValue>> sections)
+        {
+            if (!sections.TryGetValue("Company Stashes", out Dictionary<string, MigratedValue> entries) ||
+                !entries.TryGetValue("Loot Pool", out MigratedValue pool))
+                return false;
+
+            string[] items = pool.Value.Split(';');
+            bool renamed = false;
+            for (int i = 0; i < items.Length; i++)
+            {
+                int bar = items[i].IndexOf('|');
+                string name = bar < 0 ? items[i] : items[i].Substring(0, bar);
+                string trimmed = name.Trim();
+                if (!string.Equals(trimmed, "Heavy Caliber Rounds", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Only the name text changes; the spaces around it stay, so a spaced pool stays the player's.
+                int leading = name.Length - name.TrimStart().Length;
+                items[i] = name.Substring(0, leading) + "Rifle Rounds" + name.Substring(leading + trimmed.Length) +
+                    (bar < 0 ? string.Empty : items[i].Substring(bar));
+                renamed = true;
+            }
+
+            string value = renamed ? string.Join(";", items) : pool.Value;
+            if (Array.IndexOf(StashLootPools.Previous, value) >= 0)
+                return entries.Remove("Loot Pool");
+
+            pool.Value = value;
+            return renamed;
         }
     }
 }

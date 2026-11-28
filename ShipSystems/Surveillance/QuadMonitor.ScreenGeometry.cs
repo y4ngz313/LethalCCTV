@@ -33,58 +33,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             root.SetActive(false);
 
             SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] QuadMonitor physical visuals hidden and root deactivated; render textures remain active for the vanilla monitor station.");
-            _physicalMonitorVisualsHidden = true;
-        }
-
-        private static void CleanupPartialConstruction(
-            GameObject localRoot,
-            RenderTexture[] localRTs,
-            RenderTexture[] localRawRTs,
-            Material[] localMaterials)
-        {
-            // Phase 1.7b — tear the bake down first so a callback firing mid-cleanup
-            // cannot dereference half-released RTs. Shutdown is idempotent and safe
-            // to call when TryStart was never invoked (e.g. throw before TryStart).
-            NightVisionBaker.Shutdown();
-
-            if (localMaterials != null)
-            {
-                for (int i = 0; i < localMaterials.Length; i++)
-                {
-                    if (localMaterials[i] != null)
-                    {
-                        UnityEngine.Object.Destroy(localMaterials[i]);
-                    }
-                }
-            }
-            if (localRTs != null)
-            {
-                for (int i = 0; i < localRTs.Length; i++)
-                {
-                    if (localRTs[i] != null)
-                    {
-                        localRTs[i].Release();
-                        UnityEngine.Object.Destroy(localRTs[i]);
-                    }
-                }
-            }
-            if (localRawRTs != null)
-            {
-                for (int i = 0; i < localRawRTs.Length; i++)
-                {
-                    if (localRawRTs[i] != null)
-                    {
-                        localRawRTs[i].Release();
-                        UnityEngine.Object.Destroy(localRawRTs[i]);
-                    }
-                }
-            }
-            if (localRoot != null)
-            {
-                UnityEngine.Object.Destroy(localRoot);
-            }
-            _focusChromeRoot = null;
-            DestroyFocusChromeMaterials();
         }
 
         private static Material CreateQuadrant(Transform parent, int slotIndex, Mesh quadMesh, RenderTexture rt)
@@ -140,11 +88,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             // NOTE: HDMaterial.ValidateMaterial does NOT flip _DOUBLESIDED_ON keyword on
-            // cloned HDRP/Unlit materials in LC's HDRP version (verified Phase 1.5a Round 1
-            // deploy: IsKeywordEnabled stays False despite EnableKeyword + ValidateMaterial).
+            // cloned HDRP/Unlit materials in LC's HDRP version (IsKeywordEnabled stays
+            // False despite EnableKeyword + ValidateMaterial).
             // Quads happen to face the viewer correctly via default mesh orientation, so
-            // this is technical debt, not a visual bug. Phase 1.6+ may revisit if a future
-            // Quad reuse case requires actual double-sided rendering. The diagnostic log
+            // this is technical debt, not a visual bug. The diagnostic log
             // line in Spawn remains as the canary for any future change in HDRP keyword
             // behaviour.
             clone.SetFloat("_DoubleSidedEnable", 1f);
@@ -156,49 +103,47 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return clone;
         }
 
-        private static void CreateScreenBacking(Transform parent, Mesh quadMesh)
+        private static void CreateScreenBacking(SpawnBuild b)
         {
-            _screenBackingMaterial = CreateScreenSurfaceMaterial("LethalCCTV_BlackScreenBacking", Texture2D.blackTexture, Color.black);
+            b.ScreenBackingMaterial = CreateScreenSurfaceMaterial("LethalCCTV_BlackScreenBacking", Texture2D.blackTexture, Color.black);
 
-            _screenBacking = new GameObject("ScreenBlackBacking");
-            _screenBacking.transform.SetParent(parent, worldPositionStays: false);
-            _screenBacking.transform.localPosition = new Vector3(0f, 0f, SCREEN_BACKING_Z_M);
-            _screenBacking.transform.localRotation = Quaternion.identity;
-            _screenBacking.transform.localScale = new Vector3(QUADRANT_WIDTH_M * 2f, QUADRANT_HEIGHT_M * 2f, 1f);
+            b.ScreenBacking = new GameObject("ScreenBlackBacking");
+            b.ScreenBacking.transform.SetParent(b.Root.transform, worldPositionStays: false);
+            b.ScreenBacking.transform.localPosition = new Vector3(0f, 0f, SCREEN_BACKING_Z_M);
+            b.ScreenBacking.transform.localRotation = Quaternion.identity;
+            b.ScreenBacking.transform.localScale = new Vector3(QUADRANT_WIDTH_M * 2f, QUADRANT_HEIGHT_M * 2f, 1f);
 
-            var mf = _screenBacking.AddComponent<MeshFilter>();
-            mf.sharedMesh = quadMesh;
+            var mf = b.ScreenBacking.AddComponent<MeshFilter>();
+            mf.sharedMesh = b.QuadMesh;
 
-            var mr = _screenBacking.AddComponent<MeshRenderer>();
+            var mr = b.ScreenBacking.AddComponent<MeshRenderer>();
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             mr.receiveShadows = false;
             mr.lightProbeUsage = UnityEngine.Rendering.LightProbeUsage.Off;
             mr.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
-            mr.sharedMaterial = _screenBackingMaterial;
+            mr.sharedMaterial = b.ScreenBackingMaterial;
         }
 
-        private static void CreateFocusScreen(Transform parent, Mesh quadMesh)
+        private static void CreateFocusScreen(SpawnBuild b)
         {
-            _focusScreenMaterial = CreateScreenSurfaceMaterial("LethalCCTV_PhysicalFocusScreen", Texture2D.blackTexture, Color.white);
+            b.FocusScreenMaterial = CreateScreenSurfaceMaterial("LethalCCTV_PhysicalFocusScreen", Texture2D.blackTexture, Color.white);
 
-            _focusScreen = new GameObject("PhysicalFocusScreen");
-            _focusScreen.transform.SetParent(parent, worldPositionStays: false);
-            _focusScreen.transform.localPosition = new Vector3(0f, 0f, FOCUS_SCREEN_Z_M);
-            _focusScreen.transform.localRotation = Quaternion.identity;
-            _focusScreen.transform.localScale = new Vector3(QUADRANT_WIDTH_M * 2f, QUADRANT_HEIGHT_M * 2f, 1f);
+            b.FocusScreen = new GameObject("PhysicalFocusScreen");
+            b.FocusScreen.transform.SetParent(b.Root.transform, worldPositionStays: false);
+            b.FocusScreen.transform.localPosition = new Vector3(0f, 0f, FOCUS_SCREEN_Z_M);
+            b.FocusScreen.transform.localRotation = Quaternion.identity;
+            b.FocusScreen.transform.localScale = new Vector3(QUADRANT_WIDTH_M * 2f, QUADRANT_HEIGHT_M * 2f, 1f);
 
-            var mf = _focusScreen.AddComponent<MeshFilter>();
-            mf.sharedMesh = quadMesh;
+            var mf = b.FocusScreen.AddComponent<MeshFilter>();
+            mf.sharedMesh = b.QuadMesh;
 
-            var mr = _focusScreen.AddComponent<MeshRenderer>();
+            var mr = b.FocusScreen.AddComponent<MeshRenderer>();
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             mr.receiveShadows = false;
             mr.lightProbeUsage = UnityEngine.Rendering.LightProbeUsage.Off;
             mr.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
-            mr.sharedMaterial = _focusScreenMaterial;
-            _focusScreen.SetActive(false);
-
-            CreateFocusChromeOverlay(parent, quadMesh);
+            mr.sharedMaterial = b.FocusScreenMaterial;
+            b.FocusScreen.SetActive(false);
         }
 
     }

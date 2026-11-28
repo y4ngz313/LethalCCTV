@@ -5,6 +5,7 @@ using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Cameras;
+using Y4NGZCore.Modules.Net;
 namespace Y4NGZCompany.Facility.Security
 {
     // Server-authoritative per-camera shutdown. Cameras are plain MonoBehaviours
@@ -20,7 +21,7 @@ namespace Y4NGZCompany.Facility.Security
         private static readonly HashSet<int> DisabledIndices = new HashSet<int>();
         private static readonly HashSet<int> BrokenIndices = new HashSet<int>();
         private static readonly HashSet<int> RejectionLoggedIndices = new HashSet<int>();
-        private static NetworkManager _registeredNetworkManager;
+        private static readonly NamedMessageRegistration Messages = BuildMessages();
         private static float _nextSnapshotAt;
 
         internal static bool IsCameraDisabled(int cameraIndex)
@@ -30,8 +31,7 @@ namespace Y4NGZCompany.Facility.Security
 
         internal static bool TryDisableCamera(int cameraIndex)
         {
-            NetworkManager nm = NetworkManager.Singleton;
-            if (nm == null || !nm.IsServer)
+            if (!NetworkRole.IsServerFlagSet())
                 return false;
 
             CctvSecurityCameraState state = FindStateByIndex(cameraIndex);
@@ -55,7 +55,7 @@ namespace Y4NGZCompany.Facility.Security
             if (nm == null || !nm.IsListening || nm.CustomMessagingManager == null)
                 return RegisterPhysicalBreak(cameraIndex);
 
-            EnsureNetworkRegistration(nm);
+            Messages.EnsureRegistered();
             if (nm.IsServer)
                 return RegisterPhysicalBreak(cameraIndex);
 
@@ -89,7 +89,7 @@ namespace Y4NGZCompany.Facility.Security
             if (nm == null || !nm.IsListening || nm.CustomMessagingManager == null)
                 return;
 
-            EnsureNetworkRegistration(nm);
+            Messages.EnsureRegistered();
             if (nm.IsServer
                 && (DisabledIndices.Count > 0 || BrokenIndices.Count > 0)
                 && Time.realtimeSinceStartup >= _nextSnapshotAt)
@@ -99,21 +99,15 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
-        private static void EnsureNetworkRegistration(NetworkManager nm)
+        private static NamedMessageRegistration BuildMessages()
         {
-            if (ReferenceEquals(nm, _registeredNetworkManager))
-                return;
-
-            if (_registeredNetworkManager?.CustomMessagingManager != null)
-            {
-                try { _registeredNetworkManager.CustomMessagingManager.UnregisterNamedMessageHandler(SnapshotMessage); } catch { }
-                try { _registeredNetworkManager.CustomMessagingManager.UnregisterNamedMessageHandler(BreakRequestMessage); } catch { }
-            }
-
-            nm.CustomMessagingManager.RegisterNamedMessageHandler(SnapshotMessage, OnSnapshotMessage);
-            nm.CustomMessagingManager.RegisterNamedMessageHandler(BreakRequestMessage, OnBreakRequestMessage);
-            _registeredNetworkManager = nm;
-            _nextSnapshotAt = 0f;
+            var registration = new NamedMessageRegistration(
+                "CCTV camera shutdown",
+                new NamedMessageHandler(SnapshotMessage, OnSnapshotMessage),
+                new NamedMessageHandler(BreakRequestMessage, OnBreakRequestMessage));
+            // A new lobby's host sends its snapshot on the next server tick.
+            registration.Registered += _ => _nextSnapshotAt = 0f;
+            return registration;
         }
 
         private static bool RegisterPhysicalBreak(int cameraIndex)
@@ -203,9 +197,7 @@ namespace Y4NGZCompany.Facility.Security
 
         private static void SendSnapshot()
         {
-            NetworkManager nm = NetworkManager.Singleton;
-            CustomMessagingManager manager = nm?.CustomMessagingManager;
-            if (manager == null || nm.IsServer != true)
+            if (!NetworkRole.IsServerFlagSet())
                 return;
 
             int valueCount = DisabledIndices.Count + BrokenIndices.Count + 2;
@@ -217,17 +209,13 @@ namespace Y4NGZCompany.Facility.Security
                 writer.WriteValueSafe(BrokenIndices.Count);
                 foreach (int index in BrokenIndices)
                     writer.WriteValueSafe(index);
-                manager.SendNamedMessageToAll(
-                    SnapshotMessage,
-                    writer,
-                    NetworkDelivery.ReliableSequenced);
+                NamedMessages.SendToAll(SnapshotMessage, writer);
             }
         }
 
         private static void OnBreakRequestMessage(ulong sender, FastBufferReader reader)
         {
-            NetworkManager nm = NetworkManager.Singleton;
-            if (nm == null || !nm.IsServer || sender == NetworkManager.ServerClientId)
+            if (!NetworkRole.IsServerFlagSet() || NamedMessages.IsServerMessage(sender))
                 return;
 
             reader.ReadValueSafe(out int cameraIndex);
@@ -236,7 +224,7 @@ namespace Y4NGZCompany.Facility.Security
 
         private static void OnSnapshotMessage(ulong sender, FastBufferReader reader)
         {
-            if (sender != NetworkManager.ServerClientId || NetworkManager.Singleton?.IsServer == true)
+            if (!NamedMessages.IsServerMessage(sender) || NetworkRole.IsServerFlagSet())
                 return;
 
             reader.ReadValueSafe(out int disabledCount);

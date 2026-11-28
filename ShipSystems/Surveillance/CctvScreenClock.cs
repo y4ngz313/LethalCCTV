@@ -3,10 +3,8 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// The 24-hour ship clock rendered as CCTV screen furniture — on the live
-    /// vanilla lower-left monitor (CCTVVanillaMonitorDisplay) and in the legacy
-    /// fullscreen focus overlay header (MonitorFocus.Overlay). Both read from here
-    /// so the two can never disagree.
+    /// The 24-hour ship clock rendered as CCTV screen furniture on the live
+    /// vanilla lower-left monitor (CCTVVanillaMonitorDisplay).
     ///
     /// The arithmetic is vanilla <c>HUDManager.SetClock</c>'s, verbatim:
     /// <code>
@@ -16,9 +14,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// </code>
     /// The <c>+ 360</c> is a 06:00 origin, and <c>TimeOfDay.Update</c> feeds it
     /// <c>normalizedTimeOfDay</c> and <c>numberOfHours</c> — the same two fields read
-    /// below. An older in-repo comment (src/Y4NGZAtmosphere/CompanyAudioManager.cs) calls
-    /// the vanilla day "08:00 to midnight"; that is wrong about the origin. Decompiling
-    /// Assembly-CSharp settles it: 06:00 plus <c>numberOfHours</c> game hours.
+    /// below. The origin is 06:00 plus <c>numberOfHours</c> game hours.
     ///
     /// Vanilla renders that as 12-hour + AM/PM; the CCTV feeds render 24-hour HH:MM,
     /// which is what a security DVR timestamp looks like. <see cref="LogComparisonOnce"/>
@@ -34,7 +30,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// Current ship time as 24-hour <c>HH:MM</c>, or <see cref="UnavailableText"/>
-        /// when there is no clock to show. The formula moved to Y4NGZCore in #393 so the
+        /// when there is no clock to show. The formula lives in Y4NGZCore so the
         /// ship monitor row (Y4NGZCompany) and these feeds cannot drift apart.
         /// </summary>
         internal static string GetShipTime24h() => ShipClock24h.GetShipTime24h();

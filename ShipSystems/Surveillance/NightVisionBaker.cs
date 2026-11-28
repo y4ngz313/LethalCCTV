@@ -5,15 +5,16 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Rendering;
+using Y4NGZCompany.ShipSystems.Rendering.Outlines;
 using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// Phase 1.7b — RT-writer-side night-vision bake. Subscribes to
+    /// RT-writer-side night-vision bake. Subscribes to
     /// RenderPipelineManager.endCameraRendering and, for each registered CCTV
     /// camera, blits its raw render output through the night-vision material
-    /// into the slot's display RT. Wall and focus overlay then both consume
+    /// into the slot's display RT. Every consumer then reads
     /// the pre-filtered display RT — single filter path, no per-consumer shader.
     ///
     /// Lifetime is a strict chokepoint: subscribe exactly once via TryStart,
@@ -26,6 +27,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         private const float AgcSampleIntervalSeconds = 0.5f;
         private const int AgcProbeSize = 16;
+        private const string ExposureSampleFailureKey = "LethalCCTV.NightVisionBaker.ExposureSample";
+        private const string GuardSampleFailureKey = "LethalCCTV.NightVisionBaker.GuardSample";
 
         /// <summary>Source renders of a feed, after an overlay effect starts on it, that FeedGuard meters.</summary>
         internal const int FeedGuardSourceRenders = 2;
@@ -46,7 +49,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             public readonly float[] Luminance = new float[AgcProbeSize * AgcProbeSize];
             public readonly Action<AsyncGPUReadbackRequest> Completed;
 
-            // FeedGuard (#1219 G3): the overlay start this slot last saw, the lease it armed on, the
+            // FeedGuard: the overlay start this slot last saw, the lease it armed on, the
             // source renders left to meter, the level the composite should read, and one sample per
             // metered render so both can be in flight at once.
             public int ObservedOverlayGeneration;
@@ -231,7 +234,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     // write can land after this callback and erase the overlay.
                     AgcState rawState = ResolveExposure(slot, src);
                     Graphics.Blit(src, dst);
-                    OutlineEffect.OutlineEffect.CompositeFeedOverlay(cam, dst);
+                    OutlineEffect.CompositeFeedOverlay(cam, dst);
                     GuardFeed(cam, rawState, dst, 1f);
                     return;
                 }
@@ -261,10 +264,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     _bakeMat.SetFloat(NightVisionShader.GainPropertyId, gain);
                 Graphics.Blit(src, dst, _bakeMat, 0);
 
-                // #1219 G1: the squad-ping outline is an overlay on the baked image, drawn with the
+                // The squad-ping outline is an overlay on the baked image, drawn with the
                 // feed camera's matrices outside HDRP. The raw render and its frame settings are
                 // never touched, so a ping cannot black out the background.
-                OutlineEffect.OutlineEffect.CompositeFeedOverlay(cam, dst);
+                OutlineEffect.CompositeFeedOverlay(cam, dst);
                 GuardFeed(cam, state, dst, gain);
             }
             finally
@@ -332,7 +335,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Graphics.Blit(src, probe);
                 AsyncGPUReadback.Request(probe, 0, TextureFormat.RGBAFloat, state.Completed);
             }
-            catch { state.RequestPending = false; }
+            catch (Exception ex)
+            {
+                state.RequestPending = false;
+                if (LogGate.Once(ExposureSampleFailureKey, LogScope.Session))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][NightVisionBaker] Reading a feed's brightness failed; night-vision auto gain and low-light blend stay at their last values.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV][NightVisionBaker] Exposure sample exception: {ex}");
+                }
+            }
         }
 
         private static void CompleteAgcSample(AgcState state, AsyncGPUReadbackRequest request)
@@ -357,7 +368,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// FeedGuard (#1219 G3). Feed cameras refuse settings leases, so every effect on a feed is an
+        /// FeedGuard. Feed cameras refuse settings leases, so every effect on a feed is an
         /// overlay lease, and each one that starts is seen here as a new
         /// <see cref="CameraRenderProfile.OverlayGeneration"/>. The next
         /// <see cref="FeedGuardSourceRenders"/> renders of that feed are metered after the composite
@@ -420,10 +431,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Graphics.Blit(composited, probe);
                 AsyncGPUReadback.Request(probe, 0, TextureFormat.RGBAFloat, sample.Completed);
             }
-            catch
+            catch (Exception ex)
             {
                 sample.Pending = false;
                 sample.Lease = null;
+                if (LogGate.Once(GuardSampleFailureKey, LogScope.Session))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][FeedGuard] Metering a composited feed failed; FeedGuard cannot revoke a blanking effect this session.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV][FeedGuard] Guard sample exception: {ex}");
+                }
             }
         }
 

@@ -249,7 +249,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private void StopActiveSession(string reason)
         {
             if (_session != null && _session.IsActive)
-                _session.Stop(reason, returnScreenToIdle: true);
+                _session.Stop(reason);
         }
 
         private short ResolveMainframeYaw()

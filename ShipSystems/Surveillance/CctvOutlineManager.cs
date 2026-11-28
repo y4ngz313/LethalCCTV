@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using GameNetcodeStuff;
 using Y4NGZCompany.Facility.Cameras;
-using Y4NGZCompany.ShipSystems.Surveillance.OutlineEffect;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 
@@ -57,17 +56,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _initialized = false;
         }
 
+        /// <summary>A reset, or the feed going off: every CCTV halo goes now, without its fade.</summary>
         internal static void ClearAll()
         {
-            foreach (GameObject root in _activeRoots.Values)
-                CctvOutlineEffectBridge.Clear(root);
-
             _activeRoots.Clear();
             _candidatesByRoot.Clear();
             _liveRootIds.Clear();
             _rootsToClear.Clear();
             _lastOutlineSummary = null;
-            CctvOutlineEffectBridge.DisableActiveEffect();
+            CctvOutlineEffectBridge.DisableActiveEffectNow();
         }
 
         internal static void Tick(CCTVCamera activeCamera, bool isActive, bool force = false)
@@ -75,7 +72,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_initialized)
                 Initialize();
 
-            if (!isActive || activeCamera == null || MonitorFocus.IsTurretPageActive)
+            if (!isActive || activeCamera == null)
             {
                 if (isActive && activeCamera == null)
                     LogOutlineDiagnostic("skip active=true activeCamera=null");
@@ -139,7 +136,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     continue;
 
                 int id = candidate.Root.GetInstanceID();
-                if (CctvOutlineEffectBridge.Show(camera, candidate.Root, ToChannel(candidate.Kind), OutlineRequestDurationSeconds))
+                if (CctvOutlineEffectBridge.Show(camera, candidate.Root, ToChannel(candidate), OutlineRequestDurationSeconds))
                 {
                     shown++;
                     _liveRootIds.Add(id);
@@ -223,13 +220,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        private static CctvOutlineChannel ToChannel(OutlineKind kind)
+        // Scrap is green and any other item is a tool, blue like a teammate (CctvOutlineEffectBridge.ItemChannel).
+        private static CctvOutlineChannel ToChannel(OutlineCandidate candidate)
         {
-            switch (kind)
+            switch (candidate.Kind)
             {
                 case OutlineKind.Player: return CctvOutlineChannel.Player;
                 case OutlineKind.Hostile: return CctvOutlineChannel.Hostile;
-                default: return CctvOutlineChannel.Item;
+                default: return CctvOutlineEffectBridge.ItemChannel(candidate.Root.GetComponent<GrabbableObject>());
             }
         }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using LethalCCTV.Api;
 using UnityEngine;
 using UnityEngine.UI;
 using UnityEngine.Video;
@@ -45,10 +46,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static string BuildStatusLineText()
         {
-            if (MonitorFocus.IsTurretPageActive) return "LINK STABLE / TURRET";
             if (MonitorFocus.IsBodycamFeedActive) return "LINK STABLE / CREW";
+            if (QuadCameraAssignment.GetSignalLostCamera(0) != null) return "SIGNAL LOST";
             CCTVCamera active = QuadCameraAssignment.GetBoundCamera(0);
-            if (active != null && active.IsSecurityBroken) return "SIGNAL LOST";
             return active == null ? "NO FEED" : "LINK STABLE";
         }
 
@@ -62,7 +62,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Full-frame plate shown when the bound camera reports IsSecurityBroken: heavy
+        /// Full-frame plate shown while the slot's feed is lost
+        /// (<see cref="QuadCameraAssignment.GetSignalLostCamera"/>): heavy
         /// static over black with a centred SIGNAL LOST readout. Sized to the feed rect
         /// so it replaces the picture rather than the whole screen.
         /// </summary>
@@ -229,19 +230,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVCamera active = MonitorFocus.IsFacilityFeedActive
                 ? QuadCameraAssignment.GetBoundCamera(0)
                 : null;
-            bool nonFacilityFeedActive = MonitorFocus.IsBodycamFeedActive || MonitorFocus.IsTurretPageActive;
-            bool changed = RefreshLeftCameraAndPageLabels(MonitorFocus.IsBodycamFeedActive);
+            bool nonFacilityFeedActive = MonitorFocus.IsBodycamFeedActive;
+            bool changed = RefreshLeftCameraAndPageLabels(active);
             changed |= RefreshLeftScreenFurniture(now, monitorVisible, active, nonFacilityFeedActive);
             return changed;
         }
 
-        private static bool RefreshLeftCameraAndPageLabels(bool bodycamActive)
+        private static bool RefreshLeftCameraAndPageLabels(CCTVCamera active)
         {
             if (_leftCameraLabel == null && _leftPageLabel == null)
                 return false;
 
             string feed = MonitorFocus.GetActiveFeedDisplayLabel().Replace("CAM_", "CAM ");
-            string label = MonitorFocus.IsFacilityFeedActive ? feed + " / INTERIOR"
+            string label = MonitorFocus.IsFacilityFeedActive
+                ? feed + ShipCameraFeedPolicy.CaptionLocationSuffix(
+                    active != null && (active.IsShipHullFeed || active.IsExteriorEntranceFeed),
+                    active != null && active.IsDynamicFeed,
+                    active != null && CctvTileCullingBypass.HasKnownTile(active.Cam))
                 : MonitorFocus.IsBodycamFeedActive ? "CREW / " + feed : feed;
             string page = MonitorFocus.GetActiveFeedPageLabel();
             bool layoutChanged = false;
@@ -303,7 +308,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             bool changed = false;
 
-            bool signalLost = active != null && active.IsSecurityBroken;
+            CCTVCamera lost = MonitorFocus.IsFacilityFeedActive ? QuadCameraAssignment.GetSignalLostCamera(0) : null;
+            bool signalLost = lost != null;
             if (signalLost != _lastLeftSignalLost)
             {
                 _lastLeftSignalLost = signalLost;
@@ -314,12 +320,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (signalLost && _leftSignalLostLabel != null)
             {
-                string lostLabel = !string.IsNullOrWhiteSpace(active.ResolvedLabel) ? active.ResolvedLabel : "CAM_--";
-                string lostText = "SIGNAL LOST - " + lostLabel;
-                if (!string.Equals(lostText, _lastLeftSignalLostText, StringComparison.Ordinal))
+                string lostLabel = !string.IsNullOrWhiteSpace(lost.ResolvedLabel) ? lost.ResolvedLabel : "CAM_--";
+                if (!SignalLostTextMatches(_lastLeftSignalLostText, lostLabel))
                 {
-                    _lastLeftSignalLostText = lostText;
-                    _leftSignalLostLabel.text = lostText;
+                    _lastLeftSignalLostText = SignalLostTextPrefix + lostLabel;
+                    _leftSignalLostLabel.text = _lastLeftSignalLostText;
                     changed = true;
                 }
             }
@@ -373,6 +378,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (changed)
                 _compositorDirty = true;
             return changed;
+        }
+
+        private const string SignalLostTextPrefix = "SIGNAL LOST - ";
+
+        // Compares without building the string: the plate refreshes on the maintenance pass.
+        private static bool SignalLostTextMatches(string text, string label)
+        {
+            return text != null && text.Length == SignalLostTextPrefix.Length + label.Length &&
+                   string.CompareOrdinal(text, SignalLostTextPrefix.Length, label, 0, label.Length) == 0;
         }
 
         private static void ApplyLeftLiveState(bool on)

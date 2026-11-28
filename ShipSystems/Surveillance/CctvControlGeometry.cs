@@ -4,10 +4,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static class CctvControlGeometry
     {
-        // Centers of the colored top faces in vanilla ControlPanelWTexture's
-        // mesh coordinates, measured from its triangles and ControlPanelB UVs.
-        internal static readonly Vector3 BlueButton = new Vector3(2.14224f, -3.48693f, 0.82560f);
-        internal static readonly Vector3 GreenButton = new Vector3(5.93751f, 4.87375f, -1.69817f);
+        // The red button's top-face center and the button face normal in vanilla
+        // ControlPanelWTexture's mesh coordinates, measured from its triangles and ControlPanelB UVs.
         internal static readonly Vector3 RedButton = new Vector3(0.27866f, 4.76938f, 3.21640f);
         internal static readonly Vector3 ButtonNormal = new Vector3(0.5209f, 0.005f, 0.8536f).normalized;
 
@@ -60,7 +58,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 pullback = Mathf.Max(pullback, Mathf.Abs(local.x) / (tanX * 0.84f) - local.z);
                 pullback = Mathf.Max(pullback, Mathf.Abs(local.y) / (tanY * 0.84f) - local.z);
             }
-            return eye - rotation * Vector3.forward * Mathf.Max(0f, pullback);
+            return eye - rotation * Vector3.forward * CctvMonitorFitPolicy.ClampPullback(pullback);
         }
 
         internal static bool TryKeepElbowBehindWrist(Vector3 center, Vector3 aim, float radius,

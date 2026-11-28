@@ -35,8 +35,9 @@ namespace Y4NGZCompany.Facility.Security
     /// Multiplayer: enemy AI is host-authoritative in Lethal Company - clients run
     /// presentation-only copies whose destinations are replicated from the host - so noise
     /// only changes behaviour when the host's instances hear it. The ping is therefore raised
-    /// on the host only (its single call site, <see cref="CctvSecurityDirector.RefreshAlarmTimer"/>,
-    /// is already behind an IsServerRuntime gate) and needs no replication of its own.
+    /// on the host only (its one caller, <c>CctvSecurityDirector.SoundAlarm</c>, which both
+    /// <see cref="CctvSecurityDirector.RefreshAlarmTimer"/> and <see cref="CctvSecurityDirector.SoundAlarmAt"/>
+    /// reach, returns off the host) and needs no replication of its own.
     /// Clients are not missing a cue: the alarm siren and lights they already hear and see
     /// are the player-facing half of the same event.
     /// </summary>

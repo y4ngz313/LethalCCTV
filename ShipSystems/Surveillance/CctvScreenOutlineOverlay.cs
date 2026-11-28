@@ -83,13 +83,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             CCTVCamera holder = QuadCameraAssignment.GetBoundCamera(0);
             Camera camera = holder != null ? holder.Cam : null;
-            if (_root == null || !focused || MonitorFocus.IsTurretPageActive || MonitorFocus.IsBodycamFeedActive ||
+            if (_root == null || !focused || MonitorFocus.IsBodycamFeedActive ||
                 camera == null || holder.IsSecurityBroken)
             { Clear(); return; }
             int id = camera.GetInstanceID();
             if (_lastCameraId != id) { Clear(); _lastCameraId = id; }
-            if (!CCTVVanillaMonitorDisplay.TryGetCctvPaneGeometry(out Vector2 center, out Vector2 size) &&
-                !MonitorFocus.TryGetOverlayPaneGeometry(0, out center, out size)) { Clear(); return; }
+            if (!CCTVVanillaMonitorDisplay.TryGetCctvPaneGeometry(out Vector2 center, out Vector2 size)) { Clear(); return; }
             float now = Time.unscaledTime;
             float delta = Mathf.Min(0.1f, Mathf.Max(0f, now - _lastTickAt));
             _lastTickAt = now;

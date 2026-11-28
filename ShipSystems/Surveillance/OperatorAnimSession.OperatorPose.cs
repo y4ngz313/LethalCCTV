@@ -1,5 +1,7 @@
 using System.Collections.Generic;
+using GameNetcodeStuff;
 using UnityEngine;
+using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -12,6 +14,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private Vector3 _operatorLastLeft;
         private Quaternion _operatorLastLeftRotation;
         private readonly List<ApiPoseTransformSnapshot> _remoteOperatorTargets = new List<ApiPoseTransformSnapshot>();
+        private bool _standingShoulderRelationFallbackLogged;
+        private bool _localArmsOwnershipGuardLogged;
 
         private void InitializeOperatorPose()
         {
@@ -21,7 +25,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _apiRightLastValid = false;
             _apiLastPressWindow = -1f;
             _apiLeverPalmOffsetResolved = false;
-            _handDriveEnterActive = false;
             _operatorFingers.Clear();
             if (_rightArmPresentationScaleCaptured && _rightArmPresentationShoulder != null)
                 _rightArmPresentationShoulder.localScale = _rightArmPresentationCachedLocalScale;
@@ -92,7 +95,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void TickRemoteOperatorPose()
         {
-            if (_isLocal || (!_controllerApplied && !_interactionsApiMode) || (!_active && !_windingDown)) return;
+            if (_isLocal || !_interactionsApiMode || (!_active && !_windingDown)) return;
             if (!IsManualArmIkChainAvailable(_manualLeftArmIk) || !IsManualArmIkChainAvailable(_manualRightArmIk)) return;
             ApplyOperatorPose();
             SolveManualArmIk(_manualLeftArmIk);
@@ -101,7 +104,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void ApplyOperatorPose()
         {
-            if ((!_controllerApplied && !_interactionsApiMode) ||
+            if (!_interactionsApiMode ||
                 (!_active && !_windingDown) || _operatorPoseFrame == Time.frameCount) return;
             Transform arms = Player != null ? Player.localArmsTransform : null;
             Transform station = CCTVOperatorStation.OperatorPoseAnchor?.parent;
@@ -125,12 +128,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Remote shoulders and the networked player root remain animator-owned.
             if (_isLocal)
             {
+                Vector3 shoulderPoint = station.TransformPoint(new Vector3(-0.12f, 1.14f, 0.56f));
                 Vector3 shoulderLine = station.TransformDirection(new Vector3(-0.342f, 0f, 0.940f));
+                BlendLocalShoulderTargetWithStandingCamera(ref shoulderPoint, ref shoulderLine);
                 Vector3 currentLine = _manualLeftArmIk.Root.position - _manualRightArmIk.Root.position;
                 arms.rotation = Quaternion.FromToRotation(currentLine.normalized, shoulderLine.normalized) * arms.rotation;
-                Vector3 shoulder = new Vector3(-0.12f, 1.14f, 0.56f) +
-                    new Vector3(-0.32f, -0.12f, 0f) * (1f - CctvControlGeometry.Ease(seconds / 1.05f));
-                arms.position += station.TransformPoint(shoulder) -
+                arms.position += shoulderPoint -
                     (_manualLeftArmIk.Root.position + _manualRightArmIk.Root.position) * 0.5f;
             }
 
@@ -184,14 +187,112 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     rightRest = _manualRightArmIk.Root.position - station.up *
                         ((_manualRightArmIk.UpperLength + _manualRightArmIk.LowerLength) * 0.75f);
                 }
-                float duration = Mathf.Max(0.05f, Y4NGZPlayerAnimationBridge.ApiExitRetractSeconds);
-                float start = _interactionsApiMode ? _interactionsApiExitStartedAt : _exitTriggeredAt;
-                float elapsed = start > 0f ? Time.unscaledTime - start : 0f;
-                float blend = Smooth01(Mathf.Clamp01((elapsed -
-                    (CCTVOperatorInteractionsBridge.ExitClipLengthSeconds - duration)) / duration));
+                float blend;
+                // The local retract rides the exit glide's own clock so the hands
+                // reach their rest exactly at the camera handback. Remote sessions and an
+                // exit without a glide keep the wall-clock retract over the exit clip.
+                float exitGlideRawT = _isLocal ? MonitorFocus.ExitGlideRawProgress : -1f;
+                if (exitGlideRawT >= 0f)
+                {
+                    blend = CctvOperatorArmsOwnership.ExitHandRetractBlend(
+                        exitGlideRawT,
+                        MonitorFocus.OperatorExitGlideSeconds,
+                        Y4NGZPlayerAnimationBridge.ApiExitRetractSeconds);
+                }
+                else
+                {
+                    float duration = Mathf.Max(0.05f, Y4NGZPlayerAnimationBridge.ApiExitRetractSeconds);
+                    float start = _interactionsApiExitStartedAt;
+                    float elapsed = start > 0f ? Time.unscaledTime - start : 0f;
+                    blend = Smooth01(Mathf.Clamp01((elapsed -
+                        (CCTVOperatorInteractionsBridge.ExitClipLengthSeconds - duration)) / duration));
+                }
                 left.position = Vector3.Lerp(leftPosition, leftRest, blend);
                 right.position = Vector3.Lerp(right.position, rightRest, blend);
             }
+        }
+
+        /// <summary>
+        /// The arms owner, enforced at the local writer. Once root, camera and
+        /// special-interact state are handed back vanilla owns the arms, and ChairExited ends
+        /// this session in that same frame. A session still ticking in HandedBack/Idle while
+        /// vanilla's glue runs missed that release: it must not pin the root, write the hand
+        /// targets or solve the chains, or the arms stay at the seat after the view stood up.
+        /// </summary>
+        private bool LocalSessionMayWriteArms()
+        {
+            CctvOperatorArmsPhase phase = MonitorFocus.ResolveLocalArmsPhase();
+            bool vanillaArmsGlueActive = Player != null && !Player.inSpecialInteractAnimation;
+            if (CctvOperatorArmsOwnership.SessionMayWriteLocalArms(phase, vanillaArmsGlueActive))
+                return true;
+            if (!_localArmsOwnershipGuardLogged)
+            {
+                _localArmsOwnershipGuardLogged = true;
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][ArmsOwnership] phase={phase}: the local session is still " +
+                    $"{(_windingDown ? "winding down" : "active")} after the handback (ChairExited did not end it); " +
+                    "leaving the first-person arms to vanilla while its arms glue runs.");
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// On the enter camera path and the exit glide the local shoulders ride the
+        /// rendered camera at the standing relation captured before the entry settle, blended
+        /// toward the station pin with the camera's own easing. Seated keeps the station pin.
+        /// </summary>
+        private void BlendLocalShoulderTargetWithStandingCamera(ref Vector3 shoulderPoint, ref Vector3 shoulderLine)
+        {
+            CctvOperatorArmsPhase phase = MonitorFocus.ResolveLocalArmsPhase();
+            if (CctvOperatorArmsOwnership.Resolve(phase) != CctvOperatorArmsOwner.SessionBlend)
+                return;
+            Camera camera = Player != null ? Player.gameplayCamera : null;
+            if (camera == null ||
+                !MonitorFocus.TryGetEntryStandingShoulderRelation(out Vector3 pointInCamera, out Vector3 lineInCamera))
+            {
+                if (!_standingShoulderRelationFallbackLogged)
+                {
+                    _standingShoulderRelationFallbackLogged = true;
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        $"[LethalCCTV][ArmsOwnership] phase={phase}: no standing shoulder relation; " +
+                        "keeping the station shoulder pin for this session.");
+                }
+                return;
+            }
+
+            float eased = phase == CctvOperatorArmsPhase.EnterPath
+                ? MonitorFocus.EnterPathEasedProgress
+                : MonitorFocus.ExitGlideEasedProgress;
+            float seatedWeight = CctvOperatorArmsOwnership.SeatedWeight(phase, eased);
+            Transform cameraTransform = camera.transform;
+            shoulderPoint = Vector3.Lerp(cameraTransform.TransformPoint(pointInCamera), shoulderPoint, seatedWeight);
+            shoulderLine = Vector3.Slerp(cameraTransform.TransformDirection(lineInCamera), shoulderLine, seatedWeight);
+        }
+
+        /// <summary>
+        /// The local arms-only shoulder midpoint and shoulder line (left minus right,
+        /// normalised), measured on the upper-arm bones the manual IK chains use as roots.
+        /// </summary>
+        internal static bool TryMeasureLocalFirstPersonShoulders(
+            PlayerControllerB player,
+            out Vector3 midpoint,
+            out Vector3 line)
+        {
+            midpoint = Vector3.zero;
+            line = Vector3.zero;
+            Transform animatorRoot = player != null && player.playerBodyAnimator != null
+                ? player.playerBodyAnimator.transform
+                : null;
+            Transform left = animatorRoot != null ? animatorRoot.Find(FirstPersonLeftUpperArmPath) : null;
+            Transform right = animatorRoot != null ? animatorRoot.Find(FirstPersonRightUpperArmPath) : null;
+            if (left == null || right == null)
+                return false;
+            Vector3 span = left.position - right.position;
+            if (span.sqrMagnitude < 0.000001f)
+                return false;
+            midpoint = (left.position + right.position) * 0.5f;
+            line = span.normalized;
+            return true;
         }
     }
 }

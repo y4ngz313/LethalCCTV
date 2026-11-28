@@ -19,7 +19,16 @@ namespace Y4NGZCompany.Facility.Security
         public GameNetcodeStuff.PlayerControllerB TrackedPlayer;
         public bool PresentationIsSuspicious;
         public GameNetcodeStuff.PlayerControllerB PresentationTrackedPlayer;
-        public float PresentationSuspicionStartedAt;
+
+        // The host's sighting of this camera, server time, 0 for none. The host writes them in the
+        // detection sweep; a client copies them from the MainframeSupport sighting list every tick.
+        // They say HOW FAR a scan has got; the Presentation* probe fields below still say WHO this
+        // peer sees. SightingDroneAlert is written and cleared with SightingLockUntil: true while a
+        // lock whose trip sent a drone runs.
+        public float SightingOnsetAt;
+        public float SightingWindowSeconds;
+        public float SightingLockUntil;
+        public bool SightingDroneAlert;
 
         // Whether this client's sweep saw the *local* player in the cone, which is
         // not the same question as "is the local player the tracked player":
@@ -43,10 +52,10 @@ namespace Y4NGZCompany.Facility.Security
         /// The presentation-facing "is this camera hunting me right now" flag (#563).
         ///
         /// IsSecurityActive alone answers only "is this camera in the rotation", and the
-        /// director has suppression states — Containment Breach, the #466 post-alarm
-        /// cooldown — that stop the detection sweep while deliberately leaving the active
-        /// set rotating. A lens, cone or HUD arc keyed on IsSecurityActive therefore keeps
-        /// advertising a threat that cannot fire. Everything that *presents* detection
+        /// director has a suppression state — Containment Breach — that stops the detection
+        /// sweep while deliberately leaving the active set rotating. A lens, cone or HUD arc
+        /// keyed on IsSecurityActive therefore keeps advertising a threat that cannot fire.
+        /// Everything that *presents* detection
         /// reads this; the rotation and sweep motion itself still reads IsSecurityActive,
         /// because suppressed cameras are supposed to keep sweeping.
         /// </summary>
@@ -69,18 +78,28 @@ namespace Y4NGZCompany.Facility.Security
             ClearPresentationSuspicion();
         }
 
+        // Ends a scan's onset; a lock runs to its own end (the director clears it on the paths
+        // that take the camera out of the hunt).
         internal void ClearAuthoritativeSuspicion()
         {
             IsSuspicious = false;
             DetectionProgressSeconds = 0f;
             TrackedPlayer = null;
+            SightingOnsetAt = 0f;
+        }
+
+        internal void ClearSighting()
+        {
+            SightingOnsetAt = 0f;
+            SightingWindowSeconds = 0f;
+            SightingLockUntil = 0f;
+            SightingDroneAlert = false;
         }
 
         internal void ClearPresentationSuspicion()
         {
             PresentationIsSuspicious = false;
             PresentationTrackedPlayer = null;
-            PresentationSuspicionStartedAt = 0f;
             PresentationSeesLocalPlayer = false;
         }
 
@@ -88,34 +107,27 @@ namespace Y4NGZCompany.Facility.Security
             GameNetcodeStuff.PlayerControllerB player,
             bool seesLocalPlayer)
         {
-            if (player != null && !PresentationIsSuspicious)
-                PresentationSuspicionStartedAt = Time.unscaledTime;
             PresentationIsSuspicious = player != null;
             PresentationTrackedPlayer = player;
             PresentationSeesLocalPlayer = player != null && seesLocalPlayer;
         }
 
-        // 0..1 fraction of the detection window for presentation (lens strobe,
-        // warning beam). The server reports its authoritative accumulator;
-        // clients approximate with a local timer from suspicion onset — close
-        // enough for a visual ramp, and the alarm state takes over at 1.
-        public float DetectionProgress01(float detectionSeconds)
+        // 0..1 fraction of the detection window for presentation (lens strobe, warning beam, HUD
+        // arc), from the host's sighting alone, so the host and every client read the same value
+        // at the same server time (#1741 Y1). A running lock reads 1. Pass
+        // CctvSecurityDirector.SecurityTimeSeconds().
+        public float DetectionProgress01(float serverNow)
         {
-            float window = Mathf.Max(0.1f, detectionSeconds);
-            if (IsSuspicious && DetectionProgressSeconds > 0f)
-                return Mathf.Clamp01(DetectionProgressSeconds / window);
-            if (PresentationIsSuspicious && PresentationSuspicionStartedAt > 0f)
-            {
-                // The authoritative accumulator above is already stretched by the
-                // per-player multiplier; only the client-local approximation timer
-                // needs the window scaled to match.
-                if (PresentationSeesLocalPlayer)
-                    window *= CctvSupportApi.ResolveLocalDetectionTimeMultiplier();
-                return Mathf.Clamp01((Time.unscaledTime - PresentationSuspicionStartedAt) / window);
-            }
+            if (SightingLockUntil > serverNow)
+                return 1f;
+            if (SightingOnsetAt > 0f && SightingWindowSeconds > 0f)
+                return Mathf.Clamp01((serverNow - SightingOnsetAt) / SightingWindowSeconds);
             return 0f;
         }
 
+        // #1741 Y1: keeps a running lock. RotateActiveSet clears every camera this way before it
+        // picks the new set, and a camera it keeps keeps its lock; the director clears the lock of
+        // a camera that leaves the set.
         internal void ClearActive()
         {
             IsSecurityActive = false;
@@ -126,6 +138,7 @@ namespace Y4NGZCompany.Facility.Security
         {
             IsBroken = true;
             ClearActive();
+            ClearSighting();
         }
     }
 }

@@ -18,6 +18,15 @@ namespace Y4NGZCompany.Facility.Cameras
         private const string BlinkAudioDirectory = "Audio";
         private const string BlinkAudioFileName = "freesoundsxx-button-press-beep-269718.mp3";
         private const string ActivePulseAudioFileName = "analog_computer_beep_1.ogg";
+        // The tone of a lock with no drone alert: the beep the active pulse also plays, at
+        // CctvLensSightingModel.LockTonePitch.
+        private const string LockToneAudioFileName = "analog_computer_beep_1.ogg";
+        // Plays instead of the lock tone at a lock whose trip sent a drone.
+        private const string DroneAlertAudioFileName = "cctv_drone_dispatch.wav";
+        private const float DroneAlertVolume = 1f;
+        private const float DroneAlertMinDistanceM = 5f;
+        private const float DroneAlertMaxDistanceM = 40f;
+        private const float DroneAlertPitch = 1f;
         private const string ActiveLoopAudioFileName = "machine_11_loop.ogg";
         private const string RotationAudioFileName = "button_mx_3.ogg";
         private const float ActivePulseIntervalSeconds = 12f;
@@ -42,13 +51,13 @@ namespace Y4NGZCompany.Facility.Cameras
         private const float TipLightSpotAngleDegrees = 150f;
         private const float BlinkSfxVolume = 0.36f;
         private const float BlinkSfxMaxDistance = 9f;
-        // Detection state grammar (turret-style): amber strobe accelerating
-        // with detection progress while a hostile camera is watching a player,
-        // solid-strobing red while the security alarm rings. Inactive idle is
-        // steady red with a silent occasional blink; security-active idle is
-        // steady orange with a fixed 12-second beep + matching glow pulse.
-        private const float DetectStrobeSlowSeconds = 0.5f;
-        private const float DetectStrobeFastSeconds = 0.12f;
+        // Detection state grammar (turret-style): while the host scans a player the lens strobes
+        // amber faster across the detection window (CctvLensSightingModel), locks solid red with
+        // one sound when that scan trips (the drone alert after three white flashes when the trip
+        // sent a drone, else the lock tone), and blinks red twice when the sighting is lost; the
+        // security alarm strobes red over all of them. Inactive idle is steady red with a silent
+        // occasional blink; security-active idle is steady orange with a fixed 12-second beep +
+        // matching glow pulse.
         private const float AlarmStrobePeriodSeconds = 0.18f;
         // The detect/alarm strobes must read across a room, unlike the subtle
         // idle beep pulse. Playtest feedback: the alarm-fixture-matched 18
@@ -58,14 +67,12 @@ namespace Y4NGZCompany.Facility.Cameras
         // who cannot see the lens still hears that they are being detected.
         private const float StrobeGlowPeakIntensity = 32f;
         private const float StrobeGlowRangeM = 10f;
-        // An AudioSource caps volume at 1.0, so "2x louder" ticks come from
-        // stacking two simultaneous one-shots (+6 dB doubles the amplitude)
-        // plus a wide min-distance plateau so the tick stays at full volume
-        // for the first few meters instead of rolling off immediately.
+        // An AudioSource caps volume at 1.0, so the tick runs at full volume with a wide
+        // min-distance plateau, staying loud for the first few meters instead of rolling off
+        // immediately. The lock tone uses the same volume and range.
         private const float DetectTickVolume = 1f;
         private const float DetectTickMaxDistanceM = 30f;
         private const float DetectTickMinDistanceM = 4f;
-        private const int DetectTickLayers = 2;
         private const float BlinkSfxMinDistance = 0.75f;
         // #563 impact feedback. A registered hit overrides every other lens state for a
         // fraction of a second with a hard white-hot flicker, which is the one signal that
@@ -109,7 +116,10 @@ namespace Y4NGZCompany.Facility.Cameras
         private static readonly Color DetectAmberColor = new Color(1f, 0.55f, 0.08f, 1f);
         private static readonly Color AlarmRedColor = new Color(1f, 0.02f, 0.02f, 1f);
 
-        private enum LensMode { InactiveIdle, ActiveIdle, Detecting, Alarm }
+        // Standby: the round's security is unknown, inactive or switched off (#1741); the lens
+        // stays dark, never red, so an inactive facility reads as one. Scanning, Locked and Lost
+        // come from the host's replicated sighting through CctvLensSightingModel (#1741 Y1).
+        private enum LensMode { InactiveIdle, ActiveIdle, Scanning, Locked, Lost, Alarm, Standby }
 
         // Base colour under the glow. The dot material is HDRP/Unlit, which
         // shows this directly, so it is what the dot reads as where the
@@ -124,6 +134,9 @@ namespace Y4NGZCompany.Facility.Cameras
         // an impact flicker cannot be mistaken for a security state change.
         private static readonly Color DamageFlashColor = new Color(1f, 0.9f, 0.7f, 1f);
         private static readonly Color DamageLensLitColor = new Color(0.9f, 0.8f, 0.6f, 1f);
+        // The drone alert's white flashes at a lock, kept apart from the damage pair above.
+        private static readonly Color AlertFlashColor = new Color(1f, 1f, 1f, 1f);
+        private static readonly Color AlertLensLitColor = new Color(0.95f, 0.95f, 0.95f, 1f);
         private static readonly int ColorId = Shader.PropertyToID("_Color");
         private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
         private static readonly int UnlitColorId = Shader.PropertyToID("_UnlitColor");
@@ -144,16 +157,25 @@ namespace Y4NGZCompany.Facility.Cameras
         private AudioClip _activePulseClip;
         private AudioClip _activeLoopClip;
         private AudioClip _rotationClip;
+        private AudioClip _lockToneClip;
+        private AudioClip _droneAlertClip;
         private CCTVCamera _holder;
         private float _nextBlinkAt;
         private float _glowUntil;
         private LensMode _lastMode = LensMode.InactiveIdle;
-        private bool _strobeWasOn;
+        private readonly CctvLensSightingModel.Tracker _sightingTracker = new CctvLensSightingModel.Tracker();
         private bool _disabledLensApplied;
         private bool _rotationSubscribed;
         private int _lastActivePulseBucket = int.MinValue;
         private float _damageFlashUntil;
         private float _damage01;
+
+        // #1498 B7: Playtest 6 hooked 177,822 Update calls (225 ms) across ~23 cameras. The lens
+        // state machine stays per frame; the audio loop's native calls (isPlaying, volume, clip)
+        // re-assert on this cadence while its wanted state is steady, and at once when it flips.
+        private const float LoopSyncIntervalSeconds = 0.1f;
+        private float _nextLoopSyncAt;
+        private bool _activeLoopWanted;
 
         internal static void Attach(GameObject lens, CCTVCamera holder)
         {
@@ -180,6 +202,10 @@ namespace Y4NGZCompany.Facility.Cameras
             FacilityAudioClipLoader.Request(this, ActivePulseAudioFileName, clip => _activePulseClip = clip);
             FacilityAudioClipLoader.Request(this, ActiveLoopAudioFileName, clip => _activeLoopClip = clip);
             FacilityAudioClipLoader.Request(this, RotationAudioFileName, clip => _rotationClip = clip);
+            FacilityAudioClipLoader.Request(this, LockToneAudioFileName, clip => _lockToneClip = clip);
+            // The bootstrap owns the load, so a camera destroyed mid-load cannot strand it.
+            FacilityAudioClipLoader.Request(SurveillanceBootstrap.Instance != null ? (MonoBehaviour)SurveillanceBootstrap.Instance : this,
+                DroneAlertAudioFileName, clip => _droneAlertClip = clip);
         }
 
         private void OnEnable()
@@ -188,13 +214,18 @@ namespace Y4NGZCompany.Facility.Cameras
             if (_nextBlinkAt <= 0f)
                 ScheduleNextBlink();
 
+            _activeLoopWanted = false;
+            _nextLoopSyncAt = 0f;
+            // A lens enabled mid-sighting adopts it silently rather than ticking or toning.
+            _sightingTracker.Reset();
             LensMode mode = ResolveMode(out _);
             _lastMode = mode;
-            _strobeWasOn = false;
             if (mode == LensMode.ActiveIdle)
                 _lastActivePulseBucket = CurrentActivePulseBucket();
             if (_glowUntil <= 0f && IsIdleMode(mode))
                 ApplyIdleLens(mode, pulseStrength: 0f);
+            else if (mode == LensMode.Standby)
+                ApplyDarkLens();
         }
 
         private void OnDisable()
@@ -221,17 +252,32 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private void Update()
         {
-            UpdateActiveLoop();
+            // #1498 B7: the lens state machine below stays per frame, so a detection, alarm,
+            // security-state or remote-disable change reaches the lens (and the first warning
+            // flash) on the frame it happens. Only the audio loop's native calls are throttled,
+            // and a change in whether the loop should play bypasses that throttle at once.
+            bool loopWanted = ActiveLoopWanted();
+            float loopNow = Time.unscaledTime;
+            if (loopWanted != _activeLoopWanted || loopNow >= _nextLoopSyncAt)
+            {
+                _activeLoopWanted = loopWanted;
+                _nextLoopSyncAt = loopNow + LoopSyncIntervalSeconds;
+                UpdateActiveLoop(loopWanted);
+            }
+
             if (_holder != null && (_holder.IsSecurityBroken || _holder.SecurityRemotelyDisabled))
             {
+                // #1741 Y1: a re-enabled lens adopts the sighting as it stands, with no stale Lost.
+                _sightingTracker.Reset();
                 ApplyDisabledLens();
                 return;
             }
 
             // #563: an impact flicker outranks every security state for its duration, then
             // hands the lens back by re-deriving whatever state the camera is actually in
-            // (the flash overwrote the property block, so an idle mode has to be re-applied
-            // explicitly — the mode-change branch below would not fire if nothing changed).
+            // (the flash overwrote the property block, so the mode below is re-applied even
+            // when it did not change).
+            bool resumedFromFlash = false;
             if (_damageFlashUntil > 0f)
             {
                 if (Time.unscaledTime < _damageFlashUntil)
@@ -241,17 +287,14 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
 
                 _damageFlashUntil = 0f;
-                _strobeWasOn = false;
                 _glowUntil = 0f;
-                LensMode resumed = ResolveMode(out _);
-                if (IsIdleMode(resumed))
-                    ApplyIdleLens(resumed, pulseStrength: 0f);
+                resumedFromFlash = true;
             }
 
-            LensMode mode = ResolveMode(out float progress01);
-            if (mode != _lastMode)
+            // #1741 Y1: resolved once per frame, because the sighting tracker inside steps.
+            LensMode mode = ResolveMode(out CctvLensSightingModel.Frame sighting);
+            if (mode != _lastMode || resumedFromFlash)
             {
-                _strobeWasOn = false;
                 _glowUntil = 0f;
                 if (IsIdleMode(mode))
                 {
@@ -261,16 +304,28 @@ namespace Y4NGZCompany.Facility.Cameras
                     else
                         ScheduleNextBlink();
                 }
+                else if (mode == LensMode.Standby)
+                {
+                    ApplyDarkLens();
+                }
                 _lastMode = mode;
             }
 
             switch (mode)
             {
-                case LensMode.Detecting:
-                    TickDetecting(progress01);
+                case LensMode.Scanning:
+                    TickScanning(in sighting);
+                    return;
+                case LensMode.Locked:
+                    TickLocked(in sighting);
+                    return;
+                case LensMode.Lost:
+                    TickLost(in sighting);
                     return;
                 case LensMode.Alarm:
                     TickAlarm();
+                    return;
+                case LensMode.Standby:
                     return;
                 default:
                     TickIdle(mode);
@@ -278,34 +333,59 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
-        private LensMode ResolveMode(out float progress01)
+        private LensMode ResolveMode(out CctvLensSightingModel.Frame sighting)
         {
-            progress01 = 0f;
+            sighting = default;
             if (_holder == null || _holder.IsSecurityBroken)
+            {
+                _sightingTracker.Reset();
                 return LensMode.InactiveIdle;
+            }
+
+            if (!Y4NGZCompany.Facility.Security.SecurityTripDirector.DetectionAllowed)
+            {
+                _sightingTracker.Reset();
+                return LensMode.Standby;
+            }
 
             Y4NGZCompany.Facility.Security.CctvSecurityCameraState state =
                 Y4NGZCompany.Facility.Security.CctvSecurityCameraRegistry.Find(_holder);
             // #563: IsDetectionLive, not IsSecurityActive. A camera whose detection sweep
-            // is suppressed (Containment Breach, post-alarm cooldown) is still in the
+            // is suppressed (Containment Breach) is still in the
             // rotation and still sweeping, but it cannot detect anyone — so its lens must
             // read inactive red rather than the amber "I am watching you" idle, and it
             // must fall through before the alarm branch below.
             if (state == null || state.IsBroken || !state.IsDetectionLive)
-                return LensMode.InactiveIdle;
-
-            if (Y4NGZCompany.Facility.Security.CctvSecurityDirector.IsTimedAlarmActive ||
-                Y4NGZCompany.Facility.Security.MainframeProtocolDirector.IsProtocolAlarmVisualActive)
-                return LensMode.Alarm;
-
-            if (state.IsSuspiciousForPresentation)
             {
-                progress01 = state.DetectionProgress01(
-                    Y4NGZCompany.Facility.Security.CctvSecurityConfig.Current.DetectionSeconds);
-                return LensMode.Detecting;
+                _sightingTracker.Reset();
+                return LensMode.InactiveIdle;
             }
 
-            return LensMode.ActiveIdle;
+            bool alarm = Y4NGZCompany.Facility.Security.CctvSecurityDirector.IsTimedAlarmActive ||
+                Y4NGZCompany.Facility.Security.MainframeProtocolDirector.IsProtocolAlarmVisualActive;
+            // #1741 Y1: the alarm outranks the sighting, but the tracker still steps under it, so a
+            // scan cycle or a lock that passes during the alarm is taken silently.
+            sighting = _sightingTracker.Step(
+                Y4NGZCompany.Facility.Security.CctvSecurityDirector.SecurityTimeSeconds(),
+                Time.unscaledTime,
+                state.SightingOnsetAt,
+                state.SightingWindowSeconds,
+                state.SightingLockUntil,
+                state.SightingDroneAlert,
+                alarm);
+            switch (sighting.Mode)
+            {
+                case CctvLensSightingModel.SightingMode.Alarm:
+                    return LensMode.Alarm;
+                case CctvLensSightingModel.SightingMode.Locked:
+                    return LensMode.Locked;
+                case CctvLensSightingModel.SightingMode.Scanning:
+                    return LensMode.Scanning;
+                case CctvLensSightingModel.SightingMode.Lost:
+                    return LensMode.Lost;
+                default:
+                    return LensMode.ActiveIdle;
+            }
         }
 
         private void TickIdle(LensMode mode)
@@ -346,17 +426,34 @@ namespace Y4NGZCompany.Facility.Cameras
                 BlinkInactive(now);
         }
 
-        // Amber warning strobe that accelerates as detection progress rises,
-        // with tick beeps pitching up on each flash — the player-readable
-        // "you are being detected, break line of sight" window.
-        private void TickDetecting(float progress01)
+        // #1741 Y1: amber scan strobe on the host's server-time phase, accelerating across the
+        // detection window, with a single-layer tick pitching up on each of the onset's first
+        // flashes — the player-readable "you are being detected, break line of sight" window.
+        private void TickScanning(in CctvLensSightingModel.Frame sighting)
         {
-            float period = Mathf.Lerp(DetectStrobeSlowSeconds, DetectStrobeFastSeconds, progress01);
-            bool on = Mathf.Repeat(Time.unscaledTime, period) < period * 0.5f;
-            SetLens(DetectAmberColor, on ? 1f : 0f, StrobeGlowPeakIntensity, StrobeGlowRangeM, ActiveLensLitColor);
-            if (on && !_strobeWasOn)
-                PlayBlinkSfx(Mathf.Lerp(1.15f, 1.6f, progress01), 1f, DetectTickVolume, DetectTickMaxDistanceM, DetectTickMinDistanceM, DetectTickLayers);
-            _strobeWasOn = on;
+            SetLens(DetectAmberColor, sighting.LensOn ? 1f : 0f, StrobeGlowPeakIntensity, StrobeGlowRangeM, ActiveLensLitColor);
+            if (sighting.PlayTick)
+                PlayBlinkSfx(sighting.TickPitch, 1f, DetectTickVolume, DetectTickMaxDistanceM, DetectTickMinDistanceM,
+                    CctvLensSightingModel.ScanTickLayers);
+        }
+
+        // The scan tripped and locked this camera: solid red until the grace ends, with one sound
+        // at the lock. A drone alert opens with its white burst; a plain lock plays the lock tone.
+        private void TickLocked(in CctvLensSightingModel.Frame sighting)
+        {
+            bool white = sighting.AlertFlashWhite;
+            SetLens(white ? AlertFlashColor : AlarmRedColor, 1f, StrobeGlowPeakIntensity, StrobeGlowRangeM,
+                white ? AlertLensLitColor : AlarmLensLitColor);
+            if (sighting.PlayDroneAlert)
+                PlayDroneAlert();
+            else if (sighting.PlayLockTone)
+                PlayLockTone();
+        }
+
+        // #1741 Y1: the sighting ended: two slow, silent red blinks, then idle.
+        private void TickLost(in CctvLensSightingModel.Frame sighting)
+        {
+            SetLens(AlarmRedColor, sighting.LensOn ? 1f : 0f, StrobeGlowPeakIntensity, StrobeGlowRangeM, AlarmLensLitColor);
         }
 
         // Fast red strobe for the alarm duration; the siren fixtures carry the
@@ -365,7 +462,6 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             bool on = Mathf.Repeat(Time.unscaledTime, AlarmStrobePeriodSeconds) < AlarmStrobePeriodSeconds * 0.5f;
             SetLens(AlarmRedColor, on ? 1f : 0.2f, StrobeGlowPeakIntensity, StrobeGlowRangeM, AlarmLensLitColor);
-            _strobeWasOn = on;
         }
 
         /// <summary>
@@ -391,7 +487,6 @@ namespace Y4NGZCompany.Facility.Cameras
                 StrobeGlowPeakIntensity,
                 StrobeGlowRangeM,
                 on ? DamageLensLitColor : LensLitColor);
-            _strobeWasOn = on;
         }
 
         private void BlinkInactive(float now)
@@ -426,6 +521,11 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (_disabledLensApplied) return;
             _disabledLensApplied = true;
+            ApplyDarkLens();
+        }
+
+        private void ApplyDarkLens()
+        {
             _glowUntil = 0f;
 
             if (_tipLight != null)
@@ -547,14 +647,18 @@ namespace Y4NGZCompany.Facility.Cameras
             _audioSource.PlayOneShot(_rotationClip, 1f);
         }
 
-        private void UpdateActiveLoop()
+        private bool ActiveLoopWanted()
         {
             // #563: the machine hum is the audible half of the amber active-idle lens, so
             // it follows the same live-detection gate.
-            bool shouldPlay = _holder != null
+            return _holder != null
                 && _holder.IsDetectionLive
                 && !_holder.IsSecurityBroken
                 && !_holder.SecurityRemotelyDisabled;
+        }
+
+        private void UpdateActiveLoop(bool shouldPlay)
+        {
             if (!shouldPlay || _activeLoopClip == null)
             {
                 // #716 E13: sustained hum, so a camera going dark winds it down rather than
@@ -601,6 +705,26 @@ namespace Y4NGZCompany.Facility.Cameras
 
             ConfigureOneShotSource(BlinkSfxVolume, BlinkSfxMinDistance, BlinkSfxMaxDistance, 1f);
             _audioSource.PlayOneShot(_activePulseClip, 1f);
+        }
+
+        // #1741 Y1: the lock-on tone, as loud and far-reaching as a scan tick.
+        private void PlayLockTone()
+        {
+            if (_lockToneClip == null || _audioSource == null)
+                return;
+
+            ConfigureOneShotSource(DetectTickVolume, DetectTickMinDistanceM, DetectTickMaxDistanceM,
+                CctvLensSightingModel.LockTonePitch);
+            _audioSource.PlayOneShot(_lockToneClip, 1f);
+        }
+
+        private void PlayDroneAlert()
+        {
+            if (_droneAlertClip == null || _audioSource == null)
+                return;
+
+            ConfigureOneShotSource(DroneAlertVolume, DroneAlertMinDistanceM, DroneAlertMaxDistanceM, DroneAlertPitch);
+            _audioSource.PlayOneShot(_droneAlertClip, 1f);
         }
 
         private void ConfigureOneShotSource(float volume, float minDistance, float maxDistance, float pitch)

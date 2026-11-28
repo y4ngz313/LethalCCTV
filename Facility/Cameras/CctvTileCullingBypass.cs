@@ -30,12 +30,19 @@ namespace Y4NGZCompany.Facility.Cameras
         private sealed class CameraEntry
         {
             internal CCTVCamera Holder;
-            // Tile the cached neighbourhood was built from. The F2 placement
-            // editor can reassign holder.OwningTile at runtime, so the cache
+            // Tile the cached neighbourhood was built from; the cache
             // invalidates whenever the holder's tile no longer matches.
             internal Tile CachedTile;
             internal List<Tile> Tiles;
+            // #1741: a dynamic feed (drone lens) has no OwningTile; its tile follows the camera here, not in
+            // holder.OwningTile, whose readers (placement review, page sort, radar) mean a fixed camera.
+            internal Vector3 LastTileSearchPosition;
+            internal bool HasTileSearch;
         }
+
+        // A dynamic camera between tiles (DunGen condenses bounds at doorways) re-scans only after it has
+        // moved this far from the last scan, so a drone hovering in a gap does not scan every frame.
+        private const float DynamicTileRescanDistanceSqr = 0.5f * 0.5f;
 
         private static readonly Dictionary<Camera, CameraEntry> _entries = new Dictionary<Camera, CameraEntry>();
         private static readonly List<Renderer> _reenabledRenderers = new List<Renderer>(256);
@@ -80,6 +87,13 @@ namespace Y4NGZCompany.Facility.Cameras
             // Tile set resolves lazily on the first render pass: at bind time
             // the culler may not be Ready yet and AdjacentTileDepth unset.
             _entries[cam] = new CameraEntry { Holder = holder, CachedTile = null, Tiles = null };
+        }
+
+        // #1741: true once the culler has resolved this camera's tile (dynamic feeds); false when unregistered,
+        // not yet rendered, or the tile was destroyed. Read-only, allocation-free.
+        internal static bool HasKnownTile(Camera cam)
+        {
+            return cam != null && _entries.TryGetValue(cam, out CameraEntry entry) && entry.CachedTile != null;
         }
 
         internal static void Unregister(Camera cam)
@@ -159,11 +173,14 @@ namespace Y4NGZCompany.Facility.Cameras
             AdjacentRoomCullingModified culler = ResolveCuller();
             if (culler == null || !culler.enabled) return;
 
-            Tile owningTile = entry.Holder != null ? entry.Holder.OwningTile : null;
+            CCTVCamera holder = entry.Holder;
+            Tile owningTile = holder == null ? null
+                : holder.IsDynamicFeed ? TrackDynamicTile(entry, cam.transform.position)
+                : holder.OwningTile;
             if (entry.Tiles == null || !ReferenceEquals(owningTile, entry.CachedTile))
             {
                 entry.CachedTile = owningTile;
-                entry.Tiles = BuildTileNeighbourhood(owningTile, culler.AdjacentTileDepth);
+                entry.Tiles = BuildTileNeighbourhood(owningTile, culler.AdjacentTileDepth, entry.Tiles);
             }
 
             _reenabledRenderers.Clear();
@@ -283,9 +300,71 @@ namespace Y4NGZCompany.Facility.Cameras
             return sor != null ? sor.occlusionCuller : null;
         }
 
-        private static List<Tile> BuildTileNeighbourhood(Tile owningTile, int depth)
+        // Per render of a dynamic feed: one bounds test against the tile the neighbourhood was built
+        // from. Only after the camera leaves it: that neighbourhood (it flew through a doorway), then
+        // every dungeon tile, then the nearest tile. Allocation-free.
+        private static Tile TrackDynamicTile(CameraEntry entry, Vector3 position)
         {
-            List<Tile> result = new List<Tile>(8);
+            Tile current = entry.CachedTile;
+            if (current != null && TileContains(current, position)) return current;
+            if (entry.HasTileSearch
+                && (position - entry.LastTileSearchPosition).sqrMagnitude < DynamicTileRescanDistanceSqr)
+                return current;
+
+            entry.HasTileSearch = true;
+            entry.LastTileSearchPosition = position;
+            List<Tile> neighbourhood = entry.Tiles;
+            if (neighbourhood != null)
+            {
+                for (int i = 0; i < neighbourhood.Count; i++)
+                {
+                    Tile tile = neighbourhood[i];
+                    if (tile != null && !ReferenceEquals(tile, current) && TileContains(tile, position))
+                        return tile;
+                }
+            }
+            return FindDungeonTile(position) ?? current;
+        }
+
+        private static bool TileContains(Tile tile, Vector3 position)
+        {
+            TilePlacementData placement = tile.Placement;
+            return placement != null && placement.Bounds.Contains(position);
+        }
+
+        // The tile whose placement bounds contain the position, else the nearest one; null without a dungeon.
+        private static Tile FindDungeonTile(Vector3 position)
+        {
+            RoundManager round = RoundManager.Instance;
+            if (round == null || round.dungeonGenerator == null || round.dungeonGenerator.Generator == null)
+                return null;
+            Dungeon dungeon = round.dungeonGenerator.Generator.CurrentDungeon;
+            if (dungeon == null || dungeon.AllTiles == null) return null;
+
+            Tile nearest = null;
+            float nearestSqr = float.PositiveInfinity;
+            for (int i = 0; i < dungeon.AllTiles.Count; i++)
+            {
+                Tile tile = dungeon.AllTiles[i];
+                TilePlacementData placement = tile != null ? tile.Placement : null;
+                if (placement == null) continue;
+                Bounds bounds = placement.Bounds;
+                if (bounds.Contains(position)) return tile;
+                float sqr = bounds.SqrDistance(position);
+                if (sqr < nearestSqr)
+                {
+                    nearestSqr = sqr;
+                    nearest = tile;
+                }
+            }
+            return nearest;
+        }
+
+        // Refills `reuse` when given, so a moving camera's tile changes do not allocate.
+        private static List<Tile> BuildTileNeighbourhood(Tile owningTile, int depth, List<Tile> reuse)
+        {
+            List<Tile> result = reuse ?? new List<Tile>(8);
+            result.Clear();
             if (owningTile == null) return result;
 
             depth = Mathf.Max(1, depth);

@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
@@ -18,6 +19,18 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             EnsureLoaded();
             return _cameraPrefab;
+        }
+
+        // Read-only state for the load receipt; it never starts a load. Later covers a feature that is
+        // off by config as well as a load that has not been asked for yet.
+        internal static BundleState ReceiptState()
+        {
+            string dllDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (string.IsNullOrEmpty(dllDir) || !File.Exists(Path.Combine(dllDir, BundleFileName)))
+                return BundleState.Missing;
+            if (!_loadAttempted)
+                return BundleState.Later;
+            return _cameraPrefab != null ? BundleState.Loaded : BundleState.Failed;
         }
 
         private static void EnsureLoaded()

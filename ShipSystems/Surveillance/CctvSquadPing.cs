@@ -1,31 +1,68 @@
 using System;
 using System.Collections.Generic;
 using GameNetcodeStuff;
-using LethalNetworkAPI;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 using Y4NGZCompany.Facility.Cameras;
-using Y4NGZCompany.ShipSystems.Surveillance.OutlineEffect;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    [Serializable]
     public sealed class CctvSquadPingMessage
     {
         public bool Result, HasNetworkRoot;
-        public int CameraIndex, MapSeed, Channel;
+        public int CameraIndex, MapSeed;
+
+        /// <summary>
+        /// The host's halo channel for the target, by <see cref="CctvOutlineEffectBridge.ChannelFor"/>. A receiver
+        /// classifies the target itself and ignores this; the host still sends it, so a peer that draws the sent
+        /// channel shows the same colour.
+        /// </summary>
+        public int Channel;
         public Vector3 Origin, Direction, RootPosition;
         public ulong NetworkId;
         public string RootPath;
         public double ExpiresAt;
+
+        internal static void Write(FastBufferWriter writer, CctvSquadPingMessage message)
+        {
+            writer.WriteValueSafe(message.Result);
+            writer.WriteValueSafe(message.HasNetworkRoot);
+            writer.WriteValueSafe(message.CameraIndex);
+            writer.WriteValueSafe(message.MapSeed);
+            writer.WriteValueSafe(message.Channel);
+            writer.WriteValueSafe(message.Origin);
+            writer.WriteValueSafe(message.Direction);
+            writer.WriteValueSafe(message.RootPosition);
+            writer.WriteValueSafe(message.NetworkId);
+            CctvMessageChannel.WriteString(writer, message.RootPath);
+            writer.WriteValueSafe(message.ExpiresAt);
+        }
+
+        internal static CctvSquadPingMessage Read(FastBufferReader reader)
+        {
+            var message = new CctvSquadPingMessage();
+            reader.ReadValueSafe(out message.Result);
+            reader.ReadValueSafe(out message.HasNetworkRoot);
+            reader.ReadValueSafe(out message.CameraIndex);
+            reader.ReadValueSafe(out message.MapSeed);
+            reader.ReadValueSafe(out message.Channel);
+            reader.ReadValueSafe(out message.Origin);
+            reader.ReadValueSafe(out message.Direction);
+            reader.ReadValueSafe(out message.RootPosition);
+            reader.ReadValueSafe(out message.NetworkId);
+            message.RootPath = CctvMessageChannel.ReadString(reader);
+            reader.ReadValueSafe(out message.ExpiresAt);
+            return message;
+        }
     }
 
     /// <summary>Host-selected, short-lived silhouette pings independent of Upgrades ownership.</summary>
     internal static class CctvSquadPing
     {
         internal const float Lifetime = 4f;
-        private static LNetworkMessage<CctvSquadPingMessage> _channel;
+        private static CctvMessageChannel<CctvSquadPingMessage> _channel;
         private static readonly Dictionary<ulong, float> NextRequest = new Dictionary<ulong, float>();
         private static readonly Dictionary<GameObject, double> Active = new Dictionary<GameObject, double>();
         private static readonly List<GameObject> Expired = new List<GameObject>();
@@ -34,23 +71,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void Initialize()
         {
             if (_channel == null)
-                _channel = LNetworkMessage<CctvSquadPingMessage>.Connect("y4ngz_cctv_squad_ping_v1",
+                _channel = new CctvMessageChannel<CctvSquadPingMessage>("y4ngz_cctv_squad_ping_v1",
+                    CctvSquadPingMessage.Write, CctvSquadPingMessage.Read,
                     onServerReceived: ReceiveRequest, onClientReceived: ReceiveResult);
         }
 
         internal static void Shutdown()
         {
             Clear();
-            _channel?.ClearSubscriptions();
+            _channel?.Shutdown();
             _channel = null;
         }
 
+        /// <summary>A reset (round, ship phase, shutdown): every squad-ping halo goes now, without its fade.</summary>
         internal static void Clear()
         {
-            foreach (GameObject root in Active.Keys) CctvOutlineEffectBridge.ClearSquadPing(root);
             Active.Clear();
             NextRequest.Clear();
-            CctvOutlineEffectBridge.ClearSquadCameras();
+            CctvOutlineEffectBridge.ClearSquadCamerasNow();
         }
 
         internal static bool Request(CCTVCamera camera)
@@ -83,8 +121,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     collider.GetComponentInParent<DoorLock>() == null &&
                     collider.GetComponentInParent<TerminalAccessibleObject>() == null &&
                     collider.GetComponentInParent<Landmine>() == null &&
-                    collider.GetComponentInParent<EntranceTeleport>() == null &&
-                    !CctvCommandTargetBridge.TryDescribeTarget(collider.transform, out _)) continue;
+                    collider.GetComponentInParent<EntranceTeleport>() == null) continue;
                 hit = candidate;
                 return true; // An opaque first hit blocks targets behind it.
             }
@@ -152,7 +189,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 NetworkId = networked ? owner.NetworkObjectId : 0,
                 RootPath = CctvPingTargetPath.Capture(root.transform, networked ? owner.transform : null),
                 RootPosition = root.transform.position,
-                Channel = root.GetComponent<EnemyAI>() != null ? 0 : root.GetComponent<PlayerControllerB>() != null ? 2 : 1,
+                Channel = (int)CctvOutlineEffectBridge.ChannelFor(root),
                 ExpiresAt = network.ServerTime.Time + Lifetime
             });
         }
@@ -181,8 +218,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (camera == null) return;
             if (!Active.ContainsKey(root) && Active.Count >= 24) return;
             Active[root] = network.ServerTime.Time + remaining;
-            if (!CctvOutlineEffectBridge.ShowSquadPing(camera, root,
-                    (CctvOutlineChannel)Mathf.Clamp(message.Channel, 0, 2), remaining))
+            // The colour comes from the target on this peer, never from the sent channel (docs/CCTV_OPERATIONS.md
+            // "Outline effect").
+            if (!CctvOutlineEffectBridge.ShowSquadPing(camera, root, CctvOutlineEffectBridge.ChannelFor(root), remaining))
             {
                 CctvOutlineEffectBridge.ClearSquadPing(root);
                 Active.Remove(root);

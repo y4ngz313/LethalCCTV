@@ -15,6 +15,12 @@ namespace Y4NGZCompany.Facility.Security
 
         private static readonly List<LightState> AffectedLights = new List<LightState>();
         private static readonly List<AnimatorState> AffectedAnimators = new List<AnimatorState>();
+        // Lights a pulse blacked out whose restore came while the facility power stays off
+        // (a security shutdown holds it, the apparatus is out, a breaker lever is down, or the power
+        // is off with no restore on its way). They stay disabled, keyed to their pre-blackout state,
+        // until vanilla turns the facility lights back on (ReleaseParkedLights); a later pulse
+        // captures that state rather than the dark one.
+        private static readonly Dictionary<Light, LightState> ParkedLights = new Dictionary<Light, LightState>();
         private static float _pulseEndsAt;
         private static float _nextReassertAt;
         private static float _restoreStartedAt;
@@ -22,10 +28,23 @@ namespace Y4NGZCompany.Facility.Security
 
         internal static bool IsPulsing => Time.unscaledTime < _pulseEndsAt;
 
+        /// <summary>
+        /// A pulse owns the facility lights: blacked out, fading back, or parked dark while
+        /// the power stays off. A camera lock's tile flicker (<see cref="CctvTripTileReaction"/>) is
+        /// skipped then, so the two never hold the same light.
+        /// </summary>
+        internal static bool HoldsLights =>
+            IsPulsing || _restoreStartedAt > 0f || AffectedLights.Count > 0 || AffectedAnimators.Count > 0 ||
+            ParkedLights.Count > 0;
+
         internal static void StartPulse(float seconds)
         {
             float duration = Mathf.Max(0f, seconds);
             if (duration <= 0f) return;
+
+            // A running tile flicker gives its lights back exactly first, so the blackout
+            // never captures a flickered-off light as its pre-blackout state.
+            CctvTripTileReaction.EndFlicker();
 
             float now = Time.unscaledTime;
             float newEndsAt = now + duration;
@@ -46,7 +65,7 @@ namespace Y4NGZCompany.Facility.Security
             {
                 Light light = lights[i];
                 if (light == null || !IsInteriorLight(light)) continue;
-                AffectedLights.Add(new LightState(light, light.enabled, ReadIntensity(light)));
+                AffectedLights.Add(CaptureLight(light));
                 if (light.enabled)
                     light.enabled = false;
             }
@@ -82,6 +101,16 @@ namespace Y4NGZCompany.Facility.Security
         // value so the return is smooth instead of a single-frame snap.
         private static void BeginSmoothRestore(float now)
         {
+            CctvTripTileReaction.EndFlicker();
+
+            // While the facility power stays off (SecurityShutdownService.KeepsLightsOff),
+            // the lights stay dark until vanilla's power-on.
+            if (SecurityShutdownService.KeepsLightsOff)
+            {
+                ParkForShutdown();
+                return;
+            }
+
             if (_usedRoundPoweredLights)
             {
                 RoundManager round = RoundManager.Instance;
@@ -111,6 +140,12 @@ namespace Y4NGZCompany.Facility.Security
 
         private static void TickSmoothRestore(float now)
         {
+            if (SecurityShutdownService.IsHeld)
+            {
+                ParkForShutdown();
+                return;
+            }
+
             float t = Mathf.Clamp01((now - _restoreStartedAt) / RestoreFadeSeconds);
             float eased = t * t * (3f - 2f * t);
             for (int i = 0; i < AffectedLights.Count; i++)
@@ -125,9 +160,18 @@ namespace Y4NGZCompany.Facility.Security
         }
 
         // Immediate restore for cancel/reset paths (round teardown, security
-        // disable, manual protocol end): no fade, exact captured state back.
+        // disable, manual protocol end): no fade, exact captured state back,
+        // unless the facility power stays off, which parks the lights.
         internal static void Restore()
         {
+            CctvTripTileReaction.EndFlicker();
+
+            if (SecurityShutdownService.KeepsLightsOff)
+            {
+                ParkForShutdown();
+                return;
+            }
+
             if (_usedRoundPoweredLights)
             {
                 RoundManager round = RoundManager.Instance;
@@ -143,6 +187,73 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             FinishRestore();
+        }
+
+        internal static void ResetRound()
+        {
+            Restore();
+            ReleaseParkedLights();
+        }
+
+        /// <summary>
+        /// Every peer, from the TurnOnAllLights guard once a lights-on goes through (vanilla's
+        /// power-on, or a pulse restore with the power on): the lights a pulse left dark while the
+        /// power stayed off get their pre-blackout enable and intensity back.
+        /// </summary>
+        internal static void ReleaseParkedLights()
+        {
+            if (ParkedLights.Count == 0)
+                return;
+
+            foreach (KeyValuePair<Light, LightState> entry in ParkedLights)
+            {
+                LightState state = entry.Value;
+                if (state.Light == null)
+                    continue;
+
+                WriteIntensity(state.Light, state.Intensity);
+                state.Light.enabled = state.WasEnabled;
+            }
+
+            ParkedLights.Clear();
+        }
+
+        // The restore while the facility power stays off: hands the blacked-out lights to
+        // vanilla's power-off state. The powered-light animators keep the "on"=false the power-off
+        // (RoundManager.TurnOnAllLights(false)) gave them, and each light stays disabled at its
+        // captured intensity: no enable, no ramp.
+        private static void ParkForShutdown()
+        {
+            CctvTripTileReaction.EndFlicker();
+
+            for (int i = 0; i < AffectedLights.Count; i++)
+            {
+                LightState state = AffectedLights[i];
+                if (state.Light == null)
+                    continue;
+
+                WriteIntensity(state.Light, state.Intensity);
+                if (state.Light.enabled)
+                    state.Light.enabled = false;
+                // An already-parked light keeps its first entry, the pre-blackout one.
+                if (!ParkedLights.ContainsKey(state.Light))
+                    ParkedLights.Add(state.Light, state);
+            }
+
+            AffectedLights.Clear();
+            AffectedAnimators.Clear();
+            _pulseEndsAt = 0f;
+            _nextReassertAt = 0f;
+            _restoreStartedAt = 0f;
+            _usedRoundPoweredLights = false;
+        }
+
+        // A parked light is dark from an earlier pulse; its pre-blackout state is the one to keep.
+        internal static LightState CaptureLight(Light light)
+        {
+            return ParkedLights.TryGetValue(light, out LightState parked)
+                ? parked
+                : new LightState(light, light.enabled, ReadIntensity(light));
         }
 
         private static void FinishRestore()
@@ -172,7 +283,7 @@ namespace Y4NGZCompany.Facility.Security
             return hd != null ? hd.intensity : light.intensity;
         }
 
-        private static void WriteIntensity(Light light, float value)
+        internal static void WriteIntensity(Light light, float value)
         {
             HDAdditionalLightData hd = light.GetComponent<HDAdditionalLightData>();
             if (hd != null) hd.intensity = value;
@@ -206,7 +317,7 @@ namespace Y4NGZCompany.Facility.Security
                 foreach (Light light in round.allPoweredLights)
                 {
                     if (light == null || IsAlarmLight(light)) continue;
-                    AffectedLights.Add(new LightState(light, light.enabled, ReadIntensity(light)));
+                    AffectedLights.Add(CaptureLight(light));
                     touched = true;
                 }
             }
@@ -251,7 +362,7 @@ namespace Y4NGZCompany.Facility.Security
                    path.Contains("facility");
         }
 
-        private static bool IsAlarmLight(Light light)
+        internal static bool IsAlarmLight(Light light)
         {
             if (light == null || light.transform == null) return false;
             if (light.GetComponentInParent<InteriorAlarmFixture>() != null) return true;
@@ -262,33 +373,20 @@ namespace Y4NGZCompany.Facility.Security
                    path.Contains("cctv_wallalarm");
         }
 
-        private static bool ReadAnimatorOn(Animator animator)
+        internal static bool ReadAnimatorOn(Animator animator)
         {
             if (animator == null) return true;
-            try
-            {
-                return animator.GetBool("on");
-            }
-            catch
-            {
-                return true;
-            }
+            return animator.GetBool("on");
         }
 
-        private static void SetAnimatorOn(Animator animator, bool on)
+        internal static void SetAnimatorOn(Animator animator, bool on)
         {
             if (animator == null) return;
-            try
-            {
-                animator.SetBool("on", on);
-            }
-            catch
-            {
-                // Some custom interior fixtures may not expose the standard powered-light bool.
-            }
+            // A fixture without the standard powered-light bool ignores the write.
+            animator.SetBool("on", on);
         }
 
-        private readonly struct LightState
+        internal readonly struct LightState
         {
             public readonly Light Light;
             public readonly bool WasEnabled;
@@ -302,7 +400,7 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
-        private readonly struct AnimatorState
+        internal readonly struct AnimatorState
         {
             public readonly Animator Animator;
             public readonly bool WasOn;

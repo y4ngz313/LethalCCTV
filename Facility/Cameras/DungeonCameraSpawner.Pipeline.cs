@@ -13,10 +13,31 @@ namespace Y4NGZCompany.Facility.Cameras
 {
     public sealed partial class DungeonCameraSpawner
     {
-        // #1283 — one synchronous pass inside the dungeon-finished event (see
-        // OnDungeonFinished). CamerasReady fires exactly once, with the _spawnedCameras
-        // payload, after the last camera and its prop exist.
+        // The synchronous part of the pass, inside the dungeon-finished event (see
+        // OnDungeonFinished): selection, placement, camera index assignment and the host
+        // reservations. It returns with _spawnedCameras complete on every path; the props
+        // are then staged (StepStagedPropPass) and CamerasReady fires exactly once, with the
+        // _spawnedCameras payload, after the last prop is built.
         private void RunSpawnPipeline()
+        {
+            TileFixtureRendererCache.BeginScope();
+            PlacementGateTally.Reset();
+            try
+            {
+                RunSpawnPipelineCore();
+            }
+            finally
+            {
+                int renderersCached = TileFixtureRendererCache.FixtureRenderersCached;
+                int tilesScanned = TileFixtureRendererCache.TilesScanned;
+                TileFixtureRendererCache.EndScope();
+                SurveillanceBootstrap.Log.LogInfo(
+                    $"[LethalCCTV] PLACEMENT_GATE_TALLY fixtureRenderer={PlacementGateTally.FixtureRenderer} " +
+                    $"nearPlane={PlacementGateTally.NearPlane} fixtureRenderersCached={renderersCached} tilesScanned={tilesScanned}");
+            }
+        }
+
+        private void RunSpawnPipelineCore()
         {
             ClearPriorRunIfAny();
 
@@ -24,7 +45,6 @@ namespace Y4NGZCompany.Facility.Cameras
             if (dungeon == null)
             {
                 SurveillanceBootstrap.Log.LogWarning("[LethalCCTV] Dungeon null inside OnFinishedGeneratingDungeon — skipping spawn.");
-                CamerasReady?.Invoke(_spawnedCameras);
                 return;
             }
 
@@ -37,48 +57,34 @@ namespace Y4NGZCompany.Facility.Cameras
                 out List<AuthoredInteriorPlacementPose> authoredCameraPoses);
             authoredCameraPoses = authoredCameraPoses ?? new List<AuthoredInteriorPlacementPose>();
 
-            // Phase 1.9 probe extension moved this call to AFTER
-            // BuildEntranceTileSets (below) so each row can flag whether
-            // the tile is in the entrance / fire-exit attribution set —
-            // needed to resolve whether degenerate-worldAABB tiles are
-            // already excluded from placement anyway (in which case the
-            // §4 fallback may be moot). Tradeoff: under Phase18GateAOnly
-            // the function returns before reaching the new call site, so
-            // the bounds probe is silent in that mode. Acceptable — the
-            // probe's consumer (the geometry-fix workstream) runs with
-            // Phase18GateAOnly=false, and Gate A diagnostics have their
-            // own classification report that is unchanged.
-
-            // Phase 1.8 — Gate A classification report. Walks every tile in
+            // Gate A classification report. Walks every tile in
             // AllTiles, applies the room-vs-corridor heuristic without regard
             // to other exclusion rules (mineshaft / tiny / name / entrance /
             // fire-exit), and logs the per-tile verdict + multi-tile-room and
-            // suspicious-dropped-room flags. Always emitted, every dungeon
-            // load — cheap (single linear pass + a HashSet group), and the
-            // classification SPEC says this is human-eyes territory regardless
-            // of the diagnostic flag.
+            // suspicious-dropped-room flags. Emitted under placement debug
+            // logging: a single linear pass + a HashSet group, meant for
+            // human eyes.
             if (placementDebugLogging)
             {
                 EmitGateAClassificationReport(allTiles);
             }
 
             // The per-attribution log lines emitted by BuildEntranceTileSets are the
-            // canonical record of what got attributed where. #1283: the dungeon-side
+            // canonical record of what got attributed where. The dungeon-side
             // teleports and the apparatus are network-spawned after this event, so their
             // pads and positions are read once per pass from the SpawnSyncedObject markers
             // that spawn them, identically on every peer.
             CollectSpawnMarkerInputs(s_markerPads, s_markerApparatus);
 
             // Build the entrance and fire-exit tile sets via closest-center-always
-            // attribution. The filter consults these instead of walking each tile's
-            // subtree for an EntranceTeleport child (which always returned null
-            // because EntranceTeleport components live under Environment/Teleports/).
+            // attribution. The filter consults these because EntranceTeleport components
+            // live under Environment/Teleports/, not in a tile's own subtree.
             (HashSet<Tile> entranceTiles, HashSet<Tile> fireExitTiles) =
                 BuildEntranceTileSets(allTiles, s_markerPads);
 
-            // Phase 1.9 — extended bounds probe (§4.1.1 origin). One-shot
+            // Extended bounds probe. One-shot
             // per spawner instance: restart the game between rolls if you
-            // need probes on two different interiors. Hoisted past
+            // need probes on two different interiors. Runs after
             // BuildEntranceTileSets so each row can flag in-entrance /
             // in-fire-exit set membership, and the summary line at the
             // end can report whether degenerate-worldAABB tiles overlap
@@ -91,15 +97,9 @@ namespace Y4NGZCompany.Facility.Cameras
                     _config.WallMountMinRoomHeightM);
             }
 
-            // Phase 1.8 T5 — per-rule exclusion accumulators. Moved out
-            // of the (now-replaced) corner-based keptIndexed loop into a
-            // side pass over AllTiles so the shipped "excluded N
-            // mineshaft tunnels, M tiny tiles, …" summary still prints
-            // after a successful spawn. Pure refactor of the counting
-            // logic; the per-rule numbers under Phase18GateAOnly=true
-            // are never emitted (we return at the Gate A STOP above),
-            // and under both flags false they match the pre-T5 build
-            // because ShouldInclude is unchanged.
+            // Per-rule exclusion accumulators: a side pass over AllTiles so the
+            // "excluded N mineshaft tunnels, M tiny tiles, …" summary prints
+            // after a successful spawn.
             int mineshaft = 0, tiny = 0, name = 0, entrance = 0, fireExit = 0, corridor = 0, other = 0;
             for (int i = 0; i < totalTiles; i++)
             {
@@ -117,9 +117,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
             }
 
-            // Phase 1.8 T5 — cluster → select → cap pipeline. First gate
-            // where the T1–T4 building blocks have callers. Replaces the
-            // Phase 1 corner-based one-camera-per-non-excluded-tile loop.
+            // Cluster → select → cap pipeline.
             //   Build:    room-only subgraph (corridors are dividers, not
             //             edges) → connected components, BFS-rooted by
             //             lowest dungeon.AllTiles srcIndex per component.
@@ -144,10 +142,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 EmitPlacementDiagnosticReport(components, rawPicks, cappedPicks, capEngaged, droppedCount);
             }
 
-            // The Phase 1.8 T5 dry-run STOP ("Dry Run Camera Placement") was a
-            // first-deploy safety; its config key and this branch were deleted
-            // for 1.0 (#575), along with the Phase 1.8 Gate A STOP. Nothing
-            // short-circuits this pipeline any more: the diagnostic flags only
+            // Nothing short-circuits this pipeline: the diagnostic flags only
             // decide whether the reports are logged, never whether cameras
             // spawn.
 
@@ -157,8 +152,8 @@ namespace Y4NGZCompany.Facility.Cameras
             // srcIndex) via a CameraPick → (Tile, SrcIndex) projection.
             List<CameraPick> orderedPicks = SortPicksForInstantiation(cappedPicks);
 
-            // P2.0 §6 — entrance tile promotion. Identify the entrance
-            // (over allTiles, not orderedPicks) via the revised §2 rule;
+            // Entrance tile promotion. Identify the entrance
+            // (over allTiles, not orderedPicks) via the EntranceRoom rule;
             // if it's already in orderedPicks → no-op; else evict the
             // deterministically-lowest-priority capped pick (by the
             // capper's active comparator) and insert the entrance. One-
@@ -178,32 +173,17 @@ namespace Y4NGZCompany.Facility.Cameras
             orderedPicks = ApplyObjectivePromotion(allTiles, orderedPicks);
             orderedPicks = ApplyFireExitPromotion(allTiles, orderedPicks, fireExitTiles);
 
-            // Instantiate. Phase 1.9 — bundle the config-derived placement
-            // floats into PlacementParams (SurfaceMount.Compute takes it by
+            // Selection ends here; the camera-spawn line times placement from this stamp.
+            _placementStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            // Instantiate. Bundle the config-derived placement
+            // float into PlacementParams (SurfaceMount.Compute takes it by
             // `in` ref). Geometry inputs (tile + tile-local worldAABB +
-            // sortedIndex) stay as their own parameters per the PLAN
-            // rationale.
+            // sortedIndex) stay as their own parameters.
             PlacementParams placementParams = new PlacementParams(
-                heightFraction:            _config.PlacementHeightFraction,
-                horizontalFraction:        _config.PlacementHorizontalFraction,
-                wallMountMinRoomHeightM:   _config.WallMountMinRoomHeightM,
-                wallMountHeightM:          _config.WallMountHeightM);
+                wallMountHeightM: _config.WallMountHeightM);
 
-            // Phase 2.0 Task 1 — Legibility probe. Post-selection, pre-
-            // instantiation: feeds the eventual scorer its complete input
-            // space (4 corners × 2 tiers × N doorways per picked tile)
-            // plus the fail-loud Room-layer assertion and unified-rule
-            // entrance preview. Pure read; does not alter what gets
-            // spawned. It was originally independent of the
-            // PlacementDiagnosticOnly STOP so probe data could be captured on a
-            // recon roll that spawned nothing; that STOP is gone (#575), so the
-            // probe now simply runs on every roll where its own key is true.
-            if (_config.P20ProbeEnabled.Value)
-            {
-                Probe.PlacementProbe.Run(orderedPicks, in placementParams);
-            }
-
-            // 0.0.36 surface-mount placement + redundancy suppression.
+            // Surface-mount placement + redundancy suppression.
             // Resolve the placement physics mask (kept SEPARATE from the CCTV
             // render culling mask) once per dungeon. When it is valid, each
             // camera is snapped to a real raycast-found mount surface and any
@@ -225,7 +205,6 @@ namespace Y4NGZCompany.Facility.Cameras
                 SurveillanceBootstrap.Log.LogInfo(
                     $"[LethalCCTV] excluded {mineshaft} mineshaft tunnels, {tiny} tiny tiles, {name} name-matched tiles, {entrance} entrance tiles, {fireExit} fire-exit tiles, {corridor} corridors" +
                     (other > 0 ? $", {other} other" : string.Empty));
-                CamerasReady?.Invoke(_spawnedCameras);
                 return;
             }
 
@@ -241,6 +220,17 @@ namespace Y4NGZCompany.Facility.Cameras
             }
 
             var acceptedPoses = new List<AcceptedPose>(orderedPicks.Count);
+            // Aim data of every accepted pose, index-aligned with acceptedPoses
+            // (AddAcceptedPose), plus per-pick scratch lists reused across picks.
+            var placedAims = new List<PlacedAimPose>(orderedPicks.Count);
+            var rankedReviewed = new List<ReviewedCameraPose>();
+            var eligibleIndices = new List<int>();
+            var eligibleScores = new List<float>();
+            var eligibleConflicts = new List<bool>();
+            bool crossInstanceDedup = _config.CrossInstanceDedup.Value;
+            float aimDiversityWeight = _config.AimDiversityWeight.Value;
+            int dedupAlternate = 0;
+            int dedupKeptBest = 0;
             PlacementMasks expandedPlacementMasks =
                 PlacementMask.ResolveExpandedMountFallback(placementMasks, placementDebugLogging);
             int skippedNoCandidate = 0;
@@ -248,7 +238,7 @@ namespace Y4NGZCompany.Facility.Cameras
             int expandedFallbackAttempts = 0;
             int expandedFallbackAccepted = 0;
             var occupiedCameraTiles = new HashSet<Tile>();
-            // Per-pick tally of structural-patch rejects (#1313), reset for each
+            // Per-pick tally of structural-patch rejects, reset for each
             // pick, so a tile left without a camera reports why in one line. Only
             // the strict and expanded (non-relaxed) Compute passes and the
             // grand-room overview feed it: a relaxed pass re-probes the same hits
@@ -322,11 +312,13 @@ namespace Y4NGZCompany.Facility.Cameras
                 _spawnedCameras.Add(authoredHolder);
                 occupiedCameraTiles.Add(authored.Tile);
                 AuthoredPlacementRoundReport.RecordSpawned(authored.Record);
-                acceptedPoses.Add(new AcceptedPose(
+                AddAcceptedPose(acceptedPoses, placedAims, new AcceptedPose(
                     authored.WorldPosition,
                     authored.WorldRotation * Vector3.forward,
                     authored.Tile,
-                    comp: null));
+                    comp: null,
+                    mountClass: PlacementMountClass.Wall,
+                    normalizedTileName: AuthoredInteriorPlacementStore.NormalizeTileNameForMatch(authored.Tile.name)));
                 SurveillanceBootstrap.Log.LogInfo(
                     $"[LethalCCTV] AUTHORED_CAMERA_ACCEPT cam={authoredCameraIndex} tile='{authored.Tile.name}' source={authored.Source} " +
                     $"pos=({authored.WorldPosition.x:F2},{authored.WorldPosition.y:F2},{authored.WorldPosition.z:F2}) yaw={authored.WorldRotation.eulerAngles.y:F1}");
@@ -355,7 +347,7 @@ namespace Y4NGZCompany.Facility.Cameras
                         $"[LethalCCTV] SURFACE_SKIP tile={sortedIndex} name={tile?.name} reason=tile-already-has-camera");
                     continue;
                 }
-                // #874: promotions (apparatus, objective, entrance...) bypass the tile filter,
+                // Promotions (apparatus, objective, entrance...) bypass the tile filter,
                 // so the padded-cell exclusion is enforced here for every procedural pick.
                 if (InteriorPlacementService.IsTileExcludedFromPlacement(tile))
                 {
@@ -400,41 +392,43 @@ namespace Y4NGZCompany.Facility.Cameras
                     box,
                     semanticFocus);
 
-                if (CameraPlacementReviewStore.TryResolveReviewedPose(
-                        tile, placementMasks, box, out ReviewedCameraPose reviewedPose, out string reviewedRejectReason))
+                // Cross-instance dedup: a non-promoted pick does not repeat the tile-local
+                // view of an earlier instance of the same tile prefab while another view exists.
+                // Promoted picks keep their focus aim; every accepted pose still counts as placed.
+                bool dedupActive = crossInstanceDedup && !promotedPick;
+                string normalizedTileName = AuthoredInteriorPlacementStore.NormalizeTileNameForMatch(tile?.name);
+                bool dedupAffected = false;
+                bool deferredReviewed = false;
+                if (CameraPlacementReviewStore.TryResolveReviewedPoses(
+                        tile, placementMasks, box, rankedReviewed, out string reviewedRejectReason))
                 {
-                    Vector3 reviewedForward = reviewedPose.WorldRotation * Vector3.forward;
-                    string reviewedRedundantReason = null;
-                    if (promotedPick
-                        || !IsRedundantPose(reviewedPose.WorldPosition, reviewedForward, acceptedPoses, pick, out reviewedRedundantReason))
+                    int reviewedIndex = 0;
+                    if (dedupActive && ReviewedPoseConflicts(tile, rankedReviewed[0], normalizedTileName, placedAims))
                     {
-                        int reviewedCameraIndex = _spawnedCameras.Count;
-                        CCTVCamera reviewedHolder = InstantiateAtPose(
-                            tile, reviewedCameraIndex, reviewedPose.WorldPosition, reviewedPose.WorldRotation,
-                            reviewedPose.Record.placementCornerId, reviewedPose.Record.tileLocalPosition,
-                            ParseMountMode(reviewedPose.Record.mountMode), reviewedPose.Record.tileBoundsSize.y, source: "reviewed-perfect");
-                        if (reviewedHolder != null)
+                        // Next valid, non-redundant reviewed view that does not repeat; with
+                        // none, the procedural tiers get the first try (deferredReviewed).
+                        dedupAffected = true;
+                        reviewedIndex = -1;
+                        for (int ri = 1; ri < rankedReviewed.Count; ri++)
                         {
-                            CameraPlacementReviewStore.ApplyReviewedDiagnostics(reviewedHolder, reviewedPose);
-                            _spawnedCameras.Add(reviewedHolder);
-                            occupiedCameraTiles.Add(tile);
-                            acceptedPoses.Add(new AcceptedPose(reviewedPose.WorldPosition, reviewedForward, tile, pick.Component));
-                            SurveillanceBootstrap.Log.LogInfo(
-                                $"[LethalCCTV] REVIEWED_POSE_ACCEPT cam={reviewedCameraIndex} tile={sortedIndex} name={tile?.name} " +
-                                $"source=perfect-review height={reviewedPose.Metrics.HeightAboveFloor:F2} centerDist={reviewedPose.Metrics.CenterSightDistance:F2} " +
-                                $"frustum={reviewedPose.Metrics.FrustumHits}/{reviewedPose.Metrics.FrustumVoids}/{reviewedPose.Metrics.FrustumNearWall} " +
-                                $"pos=({reviewedPose.WorldPosition.x:F2},{reviewedPose.WorldPosition.y:F2},{reviewedPose.WorldPosition.z:F2})");
-                            continue;
+                            ReviewedCameraPose alternate = rankedReviewed[ri];
+                            if (ReviewedPoseConflicts(tile, alternate, normalizedTileName, placedAims)) continue;
+                            if (IsRedundantPose(alternate.WorldPosition, alternate.WorldRotation * Vector3.forward,
+                                    acceptedPoses, pick, out _))
+                                continue;
+                            reviewedIndex = ri;
+                            break;
                         }
-
-                        SurveillanceBootstrap.Log.LogWarning(
-                            $"[LethalCCTV] REVIEWED_POSE_REJECT tile={sortedIndex} name={tile?.name} " +
-                            "reason=fixture-reservation-conflict");
+                        deferredReviewed = reviewedIndex < 0;
                     }
-                    else
+
+                    if (reviewedIndex >= 0 &&
+                        TryAcceptReviewedPose(
+                            rankedReviewed[reviewedIndex], pick, sortedIndex, promotedPick, normalizedTileName,
+                            dedupAffected, acceptedPoses, placedAims, occupiedCameraTiles,
+                            ref dedupAlternate, ref dedupKeptBest))
                     {
-                        SurveillanceBootstrap.Log.LogInfo(
-                            $"[LethalCCTV] REVIEWED_POSE_SKIP tile={sortedIndex} name={tile?.name} reason=redundant {reviewedRedundantReason}");
+                        continue;
                     }
                 }
                 else if (!string.IsNullOrEmpty(reviewedRejectReason))
@@ -449,7 +443,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 patchRejects.Reset();
                 List<SurfaceMount.Candidate> candidates = null;
                 bool usingExpandedFallback = false;
-                // Which Compute pass produced the candidate list (#1313 diagnostics).
+                // Which Compute pass produced the candidate list (diagnostics).
                 string candidateTier = "strict";
                 if (box.size.sqrMagnitude >= 1e-6f)
                 {
@@ -503,19 +497,22 @@ namespace Y4NGZCompany.Facility.Cameras
                     }
                 }
 
-                // Pick the best candidate that is not redundant with an
-                // already-placed camera. Candidates are ranked best→worst, so
-                // the first non-redundant one is the best legal choice.
+                // Pick the best-scoring candidate that is not redundant with an
+                // already-placed camera. Non-promoted picks add the aim-diversity
+                // term and, with dedup on, prefer a view that does not repeat an
+                // earlier instance of the same tile prefab.
                 SurfaceMount.Candidate chosen = default;
                 bool haveChoice = false;
+                bool chosenConflicts = false;
                 string lastRedundantReason = null;
                 bool sawReviewRejected = false;
                 string lastReviewRejectReason = null;
                 string chosenTier = candidateTier;
                 if (candidates != null)
                 {
-                    int bestAdjustedIndex = -1;
-                    float bestAdjustedScore = float.NegativeInfinity;
+                    eligibleIndices.Clear();
+                    eligibleScores.Clear();
+                    eligibleConflicts.Clear();
                     for (int ci = 0; ci < candidates.Count; ci++)
                     {
                         string r = null;
@@ -536,11 +533,25 @@ namespace Y4NGZCompany.Facility.Cameras
 
                             float adjustedScore = CameraPlacementReviewStore.AdjustCandidateScore(
                                 tile, candidates[ci], usingExpandedFallback);
-                            if (adjustedScore > bestAdjustedScore)
+                            bool conflicts = false;
+                            if (!promotedPick)
                             {
-                                bestAdjustedIndex = ci;
-                                bestAdjustedScore = adjustedScore;
+                                SurfaceMount.Candidate candidate = candidates[ci];
+                                PlacementMountClass mount = MountClassOf(candidate);
+                                adjustedScore += CameraAimDiversityLogic.DiversityDelta(
+                                    ToAim(candidate.WorldPos), ToAim(candidate.Forward), mount,
+                                    candidate.HasAimDoorway, ToAim(candidate.AimDoorwayWorldPos),
+                                    placedAims, aimDiversityWeight);
+                                if (dedupActive)
+                                {
+                                    conflicts = CameraAimDiversityLogic.ConflictsWithSameNameInstance(
+                                        ToAim(TileLocalForward(tile, candidate.Forward)), mount,
+                                        normalizedTileName, placedAims);
+                                }
                             }
+                            eligibleIndices.Add(ci);
+                            eligibleScores.Add(adjustedScore);
+                            eligibleConflicts.Add(conflicts);
                             haveChoice = true;
                             continue;
                         }
@@ -549,17 +560,35 @@ namespace Y4NGZCompany.Facility.Cameras
 
                     if (haveChoice)
                     {
-                        chosen = candidates[bestAdjustedIndex];
-                        if (bestAdjustedIndex == grandRoomIndex)
+                        int chosenEligible = CameraAimDiversityLogic.ChooseIndex(
+                            eligibleScores, eligibleConflicts, out int bestEligible);
+                        if (eligibleConflicts[bestEligible])
+                            dedupAffected = true;
+                        chosenConflicts = eligibleConflicts[chosenEligible];
+                        int chosenIndex = eligibleIndices[chosenEligible];
+                        chosen = candidates[chosenIndex];
+                        if (chosenIndex == grandRoomIndex)
                             chosenTier = "grand-room";
                     }
+                }
+
+                // Every reviewed view repeated an earlier instance and no procedural
+                // view avoids that either, so the best reviewed pose keeps the tile as it
+                // would without dedup.
+                if (deferredReviewed && (!haveChoice || chosenConflicts) &&
+                    TryAcceptReviewedPose(
+                        rankedReviewed[0], pick, sortedIndex, promotedPick, normalizedTileName,
+                        dedupAffected, acceptedPoses, placedAims, occupiedCameraTiles,
+                        ref dedupAlternate, ref dedupKeptBest))
+                {
+                    continue;
                 }
 
                 if (!haveChoice)
                 {
                     if (candidates == null || candidates.Count == 0)
                     {
-                        // #1313: no flat structural wall or ceiling survived, so
+                        // No flat structural wall or ceiling survived, so
                         // this tile gets no camera — there is no synthesized pose.
                         skippedNoCandidate++;
                         SurveillanceBootstrap.Log.LogInfo(
@@ -610,7 +639,14 @@ namespace Y4NGZCompany.Facility.Cameras
                     holder, chosen, usingExpandedFallback ? "expanded" : "strict", chosenTier);
                 _spawnedCameras.Add(holder);
                 occupiedCameraTiles.Add(tile);
-                acceptedPoses.Add(new AcceptedPose(chosen.WorldPos, chosen.Forward, tile, pick.Component));
+                var acceptedPose = new AcceptedPose(
+                    chosen.WorldPos, chosen.Forward, tile, pick.Component, MountClassOf(chosen), normalizedTileName);
+                if (dedupAffected)
+                {
+                    NoteCrossInstanceDedup(
+                        sortedIndex, tile, "procedural", acceptedPose, placedAims, ref dedupAlternate, ref dedupKeptBest);
+                }
+                AddAcceptedPose(acceptedPoses, placedAims, acceptedPose);
                 if (usingExpandedFallback) expandedFallbackAccepted++;
 
                 if (placementDebugLogging || reconLogging)
@@ -618,22 +654,21 @@ namespace Y4NGZCompany.Facility.Cameras
                     SurveillanceBootstrap.Log.LogInfo(
                         $"[LethalCCTV] SURFACE_ACCEPT cam={cameraIndex} tile={sortedIndex} name={tile?.name} " +
                         $"source={(usingExpandedFallback ? "expanded" : "strict")} tier={chosenTier} " +
-                        $"kind={chosen.Kind} mount={chosen.MountMode} score={chosen.Score:F1} " +
+                        $"kind={chosen.Kind} mount={acceptedPose.MountClass} score={chosen.Score:F1} " +
                         $"heightAboveFloor={chosen.MountHeightAboveFloorM:F2} centerDist={chosen.CenterUsefulDistM:F2} " +
                         $"frustum(hit/void/near)={chosen.FrustumHits}/{chosen.FrustumVoids}/{chosen.FrustumNearWall} " +
                         $"normal=({chosen.SupportNormal.x:F2},{chosen.SupportNormal.y:F2},{chosen.SupportNormal.z:F2}) " +
                         $"hit={chosen.HitName} layer={chosen.HitLayer} " +
-                        $"pos=({chosen.WorldPos.x:F2},{chosen.WorldPos.y:F2},{chosen.WorldPos.z:F2})");
+                        $"pos=({chosen.WorldPos.x:F2},{chosen.WorldPos.y:F2},{chosen.WorldPos.z:F2}) " +
+                        $"aim=({chosen.Forward.x:F2},{chosen.Forward.y:F2},{chosen.Forward.z:F2}) " +
+                        $"localAim=({acceptedPose.LocalFwd.x:F2},{acceptedPose.LocalFwd.y:F2},{acceptedPose.LocalFwd.z:F2}) " +
+                        $"normalized={normalizedTileName}");
                 }
             }
 
-            // #1271: every prop is built here, inside the pass, rather
-            // than in each CCTVCameraVisual.LateUpdate after it (LateUpdate stays the retry
-            // path). Placement above is finished, so no prop can reach a placement query.
-            for (int i = 0; i < _spawnedCameras.Count; i++)
-            {
-                CCTVCameraVisual.BuildNow(_spawnedCameras[i]);
-            }
+            // No prop is built here. Placement above is finished, so no prop can
+            // reach a placement query; the props are built a budgeted slice per frame after the
+            // event (StepStagedPropPass), which raises CamerasReady after the last one.
 
             int skippedTotal = skippedNoCandidate + skippedRedundant;
             SurveillanceBootstrap.Log.LogInfo(
@@ -644,8 +679,11 @@ namespace Y4NGZCompany.Facility.Cameras
             SurveillanceBootstrap.Log.LogInfo(
                 $"[LethalCCTV] excluded {mineshaft} mineshaft tunnels, {tiny} tiny tiles, {name} name-matched tiles, {entrance} entrance tiles, {fireExit} fire-exit tiles, {corridor} corridors" +
                 (other > 0 ? $", {other} other" : string.Empty));
-
-            CamerasReady?.Invoke(_spawnedCameras);
+            SurveillanceBootstrap.Log.LogInfo(
+                $"[LethalCCTV] PLACEMENT_DIVERSITY cameras={acceptedPoses.Count} " +
+                $"similarPairs={CameraAimDiversityLogic.CountSimilarPairs(placedAims)} " +
+                $"dedupAlternate={dedupAlternate} dedupKeptBest={dedupKeptBest} " +
+                $"diversityWeight={aimDiversityWeight:F2} dedup={(crossInstanceDedup ? "on" : "off")}");
         }
 
         private static void MarkAuthoredCamerasUnused(
@@ -664,6 +702,89 @@ namespace Y4NGZCompany.Facility.Cameras
             if (Enum.TryParse(value, out CameraMountMode mode))
                 return mode;
             return CameraMountMode.Wall;
+        }
+
+        // Reviewed-tier placement of one pose: the redundancy check (promoted picks skip it),
+        // instantiation, bookkeeping and the accept line. False leaves the tile to the
+        // procedural tiers. logDedup adds the CROSS_INSTANCE_DEDUP line.
+        private bool TryAcceptReviewedPose(
+            in ReviewedCameraPose reviewedPose, CameraPick pick, int sortedIndex, bool promotedPick,
+            string normalizedTileName, bool logDedup,
+            List<AcceptedPose> acceptedPoses, List<PlacedAimPose> placedAims, HashSet<Tile> occupiedCameraTiles,
+            ref int dedupAlternate, ref int dedupKeptBest)
+        {
+            Tile tile = pick.Tile;
+            Vector3 reviewedForward = reviewedPose.WorldRotation * Vector3.forward;
+            string reviewedRedundantReason = null;
+            if (!promotedPick
+                && IsRedundantPose(reviewedPose.WorldPosition, reviewedForward, acceptedPoses, pick, out reviewedRedundantReason))
+            {
+                SurveillanceBootstrap.Log.LogInfo(
+                    $"[LethalCCTV] REVIEWED_POSE_SKIP tile={sortedIndex} name={tile?.name} reason=redundant {reviewedRedundantReason}");
+                return false;
+            }
+
+            int reviewedCameraIndex = _spawnedCameras.Count;
+            CCTVCamera reviewedHolder = InstantiateAtPose(
+                tile, reviewedCameraIndex, reviewedPose.WorldPosition, reviewedPose.WorldRotation,
+                reviewedPose.Record.placementCornerId, reviewedPose.Record.tileLocalPosition,
+                ParseMountMode(reviewedPose.Record.mountMode), reviewedPose.Record.tileBoundsSize.y, source: "reviewed-perfect");
+            if (reviewedHolder == null)
+            {
+                SurveillanceBootstrap.Log.LogWarning(
+                    $"[LethalCCTV] REVIEWED_POSE_REJECT tile={sortedIndex} name={tile?.name} " +
+                    "reason=fixture-reservation-conflict");
+                return false;
+            }
+
+            CameraPlacementReviewStore.ApplyReviewedDiagnostics(reviewedHolder, reviewedPose);
+            _spawnedCameras.Add(reviewedHolder);
+            occupiedCameraTiles.Add(tile);
+            var acceptedPose = new AcceptedPose(
+                reviewedPose.WorldPosition, reviewedForward, tile, pick.Component,
+                MountClassOf(reviewedPose), normalizedTileName);
+            if (logDedup)
+            {
+                NoteCrossInstanceDedup(
+                    sortedIndex, tile, "reviewed", acceptedPose, placedAims, ref dedupAlternate, ref dedupKeptBest);
+            }
+            AddAcceptedPose(acceptedPoses, placedAims, acceptedPose);
+            SurveillanceBootstrap.Log.LogInfo(
+                $"[LethalCCTV] REVIEWED_POSE_ACCEPT cam={reviewedCameraIndex} tile={sortedIndex} name={tile?.name} " +
+                $"source=perfect-review height={reviewedPose.Metrics.HeightAboveFloor:F2} centerDist={reviewedPose.Metrics.CenterSightDistance:F2} " +
+                $"frustum={reviewedPose.Metrics.FrustumHits}/{reviewedPose.Metrics.FrustumVoids}/{reviewedPose.Metrics.FrustumNearWall} " +
+                $"pos=({reviewedPose.WorldPosition.x:F2},{reviewedPose.WorldPosition.y:F2},{reviewedPose.WorldPosition.z:F2}) " +
+                $"mount={acceptedPose.MountClass} aim=({reviewedForward.x:F2},{reviewedForward.y:F2},{reviewedForward.z:F2}) " +
+                $"localAim=({acceptedPose.LocalFwd.x:F2},{acceptedPose.LocalFwd.y:F2},{acceptedPose.LocalFwd.z:F2}) " +
+                $"normalized={normalizedTileName}");
+            return true;
+        }
+
+        private static bool ReviewedPoseConflicts(
+            Tile tile, in ReviewedCameraPose pose, string normalizedTileName, List<PlacedAimPose> placedAims)
+        {
+            return CameraAimDiversityLogic.ConflictsWithSameNameInstance(
+                ToAim(TileLocalForward(tile, pose.WorldRotation * Vector3.forward)), MountClassOf(pose),
+                normalizedTileName, placedAims);
+        }
+
+        // One CROSS_INSTANCE_DEDUP line for a tile whose best view repeated an earlier instance
+        // of its prefab. Call before placedPose joins placedAims.
+        private static void NoteCrossInstanceDedup(
+            int sortedIndex, Tile tile, string tier, in AcceptedPose placedPose, List<PlacedAimPose> placedAims,
+            ref int dedupAlternate, ref int dedupKeptBest)
+        {
+            bool keptBest = CameraAimDiversityLogic.ConflictsWithSameNameInstance(
+                ToAim(placedPose.LocalFwd), placedPose.MountClass, placedPose.NormalizedTileName, placedAims,
+                out int sameNamePlaced, out float minDeltaDeg);
+            if (keptBest) dedupKeptBest++;
+            else dedupAlternate++;
+            Vector3 localAim = placedPose.LocalFwd;
+            SurveillanceBootstrap.Log.LogInfo(
+                $"[LethalCCTV] CROSS_INSTANCE_DEDUP tile={sortedIndex} name={tile?.name} normalized={placedPose.NormalizedTileName} " +
+                $"sameNamePlaced={sameNamePlaced} result={(keptBest ? "kept-best" : "alternate")} tier={tier} " +
+                $"mount={placedPose.MountClass} localAim=({localAim.x:F2},{localAim.y:F2},{localAim.z:F2}) " +
+                $"minDeltaDeg={minDeltaDeg:F1}");
         }
 
         private static bool IsRedundantPose(
@@ -688,10 +809,10 @@ namespace Y4NGZCompany.Facility.Cameras
             return false;
         }
 
-        // T5 — composite-sort the capped picks for stable cameraIndex
+        // Composite-sort the capped picks for stable cameraIndex
         // assignment. Delegates to CompareTiles by projecting each
         // CameraPick to its (Tile, SrcIndex) pair — same eight-key
-        // composite the Phase 1 build used; SrcIndex (= dungeon.AllTiles
+        // composite; SrcIndex (= dungeon.AllTiles
         // index) is the final tiebreaker and is host/client-deterministic
         // via DunGen seed propagation.
         private static List<CameraPick> SortPicksForInstantiation(IReadOnlyList<CameraPick> picks)
@@ -736,9 +857,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
                 int degree = tile.UsedDoorways != null ? tile.UsedDoorways.Count : 0;
                 float footprint = tile.Bounds.size.x * tile.Bounds.size.z;
-                bool isOnMainPath = false;
-                try { isOnMainPath = tile.Placement != null && tile.Placement.IsOnMainPath; }
-                catch { isOnMainPath = false; }
+                bool isOnMainPath = tile.Placement != null && tile.Placement.IsOnMainPath;
 
                 corridorFallbacks.Add(new CameraPick(
                     tile: tile,
@@ -781,7 +900,7 @@ namespace Y4NGZCompany.Facility.Cameras
             return CompareTiles((a.Tile, a.SrcIndex), (b.Tile, b.SrcIndex));
         }
 
-        // Sort comparator. Lexicographic order across the eight composite keys from PLAN §5.
+        // Sort comparator. Lexicographic order across the eight composite keys.
         private static int CompareTiles((Tile tile, int srcIndex) a, (Tile tile, int srcIndex) b)
         {
             TilePlacementData ap = a.tile.Placement;
@@ -820,8 +939,8 @@ namespace Y4NGZCompany.Facility.Cameras
         private static int QuantizeDm(float v) => (int)Mathf.Round(v * 10f);
 
         // Build the entrance-tile and fire-exit-tile sets via closest-center
-        // attribution. Algorithm per 01_phase1_filter_rewrite.md:
-        //   - #1283: the dungeon-side pads come from the SpawnSyncedObject markers
+        // attribution. Algorithm:
+        //   - The dungeon-side pads come from the SpawnSyncedObject markers
         //     (CollectSpawnMarkerInputs), which already skips ship-side scripts
         //     (isEntranceToBuilding == true) and null entrancePoints.
         //   - For each pad, find the tile whose Placement.Bounds.center is
@@ -890,7 +1009,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     attributedEntrance++;
                     // Remember the MAIN entrance for the promotion pass and
                     // the focus-target aim: the camera in this tile must
-                    // watch the entrance door itself. #1283: marker order is
+                    // watch the entrance door itself. Marker order is
                     // undefined, so a second main pad (none in vanilla) never
                     // wins by order: the lowest AllTiles index wins, then the
                     // lowest quantized position (x, z, y).

@@ -9,21 +9,20 @@ using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Shared;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
     internal sealed partial class CCTVCameraVisual
     {
-        // #716 (audit A6) — Shader.Find is a string lookup through the whole
-        // loaded shader set and used to run once per material chain, per
-        // material slot, per camera. The result is process-stable, so each
-        // chain resolves once and is then reused. Unity can null out a Shader
-        // reference across a domain reload, so every accessor re-checks.
+        // Shader.Find is a string lookup through the whole loaded shader set, so
+        // each chain resolves once per process and is then reused. Unity can null
+        // out a Shader reference across a domain reload, so every accessor re-checks.
         private static Shader s_importedShader;
         private static Shader s_litShader;
         private static Shader s_unlitShader;
 
-        // #716 — the runtime replacement for a bundled material is a pure
+        // The runtime replacement for a bundled material is a pure
         // function of (source material, lens slot): every colour/texture value
         // is read off the source, nothing per-camera is written afterwards, and
         // per-camera state (the lens blink) goes through a MaterialPropertyBlock
@@ -54,6 +53,14 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
+        // Metallic stays a constant (the source's _Metallic,
+        // 0 for the bundle's Standard material), never 1. A runtime HDRP/Lit
+        // material whose _MASKMAP keyword variant is missing from the game
+        // build falls back to no mask, so _Metallic = 1 makes the whole body a
+        // mirror, and facilities have no reflection probes: it renders black.
+        // The mask still supplies AO and smoothness when the variant exists.
+        // HDRP/Lit materials built at runtime are validated so HDRP sets the
+        // keywords matching the bound maps.
         private static Material CreateRuntimeImportedMaterial(Material source, bool lens)
         {
             // Key on the source material identity plus the lens flag; the same
@@ -86,6 +93,8 @@ namespace Y4NGZCompany.Facility.Cameras
             SetColorIfPresent(material, "_UnlitColor", color);
             SetFloatIfPresent(material, "_Metallic", 0f);
             SetFloatIfPresent(material, "_Smoothness", lens ? 0.65f : 0.22f);
+            bool normalBound = false;
+            Texture mask = null;
             if (!lens && source != null && (shader.name == "HDRP/Lit" || shader.name == "Standard"))
             {
                 bool hdrp = shader.name == "HDRP/Lit";
@@ -96,17 +105,18 @@ namespace Y4NGZCompany.Facility.Cameras
                     material.EnableKeyword("_NORMALMAP");
                     SetFloatIfPresent(material, hdrp ? "_NormalScale" : "_BumpScale",
                         hdrp || !source.HasProperty("_BumpScale") ? 1f : source.GetFloat("_BumpScale"));
+                    normalBound = true;
                 }
 
-                Texture mask = source.HasProperty("_MetallicGlossMap") ? source.GetTexture("_MetallicGlossMap") : null;
+                mask = source.HasProperty("_MetallicGlossMap") ? source.GetTexture("_MetallicGlossMap") : null;
                 if (mask != null)
                 {
                     SetTextureIfPresent(material, hdrp ? "_MaskMap" : "_MetallicGlossMap", mask);
                     material.EnableKeyword(hdrp ? "_MASKMAP" : "_METALLICGLOSSMAP");
                     if (hdrp)
                     {
-                        SetFloatIfPresent(material, "_Metallic", 1f);
-                        SetFloatIfPresent(material, "_Smoothness", 1f);
+                        SetFloatIfPresent(material, "_Metallic",
+                            source.HasProperty("_Metallic") ? source.GetFloat("_Metallic") : 0f);
                     }
                     else if (source.HasProperty("_GlossMapScale"))
                     {
@@ -114,6 +124,38 @@ namespace Y4NGZCompany.Facility.Cameras
                     }
                 }
             }
+
+            if (shader.name == "HDRP/Lit")
+            {
+                if (normalBound)
+                {
+                    material.EnableKeyword("_NORMALMAP_TANGENT_SPACE");
+                    SetFloatIfPresent(material, "_NormalMapSpace", 0f);
+                }
+
+                try
+                {
+                    UnityEngine.Rendering.HighDefinition.HDMaterial.ValidateMaterial(material);
+                }
+                catch (Exception ex)
+                {
+                    if (LogGate.Once("LethalCCTV.CameraVisual.validateMaterial", LogScope.Session))
+                    {
+                        SurveillanceBootstrap.Log?.LogWarning(
+                            "[LethalCCTV][CameraVisual] HDMaterial.ValidateMaterial failed; the physical camera models may render with wrong shading; check that the game's HDRP is unmodified.");
+                        SurveillanceBootstrap.Log?.LogDebug(
+                            $"[LethalCCTV][CameraVisual] HDMaterial.ValidateMaterial failed for '{material.name}': {ex}");
+                    }
+                }
+            }
+
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][CameraVisual] runtime material '{material.name}' shader={shader.name} " +
+                $"base={(texture != null ? texture.name : "none")} normal={(normalBound ? "yes" : "no")} " +
+                $"mask={(mask != null ? "yes" : "no")} " +
+                $"metallic={(material.HasProperty("_Metallic") ? material.GetFloat("_Metallic").ToString("F2") : "n/a")} " +
+                $"smoothness={(material.HasProperty("_Smoothness") ? material.GetFloat("_Smoothness").ToString("F2") : "n/a")} " +
+                $"keywords=[{string.Join(" ", material.shaderKeywords)}]");
             s_importedMaterialCache[key] = material;
             return material;
         }
@@ -183,6 +225,10 @@ namespace Y4NGZCompany.Facility.Cameras
             if (_visualRoot != null)
             {
                 Object.Destroy(_visualRoot);
+                // The prop's meshes leave the tile with it. The invalidation runs before the
+                // deferred Destroy, so it relies on _visualRoot being a direct tile child (the
+                // end-of-frame child-count drop forces the recompute).
+                DungeonCameraSpawner.InvalidateContainingTileAabb(_visualRoot.transform);
                 _visualRoot = null;
                 _aimPivot = null;
                 _bundledYoke = null;
@@ -216,7 +262,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private static Material CreateMaterial(string name, Color color, bool emissive)
         {
-            // Resolved once per process per chain (#716). The emissive chain is
+            // Resolved once per process per chain. The emissive chain is
             // HDRP/Unlit-first and the opaque chain HDRP/Lit-first; both fall
             // back through the same tail, so two cached fields cover them.
             Shader shader;
@@ -241,8 +287,8 @@ namespace Y4NGZCompany.Facility.Cameras
                 // Only _EmissiveColor is read by the HDRP shader - see the note
                 // on CCTVCameraLensBlinker's emissive constants. The keyword,
                 // the white emissive map and the built-in-RP _EmissionColor
-                // name mirror what InteriorAlarmFixture and CCTVScanGlowManager
-                // already do successfully in this repo; _EmissionColor also
+                // name mirror what InteriorAlarmFixture already does
+                // successfully in this repo; _EmissionColor also
                 // covers the non-HDRP fallback shaders in the Shader.Find chain
                 // above. Keywords cannot be set from a MaterialPropertyBlock,
                 // so they have to live on the shared material here.

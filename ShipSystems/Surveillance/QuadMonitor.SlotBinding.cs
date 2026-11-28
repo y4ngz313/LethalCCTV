@@ -25,7 +25,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (mat == null || rt == null) return;
             BindDisplayTexture(mat, rt);
             _slotCurrentDisplayTex[slotIndex] = rt;
-            MonitorFocus.NotifySlotDisplayTextureChanged(slotIndex, rt);
             CCTVVanillaMonitorDisplay.NotifySlotTextureChanged(slotIndex, rt);
         }
 
@@ -33,7 +32,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// Bind slot's material to the shared static black RT. Used on last-page underflow
         /// where the page has fewer than 4 cameras. Visually unambiguous (solid black =
         /// "no camera assigned"), survives shader idiosyncrasies a null-texture binding
-        /// might surface (per Phase 1.5a SPEC §5 R3 chosen approach (b)).
+        /// might surface.
         /// </summary>
         internal static void BindEmptyToSlot(int slotIndex)
         {
@@ -42,12 +41,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Material mat = QuadMaterials[slotIndex];
             if (mat == null || _emptySlotBlackRT == null) return;
             BindDisplayTexture(mat, _emptySlotBlackRT);
-            // Mirror the binding to the focus overlay so an empty slot does NOT show
-            // the previously-baked QuadRTs frame in focus mode (latent pre-1.7b bug
-            // promoted to a hard fix by the dual-RT split). Wall and overlay flip
+            // Mirror the binding to the vanilla monitor display so an empty slot does NOT show
+            // the previously-baked QuadRTs frame in focus mode. Wall and display flip
             // to the black RT on the same frame.
             _slotCurrentDisplayTex[slotIndex] = _emptySlotBlackRT;
-            MonitorFocus.NotifySlotDisplayTextureChanged(slotIndex, _emptySlotBlackRT);
             CCTVVanillaMonitorDisplay.NotifySlotTextureChanged(slotIndex, _emptySlotBlackRT);
             SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] SelectCameras: slot {slotIndex} bound to empty-fallback black RT.");
         }
@@ -110,9 +107,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <summary>
         /// Returns the texture currently bound to slot's wall material (display RT
         /// when bound, shared empty-fallback black RT when empty). Used by
-        /// MonitorFocus.EnterFocus and CreateOverlayQuadrant to bind the overlay
-        /// RawImage to the same texture the wall material shows — keeping the two
-        /// consumers in lockstep across paging.
+        /// SetPhysicalDisplayBlanked and CCTVVanillaMonitorDisplay to bind the same
+        /// texture the wall material shows — keeping the consumers in lockstep across paging.
         /// </summary>
         internal static Texture GetCurrentDisplayTexture(int slot)
         {
@@ -128,7 +124,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 : FindChildRecursive(MonitorRoot != null ? MonitorRoot.transform : null, "CCTVFocusViewAnchor"));
 
         /// <summary>
-        /// Phase 1.7 — set the slot's CAM NN label to the bound camera's spawn index
+        /// Set the slot's CAM NN label to the bound camera's spawn index
         /// (zero-padded to 2 digits), or hide the label entirely when cameraIndex is null
         /// (empty slot / underflow). Caller is QuadCameraAssignment.SelectCameras; called
         /// once per slot per paging change. Silent no-op when labels were skipped at
@@ -154,15 +150,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Phase 1.7b — writes the current night-vision and analog-artifact config
+        /// Writes the current night-vision and analog-artifact config
         /// values into the shared bake material. Silent no-op when the bake is inactive
         /// (bundle missing → BakeMaterial is null, raw passthrough is the display path).
         /// Called at Spawn time and from the config SettingChanged path; idempotent.
         ///
-        /// 0.0.11 — every write goes through Material.HasProperty first. That guard is
+        /// Every write goes through Material.HasProperty first. That guard is
         /// what lets this method ship ahead of, or behind, any given shader bundle: the
-        /// ten analog knobs below were added to the shader in 0.0.11, and against an
-        /// older bundle they are simply skipped rather than throwing or logging.
+        /// analog knobs below are simply skipped against a bundle that lacks them,
+        /// rather than throwing or logging.
         /// </summary>
         internal static void ApplyNightVisionParams()
         {
@@ -199,7 +195,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// Page indicator update. Called by QuadCameraAssignment.GoToPage and on initial
-        /// Assign. Zero-total renders "No Cameras" per Phase 1.5a SPEC Q4.
+        /// Assign. Zero-total renders "No Cameras".
         /// </summary>
         internal static void UpdatePageIndicator(int currentPageZeroIndexed, int totalPages)
         {
@@ -214,7 +210,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 _pageIndicatorLegacy.text = text;
             }
-            MonitorFocus.UpdatePageIndicator(currentPageZeroIndexed, totalPages);
+            Y4NGZCompany.Core.Compat.OpenBodyCamsCompat.Tick();
         }
 
     }

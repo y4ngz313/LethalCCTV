@@ -9,6 +9,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     public partial class LethalCCTVConfig
     {
+        // #1741 slice D: placement variety and the exterior entrance feed.
+        [SyncedEntryField] public SyncedEntry<bool> CrossInstanceDedup;
+        [SyncedEntryField] public SyncedEntry<float> AimDiversityWeight;
+        [SyncedEntryField] public SyncedEntry<bool> ExteriorEntranceCamera;
+
         private void BindCameraSelection(ConfigFile cfg)
         {
             // === Phase 1 — Camera Exclusion ===
@@ -131,6 +136,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDefinition(CameraPlacementSection, "One Camera Per Room"),
                 true,
                 new ConfigDescription("When on, every room that is not excluded gets a camera, wherever one can be mounted. On by default; turn off to place cameras only where paths branch and in large rooms, as set by Junction Min Connected Doorways, Coverage Without Junctions and Extra Room Camera Min Area. Host decides."));
+
+            CrossInstanceDedup = cfg.BindSyncedEntry(
+                new ConfigDefinition(CameraPlacementSection, "Cross-Instance Dedup"),
+                true,
+                new ConfigDescription("When on, a later copy of the same room layout points its camera a different way than the copies already watched, so repeated rooms do not all show the same view. On by default. Host decides."));
+
+            AimDiversityWeight = cfg.BindSyncedEntry(
+                new ConfigDefinition(CameraPlacementSection, "Aim Diversity Weight"),
+                1f,
+                new ConfigDescription(
+                    "How strongly cameras across the building avoid nearby cameras on the same kind of mount pointing the same way, and favour doorways no camera watches yet. The default is 1; 0 turns this off and 3 is the strongest. Host decides.",
+                    new AcceptableValueRange<float>(0f, 3f)));
+
+            ExteriorEntranceCamera = cfg.BindSyncedEntry(
+                new ConfigDefinition(CameraPlacementSection, "Exterior Entrance Camera"),
+                true,
+                new ConfigDescription("When on, one camera outside the building watches the main entrance and is listed first on the monitor as EXT. The camera model is visible; only the breakable hitbox and security (detection, alarms) are left out. On by default. Host decides."));
 
             // The Phase 1.9 mount-mode threshold and wall-mount height, and
             // the T1 "Dry Run Camera Placement" STOP flag, left the config

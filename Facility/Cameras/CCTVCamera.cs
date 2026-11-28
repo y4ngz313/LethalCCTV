@@ -2,41 +2,50 @@ using DunGen;
 using UnityEngine;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Scan;
 using Y4NGZCompany.ShipSystems.Rendering;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
     public sealed class CCTVCamera : MonoBehaviour
     {
         private const string CameraScanNodeName = "LethalCCTV_CameraScanNode";
-        private const int CameraScanNodeFallbackLayer = 22;
-        private const int CameraScanNodeMaxRange = 8;
         private const float CameraScanNodeRadius = 0.3f;
 
         public int CameraIndex { get; internal set; }
         public Tile OwningTile { get; internal set; }
         public Camera Cam { get; internal set; }
-        // Null in Phase 1. Phase 2's Promote() adds HDAdditionalCameraData on the
-        // frame a camera is first promoted to a monitor slot and stashes it here.
-        // Phase 1 deliberately leaves HDRP additional data unattached so disabled
-        // cameras do not register with HDRP's per-frame iteration (probe / volume
-        // contamination caused visible ceiling brightening when the component was
-        // present on disabled cameras).
+        // Null until the camera is promoted to a monitor slot; Promote() then adds HDAdditionalCameraData
+        // and stashes it here. Disabled cameras carry no HDRP additional data so they do not register with
+        // HDRP's per-frame iteration (probe / volume contamination caused visible ceiling brightening when
+        // the component was present on disabled cameras).
         public HDAdditionalCameraData HdrpData { get; internal set; }
         public Vector3 PlacementCornerLocal { get; internal set; }
         public int PlacementCornerId { get; internal set; }
         internal string DisplayLabel { get; set; }
         internal bool AllowsOperatorRotation { get; set; } = true;
+        // A ShipCameraFeeds holder on another plugin's hull camera prop. It pages after the
+        // facility cameras and builds no scan node: the prop is that plugin's, not facility surveillance.
+        internal bool IsShipHullFeed { get; set; }
+        // The EXT holder ExteriorEntranceCameraAnchor builds outside the main entrance. Feed-only:
+        // it pages first, never joins the security registry and gets no breakable hitbox.
+        internal bool IsExteriorEntranceFeed { get; set; }
+        // A runtime feed from QuadCameraAssignment.RegisterDynamicFeed. The holder sits on the caller's
+        // own camera object (a drone lens), so it builds no scan node, takes no operator rotation, keeps
+        // the camera's FOV and near clip when bound, and never joins the security registry.
+        internal bool IsDynamicFeed { get; set; }
+        // Radar view context: a facility camera has its tile; a dynamic feed's drone only ever flies inside the facility.
+        internal bool IsInteriorFeed => OwningTile != null || IsDynamicFeed;
         internal string ResolvedLabel => !string.IsNullOrEmpty(DisplayLabel)
             ? DisplayLabel
             : "CAM_" + CameraIndex.ToString("D2");
-        // Phase 1.9 — mount mode + the room height (worldAABB.y, or
+        // Mount mode + the room height (worldAABB.y, or
         // LocalBounds.y on the degenerate path) that drove the branch.
-        // Read by the placement diagnostic log and by the (future) prefab
-        // workstream to pick wall-prop vs hanging-ceiling-prop without
-        // re-deriving the branch from tile geometry. Internal: the type
-        // CameraMountMode is internal, and the only consumers (spawner
-        // log, future prefab code) live in this assembly.
+        // Read by the placement diagnostic log to tell a wall prop from a
+        // hanging-ceiling prop without re-deriving the branch from tile
+        // geometry. Internal: the type CameraMountMode is internal, and the
+        // only consumers (spawner log) live in this assembly.
         internal CameraMountMode MountMode { get; set; }
         internal float DrivingRoomHeightM { get; set; }
         internal string PlacementSource { get; set; }
@@ -44,7 +53,7 @@ namespace Y4NGZCompany.Facility.Cameras
         internal string PlacementHitName { get; set; }
         internal int PlacementHitLayer { get; set; }
         internal Vector3 PlacementSurfaceNormal { get; set; }
-        // #1313 diagnostics. PlacementTier names the placement pass that produced the
+        // Diagnostics. PlacementTier names the placement pass that produced the
         // pose (strict, relaxed, expanded, expanded-relaxed, grand-room, reviewed,
         // authored, support-*); PlacementSurfaceDistanceM is the pose's distance from
         // the validated mount surface along PlacementSurfaceNormal (0 = no validated surface).
@@ -61,10 +70,9 @@ namespace Y4NGZCompany.Facility.Cameras
         internal string PlacementAimProfile { get; set; }
         internal bool FromReviewedPlacementProfile { get; set; }
         internal string AuthoredPlacementId { get; set; }
-        // StripActive field added in Phase 2 — see Phase 2 SPEC §3.3 strip-set lifecycle.
-        // Phase 1 reads and writes nothing here. Phase 2's CCTVScheduler uses it to make
-        // ApplyStripSet / RevertStripSet calls idempotent — apply only when transitioning
-        // off → on, revert only when transitioning on → off.
+        // StripActive records whether the feed profile is applied: ApplyStripSet sets it from the
+        // profile result and RevertStripSet releases the profile only while it is true, so repeated
+        // revert calls are idempotent.
         internal bool StripActive { get; set; }
 
         // Mouselook state. Spawner calls CaptureBaseline once after
@@ -76,12 +84,11 @@ namespace Y4NGZCompany.Facility.Cameras
         // (yaw around world-up, pitch around world-right) rather than as a
         // quaternion so the per-frame composition can never introduce roll:
         // ApplyOffsets rebuilds rotation from world axes every frame via
-        // Euler(pitch, yaw, 0). Earlier "baseline * Euler(p,y,0)" model
-        // multiplied yaw in the baseline's LOCAL frame — any non-level
-        // baseline (a downward LookRotation from the spawn-time aim)
-        // swept yaw around a tilted up-axis, producing Z-roll and upward
-        // drift on horizontal pans. World-up yaw eliminates that class of
-        // bug entirely.
+        // Euler(pitch, yaw, 0). Composing yaw in the baseline's LOCAL frame
+        // would sweep it around a tilted up-axis for any non-level baseline
+        // (a downward LookRotation from the spawn-time aim), producing Z-roll
+        // and upward drift on horizontal pans. World-up yaw eliminates that
+        // class of bug entirely.
         //
         // Parent tile transform does not move after spawn (verified —
         // DungeonCameraSpawner is the sole writer), so writing
@@ -100,12 +107,11 @@ namespace Y4NGZCompany.Facility.Cameras
         // per-camera idle window. State lives on the spawned camera so dungeon
         // regeneration clears it without a static registry.
         internal float ManualSweepHoldUntil { get; set; }
-        internal Transform SecurityVisualPivot { get; set; }
 
         internal bool IsSecurityActive =>
             Y4NGZCompany.Facility.Security.CctvSecurityCameraRegistry.IsSecurityActive(this);
 
-        // #563: active AND actually sweeping for players. Anything the player can see or
+        // Active AND actually sweeping for players. Anything the player can see or
         // hear that says "this camera is hunting" reads this, not IsSecurityActive.
         internal bool IsDetectionLive =>
             Y4NGZCompany.Facility.Security.CctvSecurityCameraRegistry.IsDetectionLive(this);
@@ -117,7 +123,15 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private void Start()
         {
-            EnsureCameraScanNode();
+            if (!IsShipHullFeed && !IsDynamicFeed)
+                EnsureCameraScanNode();
+        }
+
+        private void OnDestroy()
+        {
+            // The fill light is a child this holder created on the caller's object; the caller keeps that object.
+            if (IsDynamicFeed && _nightVisionFillLight != null)
+                Destroy(_nightVisionFillLight.gameObject);
         }
 
         private void EnsureCameraScanNode()
@@ -129,15 +143,15 @@ namespace Y4NGZCompany.Facility.Cameras
             scanObject.transform.localRotation = Quaternion.identity;
             scanObject.transform.localScale = Vector3.one;
 
-            int scanLayer = LayerMask.NameToLayer("ScanNode");
-            scanObject.layer = scanLayer >= 0 ? scanLayer : CameraScanNodeFallbackLayer;
             try
             {
                 scanObject.tag = "DoNotSet";
             }
-            catch (UnityException)
+            catch (UnityException ex)
             {
-                // Some modded profiles do not expose the vanilla tag table consistently.
+                if (LogGate.Once("LethalCCTV.CameraScanNode.tag"))
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        $"[LethalCCTV] Tag 'DoNotSet' is not defined; camera '{name}' keeps its scan node's default tag: {ex.Message}");
             }
 
             SphereCollider collider = scanObject.GetComponent<SphereCollider>();
@@ -151,13 +165,8 @@ namespace Y4NGZCompany.Facility.Cameras
             _cameraScanNode = scanObject.GetComponent<ScanNodeProperties>();
             if (_cameraScanNode == null)
                 _cameraScanNode = scanObject.AddComponent<ScanNodeProperties>();
-            _cameraScanNode.headerText = "CCTV Camera";
-            _cameraScanNode.minRange = 0;
-            _cameraScanNode.maxRange = CameraScanNodeMaxRange;
-            _cameraScanNode.requiresLineOfSight = true;
-            _cameraScanNode.nodeType = 0;
-            _cameraScanNode.creatureScanID = -1;
             _cameraScanNode.scrapValue = 0;
+            ScanNodePolicy.Apply(_cameraScanNode, ScanNodeRole.SmallFixture, ScanNodePolicy.PointOfInterest, "CCTV Camera", _cameraScanNode.subText);
             UpdateCameraScanNodeStatus();
         }
 
@@ -186,6 +195,19 @@ namespace Y4NGZCompany.Facility.Cameras
             SecurityRemotelyDisabled = true;
             SecuritySweepSuppressed = true;
             SetNightVisionFillLightActive(false);
+            UpdateCameraScanNodeStatus();
+        }
+
+        // Back to a fresh holder's security state. Facility holders die with the interior,
+        // so only ShipCameraFeeds calls this, at the round reset, for the hull holders that outlive the
+        // round: a latch carried over would make the next round's CctvCameraShutdownSync skip the
+        // station rebind (ApplyRemoteDisable) or bind the feed offline from the start (IsSecurityBroken).
+        // The fill light stays off, as on a fresh holder; NightVisionBaker lights it per render of a bound feed.
+        internal void ResetRoundSecurityState()
+        {
+            SecurityBroken = false;
+            SecurityRemotelyDisabled = false;
+            SecuritySweepSuppressed = false;
             UpdateCameraScanNodeStatus();
         }
 
@@ -229,19 +251,14 @@ namespace Y4NGZCompany.Facility.Cameras
             transform.rotation = Quaternion.Euler(pitch, yaw, 0f);
         }
 
-        internal void ResetOffsets()
-        {
-            YawOffsetDeg = 0f;
-            PitchOffsetDeg = 0f;
-        }
-
         internal void ConfigureDisabled()
         {
             Cam.enabled = false;
+            Cam.nearClipPlane = Placement.CameraPlacementSafety.FeedNearClipM;
             Cam.targetTexture = null;
             SetNightVisionFillLightActive(false);
             // Defensive: zero culling and clear flags so even an accidental enable
-            // produces no render work until Phase 2 explicitly configures the camera.
+            // produces no render work until the camera is explicitly configured.
             Cam.cullingMask = 0;
             Cam.clearFlags = CameraClearFlags.Nothing;
         }
@@ -300,7 +317,7 @@ namespace Y4NGZCompany.Facility.Cameras
         // scattering, and takes the configurable shadow-map/SSAO pair from config. Classifying the
         // camera as a Feed also makes it refuse every settings lease: an effect on the feed (the
         // squad-ping outline) is an overlay composited by NightVisionBaker after the bake, so a ping
-        // can never turn the feed's custom passes on and black it out (#1219 G1/G2).
+        // can never turn the feed's custom passes on and black it out.
         internal void ApplyStripSet()
         {
             // Intentionally NOT guarded by StripActive — re-asserts the profile on every bind so a

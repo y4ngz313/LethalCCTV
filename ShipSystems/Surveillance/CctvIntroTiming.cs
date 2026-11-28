@@ -15,7 +15,5 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
         internal static float ClipSeconds(float presentationSeconds, float clipLength)
             => Math.Max(0f, presentationSeconds) * clipLength / Duration;
-        internal static float Sample(float seconds, float fps, int count)
-            => Math.Max(0f, Math.Min(Math.Max(0, count - 1), seconds * fps - 1f));
     }
 }

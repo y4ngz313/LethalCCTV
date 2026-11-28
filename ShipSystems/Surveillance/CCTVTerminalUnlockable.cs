@@ -2,13 +2,14 @@ using System;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using BepInEx.Bootstrap;
 using CSync.Lib;
 using HarmonyLib;
-using LethalLib.Modules;
 using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
+using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -16,14 +17,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         internal const string UnlockableName = "CCTV Terminal";
 
-        // #561: no longer furniture in any visible sense - an invisible upgrade marker
-        // that keeps the vanilla ship-upgrade spawn plumbing intact. The name is retained
-        // so the NetworkObject hash (derived from it) stays stable across the change.
+        // An invisible upgrade marker that keeps the vanilla ship-upgrade spawn plumbing
+        // intact. The name feeds the NetworkObject hash, so it stays stable.
         private const string PrefabName = "Y4NGZ_CCTVTerminal_Furniture";
         private const int PlaceableObjectLayer = 26;
         private static readonly Vector3 PlacementColliderSize = new Vector3(1.12f, 0.82f, 0.36f);
-
-        private const int DefaultVanillaStorePrice = 200;
 
         private static bool _registrationAttempted;
         private static GameObject _prefab;
@@ -31,13 +29,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static MethodInfo _spawnUnlockableMethod;
         private static bool _cachedPurchased;
         private static float _purchasedCacheValidUntil;
-        private static MethodInfo _shipSystemsHasUpgradeMethod;
-        private static bool _shipSystemsMethodResolved;
-        private static bool? _shipSystemsPresent;
-        // Set only on the standalone path, once LethalLib has accepted a real vanilla
-        // store registration. Everything that changes behaviour for a Contracted-less
-        // install is guarded on this, so a profile that also carries Contracted - or one
-        // where the store registration threw - keeps the pre-#393 behaviour untouched.
+        // Set only after the vanilla store registration succeeds.
         private static bool _soldInVanillaStore;
         // Pivot-to-base distance of the built furniture, used for the placeable's
         // yOffset. Captured in BuildPrefab from the same bounds the placement collider
@@ -48,13 +40,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static ConfigSyncBehaviour _hostConfigSync;
         private static bool _ownershipReady;
         private static bool _freeFurnitureEnsured;
-
-        /// <summary>
-        /// True unless both Ship Systems and the terminal shop provide the seller.
-        /// This is independent of the host's free-terminal setting so peers register
-        /// the same unlockable and store nodes before config synchronization.
-        /// </summary>
-        internal static bool SoldInVanillaStore => _soldInVanillaStore;
 
         // CSync 5.0.1 exposes LocalValue until its NetworkList has been applied.
         // Require its completion event AND a live override on clients, including after
@@ -220,86 +205,73 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (_unlockable == null)
                     return;
 
-                // #393. The Y4NGZ terminal shop is the seller when installed. Without a
-                // companion seller LethalCCTV registers a genuine vanilla ship upgrade and
-                // owns that purchase state itself.
-                // Its store selection node is the one DawnLib warns about when missing.
-                // #767: since the #666 split the shop is its own plugin. Ship Systems alone
-                // answers the purchase state but sells nothing, so a profile carrying it
-                // without the shop registered an item no store offered. The hidden path
-                // now needs the seller itself to be loaded.
-                bool shipSystems = IsShipSystemsPresent();
-                bool terminalShop = IsTerminalShopPresent();
-                if (shipSystems && terminalShop)
-                {
-                    Unlockables.RegisterUnlockable(_unlockable, StoreType.None);
-                    SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] Registered CCTV Terminal as a hidden ship unlockable (invisible upgrade marker; no console furniture). Seller: Y4NGZ terminal shop.");
-                }
-                else
-                {
-                    int price = ResolveVanillaStorePrice();
-                    // Vanilla ship upgrades never rotate out of the store; without this the
-                    // only seller in a standalone install would be an intermittent one.
-                    _unlockable.alwaysInStock = true;
-                    Unlockables.RegisterUnlockable(_unlockable, StoreType.ShipUpgrade, price: price);
-                    _soldInVanillaStore = true;
-                    string why = shipSystems
-                        ? "Ship Systems present but the Y4NGZ terminal shop is absent"
-                        : terminalShop
-                            ? "Y4NGZ terminal shop present but Ship Systems is absent"
-                            : "Ship Systems and the Y4NGZ terminal shop are absent";
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        $"[LethalCCTV] Registered CCTV Terminal as a vanilla store ship upgrade for {price} credits ({why}).");
-                }
+                CctvStoreListing listing = CCTVTerminalUnlockableListing.Resolve(ResolveVanillaStorePrice(),
+                    Chainloader.PluginInfos.ContainsKey(CompanyAssemblyBridge.SHIP_SYSTEMS_PLUGIN_GUID));
+                _unlockable.alwaysInStock = listing.AlwaysInStock;
+                _unlockable.alreadyUnlocked = false;
+                _unlockable.shopSelectionNode = null;
+                // The key is the one Dawn imported the LethalLib-era unlockable under (LethalLib's
+                // calling assembly "LethalCCTV" + "CCTV Terminal", normalised). Dawn saves
+                // unlockables by key, so it must stay exactly this for upgraded saves to restore it.
+                DawnLibCompat.DefineShopUnlockable("lethalcctv", "cctv_terminal", _unlockable,
+                    () => CCTVTerminalUnlockableListing.ResolvePrice(ResolveVanillaStorePrice()));
+                _soldInVanillaStore = listing.ListedInStore;
+                SurveillanceBootstrap.Log?.LogInfo(listing.LogLine);
 
-                LethalLib.Modules.NetworkPrefabs.RegisterNetworkPrefab(_prefab);
-                WarnIfLethalLibCannotDeliverTheStoreItem();
+                DawnLibCompat.RegisterNetworkPrefab(_prefab);
             }
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] CCTV terminal unlockable registration failed: {ex.Message}");
-                WarnIfLethalLibCannotDeliverTheStoreItem();
             }
         }
 
-        /// <summary>
-        /// #600. The registration calls above cannot fail loudly when LethalLib is the wrong
-        /// version: LethalLib 0.16.2 throws a TypeLoadException on DunGen.TileSet inside its OWN
-        /// Awake against the current game, so its terminal patches never install. Our call still
-        /// returns normally, the unlockable is queued into a list nothing ever reads, and the
-        /// player just finds no "CCTV Terminal" in the store with nothing in the log to explain
-        /// it. Two signals catch that: an outdated version from the Awake audit, and a plugin
-        /// registered with no live instance (BepInEx keeps the entry when the constructor throws).
-        /// </summary>
-        private static void WarnIfLethalLibCannotDeliverTheStoreItem()
-        {
-            string versionNote = DependencyVersionAudit.DescribeOutdated(DependencyVersionAudit.LethalLibGuid);
-            bool loadedButDead = DependencyVersionAudit.IsLoadedButDead(DependencyVersionAudit.LethalLibGuid);
-            if (versionNote == null && !loadedButDead)
-                return;
-
-            string cause = versionNote
-                           ?? "LethalLib is installed but failed to initialise, so its terminal and store patches never ran";
-
-            SurveillanceBootstrap.Log?.LogError(
-                $"[LethalCCTV] The CCTV Terminal will NOT appear in the ship store: {cause}. " +
-                $"{DependencyVersionAudit.UpdateAdvice}");
-        }
-
-        private static int ResolveVanillaStorePrice()
+        private static int? ResolveVanillaStorePrice()
         {
             try
             {
                 LethalCCTVConfig config = SurveillanceBootstrap.Config;
                 if (config?.CctvTerminalPrice != null)
-                    return Mathf.Max(0, config.CctvTerminalPrice.Value);
+                    return config.CctvTerminalPrice.Value;
             }
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Falling back to the default CCTV terminal price: {ex.Message}");
             }
 
-            return DefaultVanillaStorePrice;
+            return null;
+        }
+
+        /// <summary>
+        /// Points the store's request and confirm nodes at the unlockable's real list index
+        /// (DawnLibCompat.SyncShopUnlockableIds). Runs at Terminal.Start: after DawnLib numbered
+        /// the nodes in Terminal.Awake, before anyone can open the terminal to browse or buy.
+        /// </summary>
+        internal static void SyncStorePurchaseIds()
+        {
+            if (!_soldInVanillaStore || _unlockable == null)
+                return;
+
+            try
+            {
+                if (DawnLibCompat.SyncShopUnlockableIds(_unlockable, out int previousId, out int listIndex))
+                {
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV] Corrected the CCTV Terminal store purchase ID from {previousId} to its unlockables list index {listIndex}.");
+                }
+                else if (listIndex >= 0)
+                {
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV Terminal store purchase ID {listIndex} already matches its unlockable entry.");
+                }
+                else
+                {
+                    SurveillanceBootstrap.Log?.LogDebug("[LethalCCTV] CCTV Terminal store purchase ID not checked: the unlockable or its store node is not in the unlockables list.");
+                }
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to check the CCTV Terminal store purchase ID: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -355,7 +327,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     PrepareSpawnedFurnitureRoot(root, id);
                     if (_soldInVanillaStore && !ShipStartsWithTerminal)
                     {
-                        // #561: the marker is invisible; the access button is the affordance.
+                        // The marker is invisible; the access button is the affordance.
                         SurveillanceBootstrap.Log?.LogInfo(
                             $"[LethalCCTV] CCTV terminal owned in the vanilla store; no console furniture is spawned " +
                             $"(invisible upgrade marker at world={root.transform.position} shipLocal={root.transform.localPosition}).");
@@ -370,7 +342,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #561. Standalone (Contracted-less) profiles buy the terminal from the vanilla
+        /// Standalone (Contracted-less) profiles buy the terminal from the vanilla
         /// ship store, which gives no feedback of its own beyond the credit deduction.
         /// Since the purchase spawns no furniture at all, the only thing it adds is the
         /// access button in front of the monitor wall - behind the player, who is stood
@@ -401,9 +373,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // half of the LateUpdate pass - asks this and nothing else.
         //
         // Hot path: called from several per-frame Update/LateUpdate loops. The
-        // uncached computation walks the unlockables list and invokes a reflection
-        // bridge, so the result is cached on a short TTL. Purchase paths call
-        // InvalidatePurchaseCache so the unlock is picked up immediately.
+        // uncached computation walks the unlockables list, so the result is cached
+        // on a short TTL. Purchase paths invalidate it to pick up the unlock immediately.
         internal static bool IsPurchased()
         {
             if (!HasActiveOwnershipSession())
@@ -428,23 +399,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static bool ComputeIsPurchased()
         {
-            bool ownedByUnlockable = TryFindUnlockable(out _, out UnlockableItem item) &&
-                                     item != null &&
-                                     (item.hasBeenUnlockedByPlayer || item.alreadyUnlocked);
-
-            if (TryReadShipSystemsPurchaseState(out bool ownedByShipSystems))
-                return ownedByShipSystems || ownedByUnlockable;
-
-            // #393 standalone path: the vanilla store sells it, so the vanilla unlockable
-            // is the authority. This replaces the old blanket always-on fallback, which
-            // handed a standalone install the whole module for free and left the
-            // hidden unlockable unbuyable.
-            if (_soldInVanillaStore)
-                return ownedByUnlockable;
-
-            // If neither seller registered successfully, no purchase occurred. Stay locked
-            // and rely on registration's targeted error instead of granting CCTV for free.
-            return ownedByUnlockable;
+            return TryFindUnlockable(out _, out UnlockableItem item) &&
+                   item != null &&
+                   (item.hasBeenUnlockedByPlayer || item.alreadyUnlocked);
         }
 
         private static bool TryGetSpawnedFurnitureRoot(out GameObject root)
@@ -494,43 +451,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
-        internal static bool UnlockFromShipUpgrade(Terminal terminal)
-        {
-            Register();
-
-            if (!TryFindUnlockable(out int id, out UnlockableItem item) || item == null)
-            {
-                // #716 F4: this is the normal first pass of a retry path, not a fault.
-                SurveillanceBootstrap.Log?.LogDebug("[LethalCCTV] CCTV terminal unlockable was not present in StartOfRound.unlockablesList yet.");
-                return false;
-            }
-
-            StampUnlockableId(_prefab, id);
-
-            StartOfRound start = StartOfRound.Instance;
-            if (start == null)
-                return false;
-
-            bool alreadyOwned = item.hasBeenUnlockedByPlayer || item.alreadyUnlocked;
-            if (!alreadyOwned)
-            {
-                try
-                {
-                    int credits = terminal != null ? terminal.groupCredits : FindObjectCredits();
-                    start.BuyShipUnlockableServerRpc(id, credits);
-                    SurveillanceBootstrap.Log?.LogInfo("[LethalCCTV] CCTV terminal unlock requested through StartOfRound.");
-                }
-                catch (Exception ex)
-                {
-                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] BuyShipUnlockableServerRpc failed for CCTV terminal: {ex.Message}");
-                    return false;
-                }
-            }
-
-            InvalidatePurchaseCache();
-            return EnsureFurnitureSpawned(id, item);
-        }
-
         private static void BuildPrefab()
         {
             GameObject root = new GameObject(PrefabName);
@@ -552,12 +472,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             parent.rotationOffset = ResolveDefaultEuler();
             parent.disableObject = false;
 
-            // #561. The purchase deliberately spawns NO visible furniture. The authored
-            // CRT+keyboard console (lethalcctv-terminal.meshbundle) has been out of the
-            // design for months - it was only ever "invisible" because the pose bug put
-            // it outside the hull, and once the pose was corrected it reappeared on top
-            // of the vanilla monitor wall. What the purchase actually delivers is the
-            // armed CCTVAccessButton in front of the monitor wall, exactly as a
+            // The purchase spawns NO visible furniture. What it delivers is the armed
+            // CCTVAccessButton in front of the monitor wall, exactly as a
             // Contracted-present profile behaves.
             //
             // The root is still a real spawned prefab so that nothing in the vanilla
@@ -581,7 +497,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BoxCollider collider = handle.AddComponent<BoxCollider>();
             collider.size = EnsureMinimumColliderSize(placementBounds.size);
             collider.center = Vector3.zero;
-            // #561. There is nothing to see and nothing to move, so build mode must not
+            // There is nothing to see and nothing to move, so build mode must not
             // be able to grab it. ShipBuildModeManager selects objects by raycasting the
             // PlaceableShipObjects layer; a disabled collider is never hit. The reference
             // stays assigned on the PlaceableShipObject below so vanilla's placement code
@@ -614,7 +530,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 unlockableType = 1,
                 // IsPlaceable stays true: vanilla's SpawnUnlockable reads the spawned
                 // PlaceableShipObject through this flag, and the prefab still carries one.
-                // #561 keeps the marker un-storable - an invisible object in the storage
+                // The marker is un-storable - an invisible object in the storage
                 // closet is a trap, and storing it would silently drop the upgrade root.
                 IsPlaceable = true,
                 canBeStored = false,
@@ -632,28 +548,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (root == null || id < 0)
                 return;
 
-            try
-            {
-                AutoParentToShip parent = root.GetComponent<AutoParentToShip>();
-                if (parent != null)
-                    parent.unlockableID = id;
+            AutoParentToShip parent = root.GetComponent<AutoParentToShip>();
+            if (parent != null)
+                parent.unlockableID = id;
 
-                PlaceableShipObject[] placeables = root.GetComponentsInChildren<PlaceableShipObject>(includeInactive: true);
-                for (int i = 0; i < placeables.Length; i++)
-                {
-                    if (placeables[i] != null)
-                        placeables[i].unlockableID = id;
-                }
-            }
-            catch (Exception ex)
+            PlaceableShipObject[] placeables = root.GetComponentsInChildren<PlaceableShipObject>(includeInactive: true);
+            for (int i = 0; i < placeables.Length; i++)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to stamp CCTV terminal unlockable id {id}: {ex.Message}");
+                if (placeables[i] != null)
+                    placeables[i].unlockableID = id;
             }
         }
 
         /// <summary>
-        /// The invisible stand-in the upgrade root carries in place of a console mesh
-        /// (#561). Vanilla's <c>PlaceableShipObject</c> requires a non-null
+        /// The invisible stand-in the upgrade root carries in place of a console mesh.
+        /// Vanilla's <c>PlaceableShipObject</c> requires a non-null
         /// <c>mainMesh</c>/<c>mainTransform</c>; this satisfies that contract while
         /// rendering nothing.
         /// </summary>
@@ -889,30 +798,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
-        private static int FindObjectCredits()
-        {
-            try
-            {
-                Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-                return terminal != null ? terminal.groupCredits : 0;
-            }
-            catch
-            {
-                return 0;
-            }
-        }
-
-        // #561. The Ship Monitor position/rotation calibration is a WORLD-space
-        // pose, not a hangar-local one: QuadMonitor.Spawn consumes the raw value as
-        // worldPos and converts it into the ship frame with InverseTransformPoint
-        // (QuadMonitor.Lifecycle.cs). This class used to TransformPoint the same value as
-        // if it were already hangar-local, which applied HangarShip's world offset a
-        // second time and dropped the console furniture a full ship-offset behind the
-        // hull - outside the interior, so a purchase spawned nothing the player could
-        // see. Fresh-profile evidence: QuadMonitor world (10.86, 3.00, -13.00) versus
-        // furniture world (12.13, 3.28, -20.50), a delta exactly equal to
-        // HangarShip.position. Both now resolve to the same point, which is the intent -
-        // the console body carries the monitor.
+        // The Ship Monitor position/rotation calibration is a WORLD-space pose, not a
+        // hangar-local one: QuadMonitor.Spawn consumes the raw value as worldPos and
+        // converts it into the ship frame with InverseTransformPoint
+        // (QuadMonitor.Lifecycle.cs). The marker resolves to the same point, so the
+        // console body carries the monitor.
         private static Vector3 ResolveConfiguredWorldPosition()
         {
             Quaternion rotation = ResolveConfiguredWorldRotation();
@@ -960,12 +850,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return localRotation.eulerAngles;
         }
 
-        // #561. Vanilla's ShipBuildModeManager reads PlaceableShipObject.yOffset as the
-        // height of the object's pivot above the surface it is being placed on. This
-        // used to return the monitor's WORLD Y (~3.3 m), a value that has nothing to do
-        // with this prefab's pivot and would have launched the console into the ceiling
-        // the first time a player picked it up in build mode. The pivot-to-base distance
-        // of the actual furniture mesh is the correct answer.
+        // Vanilla's ShipBuildModeManager reads PlaceableShipObject.yOffset as the height
+        // of the object's pivot above the surface it is being placed on; the
+        // pivot-to-base distance of the placement proxy is the answer.
         private static float ResolveDefaultHeight()
         {
             return _defaultPlaceableYOffset;
@@ -996,80 +883,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             return false;
-        }
-
-        private static bool TryReadShipSystemsPurchaseState(out bool purchased)
-        {
-            purchased = false;
-
-            try
-            {
-                if (!_shipSystemsMethodResolved)
-                {
-                    _shipSystemsMethodResolved = true;
-                    Type api = ResolveShipSystemsApiType();
-                    _shipSystemsHasUpgradeMethod = api?.GetMethod(
-                        "HasCctvTerminalUpgrade",
-                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                }
-
-                if (_shipSystemsHasUpgradeMethod == null)
-                    return false;
-
-                object value = _shipSystemsHasUpgradeMethod.Invoke(null, null);
-                if (value is bool hasUpgrade)
-                {
-                    purchased = hasUpgrade;
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to read ship-system CCTV terminal state: {ex.Message}");
-            }
-
-            return false;
-        }
-
-        private static Type ResolveShipSystemsApiType()
-        {
-            return Y4NGZCompany.Core.Compat.CompanyAssemblyBridge.ResolveType("Y4NGZCompany.ShipSystems.Layout.ShipSystemsApi")
-                   ?? Type.GetType("LGUShipSystems.ShipSystemsApi, LGUShipSystems", throwOnError: false);
-        }
-
-        // Resolves the API type rather than merely asking whether an assembly of that
-        // name is loaded: the purchase state this gate defers to lives on that type, and
-        // a build that carries either assembly without the API can no more answer
-        // HasCctvTerminalUpgrade than a profile that omits it entirely. Both companion
-        // plugins are soft BepInEx dependencies, so they have already chainloaded by the
-        // time Register() asks, which is why one memoized answer is enough.
-        private static bool IsShipSystemsPresent()
-        {
-            if (_shipSystemsPresent.HasValue)
-                return _shipSystemsPresent.Value;
-
-            _shipSystemsPresent = ResolveShipSystemsApiType() != null;
-            return _shipSystemsPresent.Value;
-        }
-
-        // #767. The seller is a plugin, not a type: the shop's catalog reflects into
-        // ShipSystems at runtime, so the only reliable "will something sell this" signal
-        // is the shop's own BepInEx entry. The GUID is Y4NGZCore's
-        // ModuleHarmonyIds.TerminalUpgrades, kept as a literal here so a standalone
-        // LethalCCTV never touches a Core type it may not have loaded.
-        private const string TerminalShopPluginGuid = "com.y4ngz.company.terminalupgrades";
-
-        private static bool IsTerminalShopPresent()
-        {
-            try
-            {
-                return BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(TerminalShopPluginGuid);
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Could not query the plugin list for the terminal shop: {ex.Message}");
-                return false;
-            }
         }
 
         private static void AssignStableNetworkHash(NetworkObject networkObject)
@@ -1129,9 +942,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnSessionAwake(StartOfRound __instance)
         {
             CCTVTerminalUnlockable.BeginOwnershipSession(__instance);
-            SurveillanceBootstrap bootstrap = SurveillanceBootstrap.Instance;
-            if (bootstrap != null)
-                bootstrap.ApplyTerminalCompanionOwnershipPatchOnce();
         }
 
         [HarmonyPatch(typeof(StartOfRound), "LoadUnlockables")]
@@ -1146,6 +956,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void AfterLoadUnlockables()
         {
             CCTVTerminalUnlockable.AfterLoadUnlockables();
+        }
+
+        // DawnLib numbers its shop nodes in Terminal.Awake, which every Start follows; nobody can
+        // browse or buy before the terminal starts. First, so other Start postfixes see the fix.
+        [HarmonyPatch(typeof(Terminal), "Start")]
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.First)]
+        private static void AfterTerminalStart()
+        {
+            CCTVTerminalUnlockable.SyncStorePurchaseIds();
         }
 
         [HarmonyPatch(typeof(StartOfRound), "SyncShipUnlockablesClientRpc")]

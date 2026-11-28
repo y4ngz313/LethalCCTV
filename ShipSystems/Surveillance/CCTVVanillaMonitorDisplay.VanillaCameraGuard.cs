@@ -1,18 +1,16 @@
 using UnityEngine;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCore.Diagnostics;
 using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
-        // #303/#304 — always-running sweep over the two vanilla cameras that were
-        // measured rendering every frame with no visible consumer (36-37% of frame
-        // time in the 2026-08-05 evidence session). Runs from the very top of Tick,
-        // BEFORE the purchase/mode early returns, so it stays engaged across round
-        // transitions and after CCTV releases the monitor wall — the prior guards
-        // all lived behind those early returns and disengaged permanently at the
-        // round-end handoff.
+        // Always-running sweep over the two vanilla cameras that can render every
+        // frame with no visible consumer. Runs from the very top of Tick, BEFORE the
+        // purchase/mode early returns, so it stays engaged across round transitions
+        // and after CCTV releases the monitor wall.
         private const float VanillaCameraGuardIntervalSeconds = 0.5f;
         private const float VanillaCameraGuardReportIntervalSeconds = 60f;
         private const float HeadMountedLookupIntervalSeconds = 5f;
@@ -26,6 +24,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _headMountedGuardLogged;
         private static bool _headMountedGuardDisabled;
         private static bool _mapScreenUnfreezeLogged;
+        // One Info per Shutdown cycle when the guard/render gate first reports skips;
+        // the 60 s count line itself prints only with Performance Timing Logging on.
+        private static bool _vanillaCameraGuardStartLogged;
 
         private static void TickVanillaCameraGuard(float now)
         {
@@ -38,13 +39,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 GuardVanillaHeadMountedCamera(now);
                 GuardVanillaMapCamera();
             }
-            catch { }
+            catch (System.Exception ex)
+            {
+                if (LogGate.Once("LethalCCTV.Monitor.vanillaCameraGuard", LogScope.Round))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Vanilla-camera guard sweep failed; the vanilla cameras can keep rendering this round; check the OpenBodyCams and vanilla camera state: {ex.Message}");
+            }
 
             ReportVanillaCameraGuard(now);
         }
 
         /// <summary>
-        /// #303 / #1139 — the vanilla 'HeadMountedCamera' body-cam rig starts rendering
+        /// The vanilla 'HeadMountedCamera' body-cam rig starts rendering
         /// every frame (~3 ms) as soon as OpenBodyCams is loaded and the CCTV Terminal
         /// is purchased, and stays on regardless of whether anything actually displays
         /// its output. The only visible consumers are the vanilla right-monitor
@@ -76,13 +81,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (now < _nextHeadMountedLookupAt)
                     return;
                 _nextHeadMountedLookupAt = now + HeadMountedLookupIntervalSeconds;
-                // Was GameObject.Find("HeadMountedCamera") — an unqualified full
-                // scene-hierarchy scan that cost 25-246ms per call late-round and
-                // repeated every 5s forever while the rig stayed unresolved
-                // (2026-08-06 ExtremeStep evidence: 145 LateUpdate hitches at the
-                // exact lookup cadence). Only an ENABLED camera ever needs the
-                // guard (a disabled one renders nothing), and Camera.allCameras
-                // contains exactly the enabled set — typically a dozen entries.
+                // Search Camera.allCameras, not the scene hierarchy: only an ENABLED
+                // camera ever needs the guard (a disabled one renders nothing), and
+                // allCameras contains exactly the enabled set — typically a dozen entries.
                 _vanillaHeadMountedCamera = FindEnabledCameraByName("HeadMountedCamera");
                 if (_vanillaHeadMountedCamera == null)
                     return;
@@ -130,12 +131,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #304 — after CCTV releases the lower monitors, RestoreVanillaLowerMonitorFeeds
+        /// After CCTV releases the lower monitors, RestoreVanillaLowerMonitorFeeds
         /// puts mapScreen.enabled back to its captured value; if that capture (or any
         /// later teardown) left the ManualCameraRenderer disabled, nothing manages
         /// cam.enabled and whatever state the round-end sequence set freezes for the
-        /// whole next round (evidence: round 2 of the 2026-08-05 session, MapCamera
-        /// always-on at ~3.6ms/frame). Un-freeze the MCR so vanilla resumes
+        /// whole next round. Un-freeze the MCR so vanilla resumes
         /// management, and independently re-apply vanilla's own observability
         /// conditions — SwitchScreenOn-style paths set cam.enabled directly without
         /// consulting MeetsCameraEnabledConditions, bypassing the Harmony guard in
@@ -208,7 +208,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>Warning level on purpose, same rationale as the compositor gate
-        /// report: Info is filtered off disk in the diagnostic profiles.</summary>
+        /// report: Info is filtered off disk in the diagnostic profiles. The 60 s
+        /// count prints only while Performance Timing Logging is on; otherwise one Info
+        /// line when skipping first starts. The counters drain every window either way.</summary>
         private static void ReportVanillaCameraGuard(float now)
         {
             if (_nextVanillaCameraGuardReportAt <= 0f)
@@ -221,13 +223,29 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             _nextVanillaCameraGuardReportAt = now + VanillaCameraGuardReportIntervalSeconds;
-            if (_headMountedGuardDisables <= 0L && _mapCameraGuardDisables <= 0L)
+            // Drained every window, printed or not, so each count covers 60s.
+            VanillaMonitorRenderGate.TakeSkippedRenderCounts(
+                out long gateMap, out long gateHeadMounted, out long gateSecurity, out long gateShip);
+            if (_headMountedGuardDisables <= 0L && _mapCameraGuardDisables <= 0L
+                && gateMap <= 0L && gateHeadMounted <= 0L && gateSecurity <= 0L && gateShip <= 0L)
                 return;
 
-            SurveillanceBootstrap.Log?.LogWarning(
-                $"[LethalCCTV.Timing] vanilla-camera guard re-disabled HeadMountedCamera x{_headMountedGuardDisables}, " +
-                $"MapCamera x{_mapCameraGuardDisables} in the last {VanillaCameraGuardReportIntervalSeconds:0}s " +
-                "(a repeat-enabler is fighting the guard; see #303/#304).");
+            bool firstSkipReport = !_vanillaCameraGuardStartLogged;
+            _vanillaCameraGuardStartLogged = true;
+            if (SurveillanceBootstrap.PerformanceTimingEnabled)
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV.Timing] vanilla-camera guard re-disabled HeadMountedCamera x{_headMountedGuardDisables}, " +
+                    $"MapCamera x{_mapCameraGuardDisables}; render gate skipped MapCamera x{gateMap}, " +
+                    $"HeadMountedCamera x{gateHeadMounted}, SecurityCamera x{gateSecurity}, ShipCamera x{gateShip} " +
+                    $"in the last {VanillaCameraGuardReportIntervalSeconds:0}s (see #303/#304/#1433).");
+            }
+            else if (firstSkipReport)
+            {
+                SurveillanceBootstrap.Log?.LogInfo(
+                    "[LethalCCTV.Timing] vanilla-camera guard / render gate started skipping vanilla camera renders " +
+                    "(see #303/#304/#1433); per-window counts print only with Performance Timing Logging on.");
+            }
             _headMountedGuardDisables = 0L;
             _mapCameraGuardDisables = 0L;
         }

@@ -47,6 +47,10 @@ namespace Y4NGZCompany.Facility.Cameras
         private float _lastProgress01;
         private float _currentLumens;
         private Color _currentColor = CctvDetectionPalette.SecurityActiveColor;
+        // #1498 B7: the idle cone is steady, but Apply wrote the light colour and HDRP intensity
+        // every frame. Native writes now happen only when the value moved past what was last applied.
+        private float _appliedLumens = -1f;
+        private Color _appliedColor;
 
         internal static void AttachTo(CCTVCamera camera)
         {
@@ -76,7 +80,7 @@ namespace Y4NGZCompany.Facility.Cameras
             if (state.IsSuspiciousForPresentation)
             {
                 _visibleUntil = Time.unscaledTime + BeamLingerSeconds;
-                _lastProgress01 = state.DetectionProgress01(CctvSecurityConfig.Current.DetectionSeconds);
+                _lastProgress01 = state.DetectionProgress01(CctvSecurityDirector.SecurityTimeSeconds());
             }
 
             bool detecting = Time.unscaledTime < _visibleUntil;
@@ -125,10 +129,17 @@ namespace Y4NGZCompany.Facility.Cameras
             }
 
             Light beam = EnsureBeamLight();
+            if (!beam.enabled)
+                _appliedLumens = -1f;
+            else if (Mathf.Abs(_currentLumens - _appliedLumens) < 0.5f && _currentColor == _appliedColor)
+                return;
+
             beam.enabled = true;
             beam.color = _currentColor;
             if (_beamData != null)
                 _beamData.SetIntensity(_currentLumens, LightUnit.Lumen);
+            _appliedLumens = _currentLumens;
+            _appliedColor = _currentColor;
         }
 
         private Light EnsureBeamLight()

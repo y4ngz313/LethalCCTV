@@ -3,6 +3,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.Events;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Scan;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -14,43 +15,43 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// interaction; the bezel button goes inert while this button is alive and
     /// remains the fallback entry if the template clone ever fails.
     ///
-    /// The clone keeps the vanilla ButtonAnimContainer animator, so
-    /// PlayPressAnimation can depress the cap with the same 'press' trigger the
-    /// teleporter uses — MonitorFocus fires it at the enter animation's press
-    /// contact so the physical cap moves in sync with the authored hand press.
+    /// The clone's vanilla animator is removed: the glass is posed open in
+    /// code once and the cap dip is driven in code (Tick) when
+    /// PlayPressAnimation fires at the enter animation's press contact, so the
+    /// physical cap moves in sync with the authored hand press.
     ///
-    /// Placement is operator-authored via the station placement editor
-    /// (target "button", entered through CCTVOperatorStation.StartDebugPlacement).
+    /// Placement is the default placement record.
     /// </summary>
     internal static class CCTVAccessButton
     {
         private const string RootName = "LethalCCTV_AccessButton";
-        // ButtonAnimContainer only — cap + glass + base box. Its parent
-        // ButtonContainer also carries the multi-meter LongCord (blew the
-        // station bounds up to 52m and read as a "massive pipe" in-game,
-        // 2026-07-11 test) and children with large authored offsets that
-        // landed the button outside the ship.
+        // ButtonAnimContainer only: cap + glass + base box. Its parent
+        // ButtonContainer also carries the multi-meter LongCord and children with
+        // large authored offsets that would land the button outside the ship.
         private const string TemplateChildName = "ButtonContainer/ButtonAnimContainer";
         private const string RedButtonChildName = "RedButton";
-        // #716 E7: "[LMB]" is the vanilla interact placeholder the game rewrites to the
-        // player's bound interact key when it renders a hover tip. A hard-coded "[E]" told
-        // rebound players the wrong key.
+        // "[LMB]" is the vanilla interact placeholder the game rewrites to the
+        // player's bound interact key when it renders a hover tip.
         private const string HoverTip = "View cameras : [LMB]";
-        private const string PressTriggerName = "press";
-        private const string GlassOpenBoolName = "GlassOpen";
+        private const string GlassChildName = "ButtonGlass";
+        // Vanilla ButtonGlassOpen end pose of the glass' local euler angles.
+        private static readonly Vector3 GlassOpenEuler = new Vector3(-180f, 291.843f, -180f);
+        // Vanilla ButtonPress1 cap curve: scale.z rests, dips to CapPressedDepthZ
+        // at CapPressDownSeconds, and is back at rest by CapPressTotalSeconds.
+        private const float CapPressedDepthZ = 0.0106743f;
+        private const float CapPressDownSeconds = 0.05f;
+        private const float CapPressTotalSeconds = 0.4f;
         private const float StateRefreshIntervalSeconds = 0.2f;
         private const float PressSfxVolume = 0.9f;
         private const string ScanNodeName = "LethalCCTV_AccessButtonScanNode";
         private const string ScanNodeHeader = "CCTV Station";
         private const string ScanNodeSubText = "View cameras";
-        // Deliberately shorter than the usual ship-object nodes (ship battery
-        // uses 24m): the button is inside the ship and the label only matters
-        // once the player is already near the monitor cluster.
-        private const int ScanNodeMaxRange = 8;
-        private const int ScanNodeFallbackLayer = 22;
 
         private static GameObject _root;
-        private static Animator _buttonAnimator;
+        private static Transform _glass;
+        private static Transform _cap;
+        private static Vector3 _capRestScale;
+        private static float _pressStartedAt = -1f;
         private static InteractTrigger _trigger;
         private static AudioSource _audio;
         private static AudioClip _pressSfx;
@@ -128,7 +129,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_root != null)
                 return;
 
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             Transform template = ResolveTemplateButtonContainer(out AudioClip pressSfx);
+            RecordSetupStep("CCTVAccessButton.Ensure.TemplateLookup", startedAt);
             if (template == null)
             {
                 if (!_templateMissingLogged)
@@ -142,6 +145,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             GameObject clone;
+            startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 clone = UnityEngine.Object.Instantiate(template.gameObject, stationRoot, false);
@@ -155,13 +159,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
                 return;
             }
+            finally
+            {
+                RecordSetupStep("CCTVAccessButton.Ensure.Instantiate", startedAt);
+            }
 
+            startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             clone.name = RootName;
             _root = clone;
             _pressSfx = pressSfx;
+            _glass = FindChildRecursive(clone.transform, GlassChildName);
             StripClonedBehaviours(clone);
 
-            _buttonAnimator = clone.GetComponentInChildren<Animator>(includeInactive: true);
             // The teleporter's ButtonAudio child lives outside the cloned
             // subtree; give the button its own local press-audio source.
             _audio = clone.AddComponent<AudioSource>();
@@ -175,19 +184,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BuildScanNode(clone);
 
             // The vanilla button hides its cap behind a flip-up safety glass; the
-            // CCTV entry is a single press, so the glass idles open (the press
-            // clip animates both the cap and the open glass, mirroring vanilla).
-            if (_buttonAnimator != null)
-                _buttonAnimator.SetBool(GlassOpenBoolName, true);
+            // CCTV entry is a single press, so the glass is posed at the vanilla
+            // open end pose once and nothing animates it afterwards.
+            if (_glass != null)
+                _glass.localEulerAngles = GlassOpenEuler;
+            _cap = _trigger != null ? _trigger.transform : null;
+            if (_cap != null)
+                _capRestScale = _cap.localScale;
+            _pressStartedAt = -1f;
+            RecordSetupStep("CCTVAccessButton.Ensure.Configure", startedAt);
 
             if (!_spawnLogged)
             {
                 _spawnLogged = true;
                 SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV] Access button spawned from teleporter template: local={clone.transform.localPosition} " +
-                    $"trigger={(_trigger != null ? "wired" : "MISSING")} animator={(_buttonAnimator != null ? _buttonAnimator.runtimeAnimatorController?.name ?? "<none>" : "MISSING")} " +
+                    $"trigger={(_trigger != null ? "wired" : "MISSING")} cap={(_cap != null ? "found" : "MISSING")} " +
+                    $"glass={(_glass != null ? "found" : "MISSING")} " +
                     $"pressSfx={(_pressSfx != null ? _pressSfx.name : "<none>")}.");
             }
+        }
+
+        private static void RecordSetupStep(string name, long startedAt)
+        {
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(
+                name, System.Diagnostics.Stopwatch.GetTimestamp() - startedAt);
         }
 
         internal static void Shutdown()
@@ -197,7 +218,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_root != null)
                 UnityEngine.Object.Destroy(_root);
             _root = null;
-            _buttonAnimator = null;
+            _glass = null;
+            _cap = null;
+            _pressStartedAt = -1f;
             _trigger = null;
             _audio = null;
             _pressSfx = null;
@@ -206,25 +229,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _spawnLogged = false;
         }
 
-        /// <summary>Interactable/hover-tip refresh, same cadence contract as the bezel buttons.</summary>
+        /// <summary>Dips the red cap along the vanilla press curve; restores the authored scale when done.</summary>
+        private static void AdvanceCapPress()
+        {
+            if (_pressStartedAt < 0f || _cap == null)
+                return;
+
+            float elapsed = Time.time - _pressStartedAt;
+            Vector3 scale = _capRestScale;
+            if (elapsed >= CapPressTotalSeconds)
+            {
+                _pressStartedAt = -1f;
+            }
+            else if (elapsed < CapPressDownSeconds)
+            {
+                scale.z = Mathf.SmoothStep(_capRestScale.z, CapPressedDepthZ, elapsed / CapPressDownSeconds);
+            }
+            else
+            {
+                scale.z = Mathf.SmoothStep(
+                    CapPressedDepthZ, _capRestScale.z,
+                    (elapsed - CapPressDownSeconds) / (CapPressTotalSeconds - CapPressDownSeconds));
+            }
+            _cap.localScale = scale;
+        }
+
+        /// <summary>Cap dip every frame; interactable/hover-tip refresh on the bezel buttons' cadence.</summary>
         internal static void Tick()
         {
             if (_trigger == null)
                 return;
+            AdvanceCapPress();
             if (Time.unscaledTime < _nextStateRefreshAt)
                 return;
             _nextStateRefreshAt = Time.unscaledTime + StateRefreshIntervalSeconds;
-
-            // Reassert every refresh, not just at spawn: any disable/enable
-            // cycle on the Animator (e.g. an off-screen culling governor)
-            // resets its parameters to defaults, and with GlassOpen back at
-            // false the next state transition CLOSES the safety glass
-            // mid-session (Test 38, first sighting after ~30 clean rounds).
-            // SetBool with an unchanged value is free.
-            if (_buttonAnimator != null)
-            {
-                try { _buttonAnimator.SetBool(GlassOpenBoolName, true); } catch { }
-            }
 
             if (CCTVMonitorFeedSync.IsEntryAvailable(out string reason))
             {
@@ -239,27 +277,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Depresses the physical cap (vanilla 'press' state) and plays the
-        /// teleporter press SFX. Fired at the enter animation's press contact.
+        /// Starts the cap dip (the vanilla press clip's depth curve, driven in
+        /// Tick) and plays the teleporter press SFX. Fired at the enter
+        /// animation's press contact.
         /// </summary>
         internal static void PlayPressAnimation()
         {
-            if (_buttonAnimator != null)
-            {
-                try
-                {
-                    // The press state's exit transition consults GlassOpen;
-                    // guarantee it is true so the glass never closes as a
-                    // side effect of the cap press (Test 38 glass close).
-                    _buttonAnimator.SetBool(GlassOpenBoolName, true);
-                    _buttonAnimator.ResetTrigger(PressTriggerName);
-                    _buttonAnimator.SetTrigger(PressTriggerName);
-                }
-                catch (Exception ex)
-                {
-                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Access button press animation failed: {ex.Message}");
-                }
-            }
+            _pressStartedAt = Time.time;
 
             if (_audio != null && _pressSfx != null)
                 _audio.PlayOneShot(_pressSfx, PressSfxVolume);
@@ -281,15 +305,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             scanObject.transform.SetParent(clone.transform, false);
             scanObject.transform.position = anchor.position;
 
-            int scanLayer = LayerMask.NameToLayer("ScanNode");
-            scanObject.layer = scanLayer >= 0 ? scanLayer : ScanNodeFallbackLayer;
             try
             {
                 scanObject.tag = "DoNotSet";
             }
-            catch (UnityException)
+            catch (UnityException ex)
             {
-                // Some modded profiles do not expose the tag table consistently.
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.AccessButton.scanNodeTag", Y4NGZCore.Diagnostics.LogScope.Round))
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Access button scan node tag 'DoNotSet' could not be set; the node keeps its default tag: {ex.Message}");
             }
 
             SphereCollider collider = scanObject.AddComponent<SphereCollider>();
@@ -297,18 +320,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             collider.radius = 0.3f;
 
             ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
-            scanNode.headerText = ScanNodeHeader;
-            scanNode.subText = ScanNodeSubText;
-            scanNode.minRange = 0;
-            scanNode.maxRange = ScanNodeMaxRange;
-            scanNode.requiresLineOfSight = false;
-            scanNode.nodeType = 0;
             scanNode.scrapValue = 0;
-            scanNode.creatureScanID = -1;
+            ScanNodePolicy.Apply(scanNode, ScanNodeRole.SmallFixture, ScanNodePolicy.PointOfInterest, ScanNodeHeader, ScanNodeSubText);
         }
 
         private static void OnPressed(PlayerControllerB player)
         {
+            // The staged station build makes the button one frame before it publishes.
+            if (!CCTVOperatorStation.IsReady)
+                return;
             CCTVVanillaMonitorButtons.RequestEntry(player);
         }
 
@@ -347,7 +367,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// onInteract calls point at the (uncloned) ShipTeleporter. Keep only
         /// the RedButton InteractTrigger, silenced, for our own listener; every
         /// other MonoBehaviour goes, as do the glass' trigger and collider (the
-        /// glass idles open and must never eat the interact ray).
+        /// glass stays open and must never eat the interact ray) and the
+        /// vanilla Animator, so no clip can move the glass or cap.
         /// </summary>
         private static void StripClonedBehaviours(GameObject clone)
         {
@@ -365,10 +386,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 UnityEngine.Object.Destroy(behaviour);
             }
 
-            Transform glass = FindChildRecursive(clone.transform, "ButtonGlass");
-            if (glass != null)
+            Animator animator = clone.GetComponentInChildren<Animator>(includeInactive: true);
+            if (animator != null)
             {
-                Collider[] glassColliders = glass.GetComponents<Collider>();
+                animator.enabled = false;
+                UnityEngine.Object.Destroy(animator);
+            }
+
+            if (_glass != null)
+            {
+                Collider[] glassColliders = _glass.GetComponents<Collider>();
                 for (int i = 0; i < glassColliders.Length; i++)
                     UnityEngine.Object.Destroy(glassColliders[i]);
             }

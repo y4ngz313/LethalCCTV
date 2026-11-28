@@ -11,17 +11,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class QuadMonitor
     {
-        private static void CreateFocusChromeOverlay(Transform parent, Mesh quadMesh)
+        // The chrome is built in two stages: the
+        // geometry (root, materials, rules, corners) here, the TMP labels in
+        // CreateFocusChromeLabels on the next frame. The root stays active and unpublished between
+        // them; DisableStagedRenderers keeps it from drawing.
+        private static void CreateFocusChromeGeometry(SpawnBuild b)
         {
-            _focusChromeRoot = new GameObject("PhysicalFocusChrome");
-            _focusChromeRoot.transform.SetParent(parent, worldPositionStays: false);
-            _focusChromeRoot.transform.localPosition = Vector3.zero;
-            _focusChromeRoot.transform.localRotation = Quaternion.identity;
-            _focusChromeRoot.transform.localScale = Vector3.one;
+            Mesh quadMesh = b.QuadMesh;
+            b.FocusChromeRoot = new GameObject("PhysicalFocusChrome");
+            Transform chrome = b.FocusChromeRoot.transform;
+            chrome.SetParent(b.Root.transform, worldPositionStays: false);
+            chrome.localPosition = Vector3.zero;
+            chrome.localRotation = Quaternion.identity;
+            chrome.localScale = Vector3.one;
 
-            Material rule = CreateFocusChromeMaterial("LethalCCTV_FocusChromeRule", new Color(0.025f, 0.58f, 0.22f, 1f));
-            Material ruleDim = CreateFocusChromeMaterial("LethalCCTV_FocusChromeRuleDim", new Color(0.014f, 0.22f, 0.12f, 1f));
-
+            long childStartedAt = CctvChildTiming.Start();
+            Material rule = CreateFocusChromeMaterial("LethalCCTV_FocusChromeRule", new Color(0.025f, 0.58f, 0.22f, 1f), b.FocusChromeMaterials);
+            Material ruleDim = CreateFocusChromeMaterial("LethalCCTV_FocusChromeRuleDim", new Color(0.014f, 0.22f, 0.12f, 1f), b.FocusChromeMaterials);
+            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeGeometry.Materials", childStartedAt, 2);
             const float outerW = 944f;
             const float outerH = 690f;
             const float line = 2.0f;
@@ -31,38 +38,143 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             const float rightColumnCenterX = 267f;
             const float rightTopPanelH = 92f;
 
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeTopRule", new Vector2(0f, outerH * 0.5f), new Vector2(outerW, line), ruleDim, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeBottomRule", new Vector2(0f, -outerH * 0.5f), new Vector2(outerW, line), ruleDim, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeLeftRule", new Vector2(-outerW * 0.5f, 0f), new Vector2(line, outerH), ruleDim, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeRightRule", new Vector2(outerW * 0.5f, 0f), new Vector2(line, outerH), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeTopRule", new Vector2(0f, outerH * 0.5f), new Vector2(outerW, line), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeBottomRule", new Vector2(0f, -outerH * 0.5f), new Vector2(outerW, line), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeLeftRule", new Vector2(-outerW * 0.5f, 0f), new Vector2(line, outerH), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeRightRule", new Vector2(outerW * 0.5f, 0f), new Vector2(line, outerH), ruleDim, quadMesh);
 
             float mainDividerY = FOCUS_CHROME_LAYOUT_HEIGHT_PX * 0.5f - topSectionH;
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeMainDivider", new Vector2(0f, mainDividerY), new Vector2(outerW, thick), rule, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeBottomColumnDivider", new Vector2(bottomDividerX, -248f), new Vector2(thick, 210f), rule, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeRightSectionDivider", new Vector2(rightColumnCenterX, -226f), new Vector2(392f, line), ruleDim, quadMesh);
-            CreateFocusChromeRule(_focusChromeRoot.transform, "ChromeControlsDivider", new Vector2(rightColumnCenterX, -166f), new Vector2(thick, rightTopPanelH), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeMainDivider", new Vector2(0f, mainDividerY), new Vector2(outerW, thick), rule, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeBottomColumnDivider", new Vector2(bottomDividerX, -248f), new Vector2(thick, 210f), rule, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeRightSectionDivider", new Vector2(rightColumnCenterX, -226f), new Vector2(392f, line), ruleDim, quadMesh);
+            CreateFocusChromeRule(chrome, "ChromeControlsDivider", new Vector2(rightColumnCenterX, -166f), new Vector2(thick, rightTopPanelH), ruleDim, quadMesh);
 
-            CreateFocusChromeCorner(_focusChromeRoot.transform, "ChromeCameraCornerTL", new Vector2(-456f, 254f), true, true, rule, quadMesh);
-            CreateFocusChromeCorner(_focusChromeRoot.transform, "ChromeCameraCornerTR", new Vector2(456f, 254f), false, true, rule, quadMesh);
-            CreateFocusChromeCorner(_focusChromeRoot.transform, "ChromeCameraCornerBL", new Vector2(-456f, -104f), true, false, rule, quadMesh);
-            CreateFocusChromeCorner(_focusChromeRoot.transform, "ChromeCameraCornerBR", new Vector2(456f, -104f), false, false, rule, quadMesh);
+            CreateFocusChromeCorner(chrome, "ChromeCameraCornerTL", new Vector2(-456f, 254f), true, true, rule, quadMesh);
+            CreateFocusChromeCorner(chrome, "ChromeCameraCornerTR", new Vector2(456f, 254f), false, true, rule, quadMesh);
+            CreateFocusChromeCorner(chrome, "ChromeCameraCornerBL", new Vector2(-456f, -104f), true, false, rule, quadMesh);
+            CreateFocusChromeCorner(chrome, "ChromeCameraCornerBR", new Vector2(456f, -104f), false, false, rule, quadMesh);
+            CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeGeometry.Rules", childStartedAt, chrome.childCount);
+        }
 
+        /// <summary>
+        /// The first TextMeshPro of the session carries a large one-time TMP setup cost, so the
+        /// warm is three stages on
+        /// three gate frames: this one builds the one font material every chrome label shares
+        /// (cull-off, so no label instances <c>tmp.fontMaterial</c> of its own) and the hidden
+        /// warm label with the exact font, bold style and material (TMP component setup and font
+        /// definition read); <see cref="WarmFocusChromeFontAtlas"/> populates a dynamic glyph atlas;
+        /// <see cref="WarmFocusChromeFontMesh"/> runs the first text parse and mesh build and
+        /// discards the label. The labels stage then finds the whole TMP pipeline warm.
+        /// </summary>
+        private static void WarmFocusChromeFont(SpawnBuild b)
+        {
+            long childStartedAt = CctvChildTiming.Start();
             TMP_FontAsset fontAsset = ResolveTMPFontAsset();
+            if (fontAsset == null)
+            {
+                // CreateFocusChromeLabels reports the missing font; the warm has nothing to do.
+                b.Stage = SpawnStage.FocusChromeLabels;
+                return;
+            }
+            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Resolve", childStartedAt);
+
+            Material fontMaterial = EnsureFocusChromeFontMaterial(b, fontAsset);
+            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Material", childStartedAt);
+
+            var go = new GameObject("ChromeFontWarm");
+            go.transform.SetParent(b.FocusChromeRoot.transform, worldPositionStays: false);
+            var tmp = go.AddComponent<TextMeshPro>();
+            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.AddTMP", childStartedAt);
+            tmp.font = fontAsset;
+            tmp.fontSharedMaterial = fontMaterial;
+            tmp.fontStyle = FontStyles.Bold;
+            tmp.fontSize = 0.0095f;
+            tmp.enableWordWrapping = false;
+            tmp.overflowMode = TextOverflowModes.Overflow;
+            CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Configure", childStartedAt);
+            b.FocusChromeWarmText = tmp;
+            // A static atlas has nothing to populate; skip the stage so no frame is spent on it.
+            b.Stage = fontAsset.atlasPopulationMode == AtlasPopulationMode.Dynamic
+                ? SpawnStage.FocusChromeFontWarmAtlas
+                : SpawnStage.FocusChromeFontWarmMesh;
+        }
+
+        /// <summary>Every glyph the chrome labels draw, added to the dynamic atlas on its own frame
+        /// (the FreeType rasterise and the atlas texture upload) so the mesh stage only parses.</summary>
+        private static void WarmFocusChromeFontAtlas(SpawnBuild b)
+        {
+            long childStartedAt = CctvChildTiming.Start();
+            TMP_FontAsset fontAsset = b.FocusChromeFontAsset;
+            if (fontAsset != null)
+                fontAsset.TryAddCharacters(FocusChromeWarmGlyphs, out _);
+            CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Atlas", childStartedAt, FocusChromeWarmGlyphs.Length);
+            b.Stage = SpawnStage.FocusChromeFontWarmMesh;
+        }
+
+        /// <summary>The first text parse and mesh build of the session, then the warm label goes.</summary>
+        private static void WarmFocusChromeFontMesh(SpawnBuild b)
+        {
+            long childStartedAt = CctvChildTiming.Start();
+            TextMeshPro tmp = b.FocusChromeWarmText;
+            b.FocusChromeWarmText = null;
+            if (tmp != null)
+            {
+                tmp.text = FocusChromeWarmGlyphs;
+                tmp.ForceMeshUpdate();
+                GameObject go = tmp.gameObject;
+                go.SetActive(false);
+                UnityEngine.Object.Destroy(go);
+            }
+            CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Mesh", childStartedAt, FocusChromeWarmGlyphs.Length);
+            b.Stage = SpawnStage.FocusChromeLabels;
+        }
+
+        private const string FocusChromeWarmGlyphs = "LETHALCCTV SECURITY FEED PAGE RADAR MAP INTERIOR CONTROLS SIGNAL LOG";
+
+        /// <summary>The cull-off clone of the font's material that all focus chrome labels share.
+        /// It lives in <see cref="SpawnBuild.FocusChromeMaterials"/>, so an abort or a despawn
+        /// destroys it with the rest of the chrome.</summary>
+        private static Material EnsureFocusChromeFontMaterial(SpawnBuild b, TMP_FontAsset fontAsset)
+        {
+            if (b.FocusChromeFontMaterial != null && b.FocusChromeFontAsset == fontAsset)
+                return b.FocusChromeFontMaterial;
+
+            var material = new Material(fontAsset.material) { name = "LethalCCTV_FocusChromeFont" };
+            material.SetFloat("_CullMode", 0f);
+            material.EnableKeyword("_FACE_CULLING_OFF");
+            b.FocusChromeMaterials.Add(material);
+            b.FocusChromeFontMaterial = material;
+            b.FocusChromeFontAsset = fontAsset;
+            return material;
+        }
+
+        private static void CreateFocusChromeLabels(SpawnBuild b)
+        {
+            Transform chrome = b.FocusChromeRoot.transform;
+            long childStartedAt = CctvChildTiming.Start();
+            TMP_FontAsset fontAsset = ResolveTMPFontAsset();
+            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.Font", childStartedAt);
             if (fontAsset != null)
             {
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromeTitle", "LETHALCCTV SECURITY FEED", new Vector2(-438f, 326f), new Vector2(360f, 26f), 0.0095f, new Color(0.16f, 1f, 0.32f, 1f), TextAlignmentOptions.TopLeft, fontAsset);
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromePage", "PAGE", new Vector2(382f, 326f), new Vector2(70f, 22f), 0.0066f, new Color(0.72f, 0.75f, 0.72f, 1f), TextAlignmentOptions.TopRight, fontAsset);
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromeRadar", "RADAR MAP", new Vector2(-438f, -112f), new Vector2(130f, 22f), 0.0069f, new Color(1f, 0.60f, 0.10f, 1f), TextAlignmentOptions.TopLeft, fontAsset);
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromeInterior", "INTERIOR", new Vector2(92f, -112f), new Vector2(100f, 22f), 0.0062f, Color.white, TextAlignmentOptions.TopLeft, fontAsset);
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromeControls", "CONTROLS", new Vector2(274f, -112f), new Vector2(110f, 22f), 0.0062f, new Color(0.57f, 0.82f, 0.64f, 1f), TextAlignmentOptions.TopLeft, fontAsset);
-                CreateFocusChromeText(_focusChromeRoot.transform, "ChromeSignal", "SIGNAL LOG", new Vector2(92f, -226f), new Vector2(140f, 22f), 0.0064f, new Color(1f, 0.60f, 0.10f, 1f), TextAlignmentOptions.TopLeft, fontAsset);
+                Material fontMaterial = EnsureFocusChromeFontMaterial(b, fontAsset);
+                childStartedAt = CctvChildTiming.Start();
+                CreateFocusChromeText(chrome, "ChromeTitle", "LETHALCCTV SECURITY FEED", new Vector2(-438f, 326f), new Vector2(360f, 26f), 0.0095f, new Color(0.16f, 1f, 0.32f, 1f), TextAlignmentOptions.TopLeft, fontAsset, fontMaterial, timeFirstText: true);
+                // The first TMP text of the session may carry one-time TMP setup; timed alone,
+                // with its AddTMP / FontMaterial / ForceMeshUpdate parts as sub-receipts.
+                childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.FirstText", childStartedAt, 1);
+                CreateFocusChromeText(chrome, "ChromePage", "PAGE", new Vector2(382f, 326f), new Vector2(70f, 22f), 0.0066f, new Color(0.72f, 0.75f, 0.72f, 1f), TextAlignmentOptions.TopRight, fontAsset, fontMaterial);
+                CreateFocusChromeText(chrome, "ChromeRadar", "RADAR MAP", new Vector2(-438f, -112f), new Vector2(130f, 22f), 0.0069f, new Color(1f, 0.60f, 0.10f, 1f), TextAlignmentOptions.TopLeft, fontAsset, fontMaterial);
+                CreateFocusChromeText(chrome, "ChromeInterior", "INTERIOR", new Vector2(92f, -112f), new Vector2(100f, 22f), 0.0062f, Color.white, TextAlignmentOptions.TopLeft, fontAsset, fontMaterial);
+                CreateFocusChromeText(chrome, "ChromeControls", "CONTROLS", new Vector2(274f, -112f), new Vector2(110f, 22f), 0.0062f, new Color(0.57f, 0.82f, 0.64f, 1f), TextAlignmentOptions.TopLeft, fontAsset, fontMaterial);
+                CreateFocusChromeText(chrome, "ChromeSignal", "SIGNAL LOG", new Vector2(92f, -226f), new Vector2(140f, 22f), 0.0064f, new Color(1f, 0.60f, 0.10f, 1f), TextAlignmentOptions.TopLeft, fontAsset, fontMaterial);
+                CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.RestTexts", childStartedAt, 5);
             }
             else
             {
                 SurveillanceBootstrap.Log.LogWarning("[LethalCCTV] Focus chrome labels skipped: TMP font unavailable.");
             }
 
-            _focusChromeRoot.SetActive(false);
+            b.FocusChromeRoot.SetActive(false);
             SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] Physical focus chrome overlay created.");
         }
 
@@ -106,7 +218,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float fontSize,
             Color color,
             TextAlignmentOptions alignment,
-            TMP_FontAsset fontAsset)
+            TMP_FontAsset fontAsset,
+            Material fontMaterial,
+            bool timeFirstText = false)
         {
             var go = new GameObject(name);
             go.transform.SetParent(parent, worldPositionStays: false);
@@ -114,6 +228,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
 
+            long childStartedAt = timeFirstText ? CctvChildTiming.Start() : 0L;
             var tmp = go.AddComponent<TextMeshPro>();
             tmp.font = fontAsset;
             tmp.fontSize = fontSize;
@@ -131,12 +246,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     sizePx.x / FOCUS_CHROME_LAYOUT_WIDTH_PX * QUADRANT_WIDTH_M * 2f,
                     sizePx.y / FOCUS_CHROME_LAYOUT_HEIGHT_PX * QUADRANT_HEIGHT_M * 2f);
             }
-            if (tmp.fontMaterial != null)
-            {
-                tmp.fontMaterial.SetFloat("_CullMode", 0f);
-                tmp.fontMaterial.EnableKeyword("_FACE_CULLING_OFF");
-            }
+            if (timeFirstText)
+                childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.FirstText.AddTMP", childStartedAt);
+
+            // The cull-off material is the one WarmFocusChromeFont built; no per-label
+            // tmp.fontMaterial instance. Colour is a vertex colour, so sharing is safe.
+            tmp.fontSharedMaterial = fontMaterial;
+            if (timeFirstText)
+                childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.FirstText.FontMaterial", childStartedAt);
+
             tmp.ForceMeshUpdate();
+            if (timeFirstText)
+                CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeLabels.FirstText.ForceMeshUpdate", childStartedAt);
         }
 
         private static Vector3 FocusChromePixelToLocal(Vector2 centeredPx, float z)
@@ -146,7 +267,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return new Vector3(x, y, z);
         }
 
-        private static Material CreateFocusChromeMaterial(string name, Color color)
+        private static Material CreateFocusChromeMaterial(string name, Color color, List<Material> sink)
         {
             Material mat = VanillaShaderInfo.SourceMaterial != null
                 ? UnityEngine.Object.Instantiate(VanillaShaderInfo.SourceMaterial)
@@ -160,7 +281,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (mat.HasProperty("_CullMode")) mat.SetFloat("_CullMode", (float)UnityEngine.Rendering.CullMode.Off);
             mat.EnableKeyword("_DOUBLESIDED_ON");
             ValidateMaterial(mat);
-            _focusChromeMaterials.Add(mat);
+            sink.Add(mat);
             return mat;
         }
 

@@ -88,7 +88,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static bool BeginEntryPoseSettle(PlayerControllerB requestedPlayer)
         {
-            long startCostStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            // The start/startCost timers and lines are Performance Timing Logging
+            // diagnostics; with it off none of their stamps or calculations run.
+            bool poseSettleTiming = SurveillanceBootstrap.PerformanceTimingEnabled;
+            long startCostStartedAt = poseSettleTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (_stationPoseSettleActive)
                 return RejectEntryPoseSettle(requestedPlayer, "already-settling");
 
@@ -120,23 +123,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationPoseSettleEntryCameraPoseCaptured = true;
             _stationPoseSettleEntryCameraWorldPosition = gameplayCameraTransform.position;
             _stationPoseSettleEntryCameraWorldRotation = gameplayCameraTransform.rotation;
+            // Before the presentation hide collapses shoulder.R and before
+            // anything moves the root or the camera.
+            CaptureEntryStandingShoulderRelation(player, gameplayCameraTransform);
             Y4NGZPlayerAnimationBridge.CaptureInteractionBeginPresentation(player);
             LogIntroCameraPose(
                 "interaction-begin/pre-root-snap",
                 _stationPoseSettleEntryCameraWorldPosition,
                 _stationPoseSettleEntryCameraWorldRotation);
 
-            long snapshotCostStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            long snapshotCostStartedAt = poseSettleTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             StationPlayerPoseSnapshot snapshot = CaptureStationPlayerPoseSnapshot(player);
-            long snapshotCostCompletedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            double snapshotCostMs =
-                (snapshotCostCompletedAt - snapshotCostStartedAt) * 1000.0 /
-                System.Diagnostics.Stopwatch.Frequency;
+            double snapshotCostMs = poseSettleTiming
+                ? (System.Diagnostics.Stopwatch.GetTimestamp() - snapshotCostStartedAt) * 1000.0 /
+                    System.Diagnostics.Stopwatch.Frequency
+                : 0.0;
             if (!snapshot.Valid)
             {
                 Y4NGZPlayerAnimationBridge.AbortInteractionBeginPresentation(
                     player,
                     "pose-settle-pose-snapshot-failed");
+                ClearEntryStandingShoulderRelation();
                 return RejectEntryPoseSettle(player, "pose-snapshot-failed");
             }
 
@@ -152,13 +159,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _stationPoseSettleEntryCameraWorldRotation);
             float settleTargetCameraUp = GetSignedCameraPitchDegrees(
                 _stationPoseSettleEntryCameraWorldRotation);
-            string cameraTargetKind = "live-look-preserved";
-            string anchorKind = ReferenceEquals(anchor, CCTVOperatorStation.OperatorPoseAnchor)
-                ? "operator-pose-fallback"
-                : "player-root";
-            string airborneAtStart = player.thisController == null
-                ? "unknown"
-                : (player.thisController.isGrounded ? "false" : "true");
 
             _stationPoseSettleActive = true;
             _stationPoseSettleTransferToFocus = false;
@@ -176,38 +176,52 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                float startDistance = Vector3.Distance(player.transform.position, settleTargetPosition);
-                float startYawDelta = AbsAngleDelta(
-                    player.transform.eulerAngles.y,
-                    settleTargetRotation.eulerAngles.y);
-                Vector3 cameraLocalEuler = player.gameplayCamera.transform.localEulerAngles;
+                float startDistance = 0f;
+                float startYawDelta = 0f;
+                Vector3 cameraLocalEuler = default;
+                if (poseSettleTiming)
+                {
+                    startDistance = Vector3.Distance(player.transform.position, settleTargetPosition);
+                    startYawDelta = AbsAngleDelta(
+                        player.transform.eulerAngles.y,
+                        settleTargetRotation.eulerAngles.y);
+                    cameraLocalEuler = player.gameplayCamera.transform.localEulerAngles;
+                }
 
                 ApplyEntryPoseSettleFlags(player, anchor, notifyRemote: true);
                 _localObstructorCallLogs.Clear();
                 _boundaryInputRecoveryLogs.Clear();
                 _visorSnapProbeLogsRemaining = VISOR_SNAP_PROBE_LOG_BUDGET;
-                long suppressionCostStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                long suppressionCostStartedAt = poseSettleTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 SuppressLocalPlayerObstructors(player, "pose-settle-start");
-                long suppressionCostCompletedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                double suppressionCostMs =
-                    (suppressionCostCompletedAt - suppressionCostStartedAt) * 1000.0 /
-                    System.Diagnostics.Stopwatch.Frequency;
-                SurveillanceBootstrap.Log?.LogInfo(
-                    "[LethalCCTV][PoseSettle] start " +
-                    $"savedWorld={FormatDebugVector(snapshot.Position)}/yaw={snapshot.Rotation.eulerAngles.y:F2} " +
-                    $"anchorWorld={FormatDebugVector(anchor.position)}/yaw={anchor.eulerAngles.y:F2} " +
-                    $"settleY={settleTargetPosition.y:F3} anchorKind={anchorKind} airborneAtStart={airborneAtStart} " +
-                    $"cameraTargetKind={cameraTargetKind} targetCamLocalEuler={FormatDebugVector(new Vector3(settleTargetCameraUp, 0f, 0f))} " +
-                    $"startDistance={startDistance:F4} startYawDelta={startYawDelta:F3} " +
-                    $"camLocalEuler={FormatDebugVector(cameraLocalEuler)}.");
-                long startCostCompletedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                double totalStartCostMs =
-                    (startCostCompletedAt - startCostStartedAt) * 1000.0 /
-                    System.Diagnostics.Stopwatch.Frequency;
-                SurveillanceBootstrap.Log?.LogInfo(
-                    "[LethalCCTV][PoseSettle] startCost=" +
-                    $"total={totalStartCostMs:F3}ms suppression={suppressionCostMs:F3}ms " +
-                    $"snapshot={snapshotCostMs:F3}ms.");
+                if (poseSettleTiming)
+                {
+                    double suppressionCostMs =
+                        (System.Diagnostics.Stopwatch.GetTimestamp() - suppressionCostStartedAt) * 1000.0 /
+                        System.Diagnostics.Stopwatch.Frequency;
+                    string cameraTargetKind = "live-look-preserved";
+                    string anchorKind = ReferenceEquals(anchor, CCTVOperatorStation.OperatorPoseAnchor)
+                        ? "operator-pose-fallback"
+                        : "player-root";
+                    string airborneAtStart = player.thisController == null
+                        ? "unknown"
+                        : (player.thisController.isGrounded ? "false" : "true");
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        "[LethalCCTV][PoseSettle] start " +
+                        $"savedWorld={FormatDebugVector(snapshot.Position)}/yaw={snapshot.Rotation.eulerAngles.y:F2} " +
+                        $"anchorWorld={FormatDebugVector(anchor.position)}/yaw={anchor.eulerAngles.y:F2} " +
+                        $"settleY={settleTargetPosition.y:F3} anchorKind={anchorKind} airborneAtStart={airborneAtStart} " +
+                        $"cameraTargetKind={cameraTargetKind} targetCamLocalEuler={FormatDebugVector(new Vector3(settleTargetCameraUp, 0f, 0f))} " +
+                        $"startDistance={startDistance:F4} startYawDelta={startYawDelta:F3} " +
+                        $"camLocalEuler={FormatDebugVector(cameraLocalEuler)}.");
+                    double totalStartCostMs =
+                        (System.Diagnostics.Stopwatch.GetTimestamp() - startCostStartedAt) * 1000.0 /
+                        System.Diagnostics.Stopwatch.Frequency;
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        "[LethalCCTV][PoseSettle] startCost=" +
+                        $"total={totalStartCostMs:F3}ms suppression={suppressionCostMs:F3}ms " +
+                        $"snapshot={snapshotCostMs:F3}ms.");
+                }
                 return true;
             }
             catch (Exception ex)
@@ -334,8 +348,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     // Session-begin work inside EnterFocus (controller swap,
                     // animator Update(0), rig rebuild) rewrites the camera to
                     // the operator pose AFTER BeginPhysicalFocusView already
-                    // applied the path start (Test 34: the begin frame
-                    // rendered the desk pose). Reassert the path pose as this
+                    // applied the path start (the begin frame would render
+                    // the desk pose). Reassert the path pose as this
                     // frame's final camera writer.
                     ApplyPhysicalFocusView();
                     EntryPerfMark("PoseSettle.post-enter-view");
@@ -407,19 +421,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 cameraTransform.position,
                 cameraTransform.rotation);
             _stationPoseSettleHardSetFrame = Time.frameCount;
-            float finalPositionDelta = Vector3.Distance(
-                playerTransform.position,
-                _stationPoseSettleTargetPosition);
-            float finalYawDelta = AbsAngleDelta(
-                playerTransform.eulerAngles.y,
-                _stationPoseSettleTargetRotation.eulerAngles.y);
-            SurveillanceBootstrap.Log?.LogInfo(
-                "[LethalCCTV][PoseSettle] complete " +
-                $"frames={_stationPoseSettleFrames} elapsed={elapsed:F3} " +
-                $"finalPosDelta={finalPositionDelta:F5} finalYawDelta={finalYawDelta:F4} " +
-                $"finalRootY={playerTransform.position.y:F3} " +
-                $"finalCamLocalEuler={FormatDebugVector(cameraTransform.localEulerAngles)} " +
-                $"timedOut={(timedOut ? "true" : "false")}.");
+            if (SurveillanceBootstrap.PerformanceTimingEnabled)
+            {
+                float finalPositionDelta = Vector3.Distance(
+                    playerTransform.position,
+                    _stationPoseSettleTargetPosition);
+                float finalYawDelta = AbsAngleDelta(
+                    playerTransform.eulerAngles.y,
+                    _stationPoseSettleTargetRotation.eulerAngles.y);
+                SurveillanceBootstrap.Log?.LogInfo(
+                    "[LethalCCTV][PoseSettle] complete " +
+                    $"frames={_stationPoseSettleFrames} elapsed={elapsed:F3} " +
+                    $"finalPosDelta={finalPositionDelta:F5} finalYawDelta={finalYawDelta:F4} " +
+                    $"finalRootY={playerTransform.position.y:F3} " +
+                    $"finalCamLocalEuler={FormatDebugVector(cameraTransform.localEulerAngles)} " +
+                    $"timedOut={(timedOut ? "true" : "false")}.");
+            }
             _settleViewFramingLogPending = true;
             // The hard-set pose still renders this frame; keep the entry view.
             ApplyEntryPoseSettleCameraRenderPin(cameraTransform);
@@ -448,77 +465,67 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationPoseSettleCameraRenderPinActive = false;
         }
 
-        // Promoted from config to a constant for 1.0 (#575): the visor matches
-        // the vanilla terminal's behaviour, and the legacy hide-for-the-session
-        // path only ever existed as an A/B lever.
+        // The visor matches the vanilla terminal's behaviour and stays visible
+        // for the whole session.
         private static bool KeepLocalVisorDuringSessionEnabled => true;
 
         // A visor farther than this from its camera target point is parked
-        // (our legacy hide, vanilla's notSpawnedPosition death park) — never
-        // fight a park by snapping it back onto the camera.
+        // (vanilla's notSpawnedPosition death park) — never fight a park
+        // by snapping it back onto the camera.
         private const float VISOR_SNAP_MAX_TRACK_DISTANCE_M = 2f;
         private const int VISOR_SNAP_PROBE_LOG_BUDGET = 3;
         private static int _visorSnapProbeLogsRemaining;
 
         /// <summary>
-        /// Visor parity (Test 36 Issue D, research handoff 2026-07-22): vanilla
+        /// Visor parity: vanilla
         /// glues localVisor to localVisorTargetPoint (a child of the gameplay
         /// camera) every owner LateUpdate — position hard-snap but rotation
         /// Lerp at 53/s (decompiled PlayerControllerB :7621). Scripted camera
         /// writes swing faster than that lerp catches up, sweeping the mask
-        /// edge into frame — the historical reason every session hid the mask.
+        /// edge into frame.
         /// Re-glue HARD (position and rotation) after each scripted camera
         /// write; scripted moves are deterministic so the smoothing has no
-        /// purpose. The pre-snap deltas double as the glue-liveness probe the
-        /// research handoff asked for ([VisorGlue], first frames per enter).
+        /// purpose. The pre-snap deltas double as the glue-liveness probe
+        /// ([VisorGlue], first frames per enter).
         /// </summary>
         private static void SnapLocalVisorToCameraTarget(string phase)
         {
-            if (!KeepLocalVisorDuringSessionEnabled)
-                return;
-            if (_focusHiddenLocalVisor != null)
-                return;
-
             PlayerControllerB player = _focusedPlayer != null ? _focusedPlayer : _stationPoseSettlePlayer;
             if (player == null)
                 return;
 
-            try
+            Transform visor = player.localVisor;
+            Transform target = player.localVisorTargetPoint;
+            if (visor == null || target == null)
+                return;
+
+            Vector3 targetPosition = target.position;
+            float positionDelta = Vector3.Distance(visor.position, targetPosition);
+            if (positionDelta > VISOR_SNAP_MAX_TRACK_DISTANCE_M)
             {
-                Transform visor = player.localVisor;
-                Transform target = player.localVisorTargetPoint;
-                if (visor == null || target == null)
-                    return;
-
-                Vector3 targetPosition = target.position;
-                float positionDelta = Vector3.Distance(visor.position, targetPosition);
-                if (positionDelta > VISOR_SNAP_MAX_TRACK_DISTANCE_M)
-                {
-                    if (_visorSnapProbeLogsRemaining > 0)
-                    {
-                        _visorSnapProbeLogsRemaining--;
-                        SurveillanceBootstrap.Log?.LogInfo(
-                            $"[LethalCCTV][VisorGlue] phase={phase} frame={Time.frameCount} " +
-                            $"skipped=parked positionDelta={positionDelta:F2}m (visor parked elsewhere; not snapping).");
-                    }
-                    return;
-                }
-
                 if (_visorSnapProbeLogsRemaining > 0)
                 {
                     _visorSnapProbeLogsRemaining--;
-                    // positionDelta≈0 pre-snap ⇒ vanilla's glue ran this frame
-                    // before us (ordering is load-bearing); rotationDelta is
-                    // the lag our hard snap removes.
                     SurveillanceBootstrap.Log?.LogInfo(
                         $"[LethalCCTV][VisorGlue] phase={phase} frame={Time.frameCount} " +
-                        $"preSnapPositionDelta={positionDelta:F4}m " +
-                        $"preSnapRotationDelta={Quaternion.Angle(visor.rotation, target.rotation):F2}deg.");
+                        $"skipped=parked positionDelta={positionDelta:F2}m (visor parked elsewhere; not snapping).");
                 }
-
-                visor.SetPositionAndRotation(targetPosition, target.rotation);
+                return;
             }
-            catch { }
+
+            if (_visorSnapProbeLogsRemaining > 0)
+            {
+                _visorSnapProbeLogsRemaining--;
+                // positionDelta≈0 pre-snap ⇒ vanilla's glue ran this frame
+                // before us (ordering is load-bearing); rotationDelta is
+                // the lag our hard snap removes.
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][VisorGlue] phase={phase} frame={Time.frameCount} " +
+                    $"preSnapPositionDelta={positionDelta:F4}m " +
+                    $"preSnapRotationDelta={Quaternion.Angle(visor.rotation, target.rotation):F2}deg.");
+            }
+
+            visor.SetPositionAndRotation(targetPosition, target.rotation);
         }
 
         private static string GetEntryPoseSettleAbortReason()
@@ -653,6 +660,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             RestoreLocalPlayerObstructors("pose-settle-abort");
             ResetEntryPoseSettleState();
+            ClearEntryStandingShoulderRelation();
             CCTVMonitorFeedSync.ReleaseLocalEntryClaim(player, "pose-settle-" + reason);
         }
 
@@ -675,6 +683,37 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Pin release without position restore: by the time state resets,
             // either the enter path owns the camera or vanilla motion resumes.
             _stationPoseSettleCameraRenderPinActive = false;
+        }
+
+        // The operator session blends the local shoulders from this camera-attached
+        // relation to the station pin along the enter camera path, and back along the exit glide.
+        private static void CaptureEntryStandingShoulderRelation(
+            PlayerControllerB player,
+            Transform cameraTransform)
+        {
+            ClearEntryStandingShoulderRelation();
+            if (cameraTransform == null ||
+                !Y4NGZPlayerAnimationBridge.TryMeasureLocalFirstPersonShoulders(
+                    player,
+                    out Vector3 midpoint,
+                    out Vector3 line))
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    "[LethalCCTV][ArmsOwnership] standing shoulder relation unavailable at settle start; " +
+                    "the operator arms keep the station pin on the enter path and exit glide.");
+                return;
+            }
+
+            _entryStandingShoulderPointInCamera = cameraTransform.InverseTransformPoint(midpoint);
+            _entryStandingShoulderLineInCamera = cameraTransform.InverseTransformDirection(line);
+            _entryStandingShoulderRelationValid = true;
+        }
+
+        private static void ClearEntryStandingShoulderRelation()
+        {
+            _entryStandingShoulderRelationValid = false;
+            _entryStandingShoulderPointInCamera = Vector3.zero;
+            _entryStandingShoulderLineInCamera = Vector3.zero;
         }
 
         private static float AbsAngleDelta(float a, float b)

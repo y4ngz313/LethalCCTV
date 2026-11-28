@@ -2,103 +2,108 @@
 
 ![About Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/about-y4ngz.png)
 
-I am Y4NGZ, an up and coming rapper out of NYC/Detroit. All of my mods are
-inspired by the music I write. If you are interested in knowing more about me,
-check out my SoundCloud: https://soundcloud.com/y4ngz
+<p align="center"><a href="https://soundcloud.com/y4ngz"><img src="https://img.shields.io/badge/SoundCloud-FF5500?style=for-the-badge&amp;logo=soundcloud&amp;logoColor=white" alt="Y4NGZ on SoundCloud"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.youtube.com/@marylandcollective3007"><img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&amp;logo=youtube&amp;logoColor=white" alt="Y4NGZ on YouTube"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.instagram.com/officialy4ngz/"><img src="https://img.shields.io/badge/Instagram-E4405F?style=for-the-badge&amp;logo=instagram&amp;logoColor=white" alt="Y4NGZ on Instagram"></a>&nbsp;&nbsp;&nbsp;<a href="https://x.com/TheKiddY4ngz"><img src="https://img.shields.io/badge/X-000000?style=for-the-badge&amp;logo=x&amp;logoColor=white" alt="Y4NGZ on X"></a></p>
+
+I am **Y4NGZ**, an up and coming rapper out of NYC/Detroit. All of my mods are inspired by the music I write. I want to thank all of you in the Lethal Company Modding Community for your kind words and support of all of my music. Without you I would never have been able to accomplish my dream of becoming a full time musician. I will be touring across the global southern hemisphere in Summer 2027. Dates and cities TBA. If there is somewhere you want me to visit please contact me on my [Soundcloud](https://soundcloud.com/y4ngz).
 
 ## Generative AI usage
 
-The entire code base of this mod was created with generative AI. Assets are
-free, licensed, paid for, or generated with AI tools. If you do not wish to play
+The entire code base of this mod was created with generative AI. Assets are  
+free, licensed, paid for, or generated with AI tools. If you do not wish to play  
 with AI-generated content, do not install this mod.
 
-## What LethalCCTV does
+## ![Features](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-features.png)
 
-LethalCCTV fills the facility with security cameras and locked Company stashes.
-If an active camera spots you, the alarm goes off. The entrances seal for a while
-and monsters head for the tripped alarm. Hack the mainframe in each interior to
-shut the active cameras down.
+### The CCTV station
 
-![LethalCCTV ship CCTV station](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/cctv-station.gif)
+After landing, sit at the ship's CCTV station to watch the cameras and a radar of the facility.
 
-![LethalCCTV facility alarm](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/alarm-active.gif)
+![LethalCCTV camera feeds and radar at the CCTV station](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/cctv-station-cameras.webp)
 
-![LethalCCTV mainframe hacking](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/mainframe-hacking.gif)
+---
 
-## Requirements
+### The Cameras
 
-Your mod manager installs these automatically:
+Cameras inside the facility feed the CCTV station. When security is active, a camera that spots you can call in a security drone. See Camera security and heat below.
 
-- **BepInExPack**
-- **LethalLib**
-- **DawnLib**
-- **CSync**
-- **LethalNetworkAPI**
-- **LethalCompany InputUtils**
-- **Y4NGZInteractions**
-- **Y4NGZCore**
+![A player walking into view of the main entrance camera on the CCTV station monitor](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/operator-feed.webp)
 
-## Cameras
+![LethalCCTV security drone](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/security-drone.webp)
 
-- **Red** - passive. It sees you and does nothing.
-- **Orange** - active. Getting spotted trips the facility alarm.
+---
 
-An active camera shows a detection warning on your HUD when you are in its field of view.
-The brighter it gets, the closer it is to tripping the alarm.
+### The mainframe
 
-## The mainframe
+Hacking into the mainframe will allow players to disable security, speak on an intercom, unlock stashes, stop monsters from coming out of vents for four minutes, highlight all loot, and more.
 
-A mainframe spawns inside every interior. Beat its hacking mini-game to disable the
-active cameras. A hacked mainframe also shows how much scrap is in the interior,
-lets you speak over a facility-wide intercom and lists the four-digit stash codes.
+![LethalCCTV mainframe hacking](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/mainframe-hacking.webp)
 
-## Company stashes
+---
 
-Company stashes open with a four-digit keypad code from the mainframe. The mainframe
-does not say which code belongs to which stash, so you may need teamwork to open them all.
-Stashes hold gold bars by default. Their spawn lists are configurable.
+### Company stashes
 
-## The ship CCTV station
+Stashes are scattered throughout the facility, by default they hold two items from `Loot Pool`. Enter a stash's four-digit code as found in the mainframe, or open every stash from the mainframe. After logging in to the mainframe, select LOCKER CODES to see the codes, or OPEN STORAGE LOCKERS to open them all at once.
 
-The CCTV station is sold in the store. It gives you the camera feeds, a walkie-talkie
-and a live radar of the interior. From the station you can ping locations, acquire
-targets and hack the mainframe remotely. If OpenBodyCams is installed, every connected
-player gets their own named bodycam feed at the start of the feed list.
+![Company stash code entered at its keypad, access granted and the door opening](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/stash-unlock.webp)
 
-## Configuration
+### Camera security and heat
 
-The configuration file is `BepInEx/config/com.y4ngz.company.lethalcctv.cfg`. The host's settings apply in multiplayer.
+Chance for security to be active is determined by the risk level of the moon.
 
-- **`Security Systems` / `Security Enabled`** - master switch for cameras, alarms, lockdown gates and drills.
-- **`Mainframe` / `Enabled`** - turn the mainframe off. Cameras and alarms still work, and breaking a camera is the only way to stop it.
-- **`Company Stashes`** - `Enabled`, `Loot Rolls`, `Loot Pool` and minimum/maximum stash counts per moon risk level.
+- 25% for D
+- 40% for C
+- 55% for B
+- 70% for A
+- 85% for S
 
-## Compatibility
+The planet card shows "FACILITY SECURITY: ACTIVE" or "INACTIVE" on arrival.
 
-Independent installation: LethalCCTV needs only Y4NGZCore and the libraries listed under
-Requirements. The other Y4NGZ packages are optional companions - install any combination
-and each one lights up its extra behavior.
 
-The required Core package is `Y4NGZ313-Y4NGZCore-1.0.10` or newer.
 
-| Mod | What it adds |
-| --- | --- |
-| **Contracted** | Contract camera pings, mainframe and Company Stash integration, and facility security reactions; Contracted also feeds the stash loot table. |
-| **Y4NGZ Upgrades** | The Chameleon upgrade, the Field Operations tablet, camera interactions and markers, and a CCTV time statistic. |
-| **Better Armory** | Its weapons can be made Company Stash exclusive. |
-| **OpenBodyCams** | Every connected player gets their own named bodycam feed at the start of the CCTV station's feed list. |
-| **GeneralImprovements** | Compatible with Better Monitors. |
+When security is active, raising heat will set off a security response. Getting spotted on an active camera, breaking an active camera, or failing a mainframe hack will all raise heat. Cameras with an orange lens are active and will spot players when they remain in the FOV of the camera for too long. 
 
-## Asset credits
+1. Heat 25%: a security drone hunts the spotted player.
+2. Heat 50%: a security drone hunts again and the player is marked for 30 seconds. An extra monster can spawn from a vent at least 15 metres away, and monsters within 40 metres are steered toward the marked player while they are inside.
+3. Heat 75%: a drone hunts again and a siren sounds for about 10 seconds. The lights go out, the main entrance and fire exits close, and a loud noise reaches monsters within 45 metres. The siren cannot sound again for 60 seconds.
+4. Heat 100%: shutdown. Security doors close, the power is cut and the interior camera feeds are lost.
 
-- https://sketchfab.com/3d-models/cctv-ea4b5571f08049adbe9069ebf71aeff8
-- https://assetstore.unity.com/packages/3d/props/electronics/keypad-free-262151
-- https://assetstore.unity.com/packages/3d/props/industrial/hq-shipping-container-modular-203201
+After each spotting, cameras cannot add heat for 10 seconds. After 60 seconds without one, heat falls by 0.5 per second.
 
-## GitHub
+### Configuration
 
-Source code: https://github.com/y4ngz313/LethalCCTV
+The settings are in `BepInEx/config/com.y4ngz.company.lethalcctv.cfg`. The host decides security,
+the mainframe and the stashes.
 
-## Bugs
+- **`General` / `Ship Starts With CCTV Terminal`**: whether the ship starts with the CCTV station.
+- **`Security Systems` / `Security Enabled`**: camera security on or off.
+- **`Mainframe` / `Enabled`**: the mainframe on or off.
+- **`Company Stashes` / `Enabled`**: stashes on or off.
+- **`Company Stashes` / `Loot Pool`**: the items stashes can draw as loot.
+- **`Security Systems`**: the security chance and trip responses per risk level, `Heat Grace Seconds`, `Heat Decay Delay Seconds` and `Heat Decay Per Second`.
 
-Report bugs at https://github.com/y4ngz313/LethalCCTV/issues.
+### Asset credits
+
+- [https://sketchfab.com/3d-models/cctv-ea4b5571f08049adbe9069ebf71aeff8](https://sketchfab.com/3d-models/cctv-ea4b5571f08049adbe9069ebf71aeff8)
+- [https://assetstore.unity.com/packages/3d/props/electronics/keypad-free-262151](https://assetstore.unity.com/packages/3d/props/electronics/keypad-free-262151)
+- [https://assetstore.unity.com/packages/3d/props/industrial/hq-shipping-container-modular-203201](https://assetstore.unity.com/packages/3d/props/industrial/hq-shipping-container-modular-203201)
+
+## ![Compatibility](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-compatibility.png)
+
+| Mod                     | What it adds                                                                                                                                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Contracted**          | Contract objectives show on the CCTV radar and feeds. The moon's contract risk sets how likely security is, and cameras cannot trip security during a Containment Breach.                                                                   |
+| **Y4NGZ Upgrades**      | The Chameleon perk makes cameras slower to spot you. The Field Operations tablet lists the cameras, can switch one off and shows the stash codes. The Supervisor minimap marks the cameras, and the Employee File counts your time on CCTV. |
+| **Better Armory**       | Its guns and ammo are in the default stash loot, and its gunfire damages cameras.                                                                                                                                                           |
+| **OpenBodyCams**        | Every connected player gets their own named bodycam feed at the start of the CCTV station's feed list.                                                                                                                                      |
+| **GeneralImprovements** | With Better Monitors, the camera feed and radar use its big screens.                                                                                                                                                                        |
+
+## ![Bugs](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-bugs.png)
+
+Report bugs at [https://github.com/y4ngz313/LethalCCTV/issues](https://github.com/y4ngz313/LethalCCTV/issues).
+
+## ![More music by Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-more-music.png)
+
+- **[Keep Quiet](https://soundcloud.com/y4ngz/keep-quiet)**: recorded it whispering so i wouldn't wake anyone up. kept the take.
+- **[R&M](https://soundcloud.com/y4ngz/r-m)**: made this in one sitting and never touched it again. scared i'd ruin it.
+- **[voices](https://soundcloud.com/y4ngz/voices)**: almost thirteen minutes. i know. i couldn't find the part to cut.
+- **[LONDON](https://soundcloud.com/y4ngz/london)**: 54 seconds. said what i needed to say.

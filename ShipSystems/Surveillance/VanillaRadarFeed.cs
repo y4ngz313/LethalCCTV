@@ -14,9 +14,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static class VanillaRadarFeed
     {
         // Used only when the vanilla map RT is unavailable. The feed otherwise matches
-        // the vanilla RT dimensions exactly — the previous Max(source, 1536x864)
-        // floor UPSCALED the radar past vanilla and made every 4 fps HDRP radar
-        // render ~2-3x more expensive for no visible gain on a ship monitor.
+        // the vanilla RT dimensions exactly: a larger target would render every 4 fps HDRP
+        // radar frame ~2-3x more expensive for no visible gain on a ship monitor.
         private const int FALLBACK_WIDTH = 1024;
         private const int FALLBACK_HEIGHT = 576;
         private const float SETUP_RETRY_SECONDS = 1.0f;
@@ -29,105 +28,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float RADAR_ZOOM_MIN_MULTIPLIER = 0.55f;
         private const float RADAR_ZOOM_MAX_MULTIPLIER = 1.75f;
         private const float RADAR_ZOOM_STEP = 0.88f;
-        private const float FLOOR_GROUP_TOLERANCE_M = 7.5f;
         private const float MARKER_FLOOR_OFFSET_M = 0.18f;
-        private const float MARKER_FLOOR_WINDOW_M = 8.0f;
         private const float CAMERA_CONE_LENGTH_M = 4.25f;
         private const float CAMERA_CONE_HALF_ANGLE_DEG = 18f;
         private const float CAMERA_CONE_ACTIVE_SCALE = 1.25f;
-        // #542 - the active camera is the one marker the operator must find
-        // instantly, and an orange triangle among blue triangles is only a hue
-        // difference. A ring drawn behind it at this multiple of its own radius
-        // gives it a silhouette no other class has.
         private const float CAMERA_ACTIVE_HALO_SCALE = 1.60f;
-        // #542 - one knob plus per-class ratios. MARKER_BASE_RADIUS_M is the
-        // single "every blip is too small / too big" dial; the ratios lock the
-        // required ranking objective > active camera > monster > player > idle
-        // camera > item, so retuning the base can never reorder the classes.
-        // Every value below is authored against MARKER_REFERENCE_ORTHO_M -
-        // ResolveMarkerScreenScale pins each class to a constant fraction of
-        // the visible map, across the 0.55x-1.75x zoom range and regardless of
-        // how large the live map camera's base view actually is.
-        //
-        // The first pass shipped a 1.40 m base and a flat player = monster =
-        // 1.00 tier, which on a 768x432 monitor inset put most classes inside a
-        // handful of pixels and gave the operator no size cue at all. The base
-        // is doubled and the ratios spread so that "what is that blip" is
-        // answerable from size alone before colour or shape is read.
-        private const float MARKER_BASE_RADIUS_M = 2.80f;
-        // The half-height the meter constants above were authored against (the
-        // vanilla map camera's orthographicSize). The live camera's base ortho
-        // varies wildly with interiors and map mods, and normalizing against it
-        // (the first pass's behaviour) silently shrank every blip on larger
-        // views - a 2.8 m disc over a 60 m half-height is a dot. Dividing by
-        // this authoring reference instead makes a 2.8 m constant mean "the
-        // fraction of the map view that 2.8 m occupies on a vanilla screen", on
-        // every map.
+        // Camera cones and labels keep the zoom-stable world metric;
+        // marker silhouettes use the shared pixel sizing rules instead.
         private const float MARKER_REFERENCE_ORTHO_M = 19.7f;
-        private const float MARKER_RATIO_PLAYER = 1.00f;
-        private const float MARKER_RATIO_ENEMY = 1.15f;
-        private const float MARKER_RATIO_OBJECTIVE = 1.75f;
-        private const float MARKER_RATIO_FACILITY = 1.35f;
-        private const float MARKER_RATIO_CAMERA = 0.70f;
-        private const float MARKER_RATIO_CAMERA_ACTIVE = 1.25f;
-        private const float MARKER_RATIO_ITEM = 0.55f;
-
-        // #542 - operator taste dial on top of the authored ratios. It multiplies
-        // the same screen-scale term every class already goes through, so it can
-        // only make the whole set bigger or smaller and never reorder it.
         private const float RADAR_BLIP_SCALE_MIN = 0.5f;
         private const float RADAR_BLIP_SCALE_MAX = 2.5f;
-
-        private const float CAMERA_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_CAMERA;
-        private const float ACTIVE_CAMERA_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_CAMERA_ACTIVE;
-        private const float PLAYER_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_PLAYER;
-        private const float ENEMY_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_ENEMY;
-        private const float OBJECTIVE_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_OBJECTIVE;
-        private const float FACILITY_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_FACILITY;
-        private const float ITEM_MARKER_RADIUS_M = MARKER_BASE_RADIUS_M * MARKER_RATIO_ITEM;
-
-        // MarkerSnapshot clamps Radius to 0.35-4 m, and the old marker used a flat
-        // 0.22 multiplier against a 0.78 m floor - so the room-size term only took
-        // over above ~3.55 m. Left at 0.22 the enlarged floor would swallow it
-        // outright and every objective would read the same size. Deriving the
-        // multiplier from that crossover keeps the term meaningful and re-bases it
-        // automatically whenever MARKER_BASE_RADIUS_M is retuned.
-        private const float OBJECTIVE_RADIUS_CROSSOVER_M = 3.55f;
-        private const float OBJECTIVE_RADIUS_TERM_SCALE =
-            OBJECTIVE_MARKER_RADIUS_M / OBJECTIVE_RADIUS_CROSSOVER_M;
-
-        // Label metrics track the base too, or the text ends up inside the
-        // enlarged camera triangles it is meant to sit beside. Height keeps its
-        // historical parity with the idle camera radius, offset with the active.
-        private const float CAMERA_LABEL_OFFSET_M = ACTIVE_CAMERA_MARKER_RADIUS_M;
-        private const float CAMERA_LABEL_HEIGHT_M = CAMERA_MARKER_RADIUS_M;
-        private const float FACILITY_LABEL_OFFSET_M = FACILITY_MARKER_RADIUS_M * 0.92f;
-        private const float FACILITY_LABEL_HEIGHT_M = MARKER_BASE_RADIUS_M * 0.58f;
-        private const float PLAYER_LABEL_HEIGHT_M = MARKER_BASE_RADIUS_M * 0.62f;
-        // Must clear the backing disc (PLAYER_BACKING_SCALE radii) plus half a
-        // line of text, or the name lands on top of the blip it identifies.
-        private const float PLAYER_LABEL_OFFSET_M = MARKER_BASE_RADIUS_M * 1.85f;
-        private const int PLAYER_LABEL_MAX_CHARS = 10;
-
-        // A player blip is a stack: dark backing disc, facing wedge, health
-        // fill over both, then the off-floor / off-screen glyph on top. All four
-        // share ZTest Always, so render queue alone decides that order.
-        private const float PLAYER_BACKING_SCALE = 1.34f;
-        private const float PLAYER_FACING_SCALE = 0.62f;
-        private const float PLAYER_GLYPH_SCALE = 0.54f;
-        // The floor glyph is parked beside the blip, not above it: the name label
-        // already owns the space directly above, and the facing wedge already owns
-        // the centre.
-        private const float PLAYER_GLYPH_SIDE_OFFSET_RADII = 1.55f;
-        private const float PLAYER_HEALTH_HEALTHY_MIN = 66f;
-        private const float PLAYER_HEALTH_HURT_MIN = 33f;
+        private const float PLAYER_LABEL_HEIGHT_M = 1.736f;
         private const float OFFSCREEN_EDGE_MARGIN_VIEWPORT = 0.045f;
-        // Positions are read live every marker tick; only the FindObjectsOfType
-        // sweep is throttled, because the array it allocates is the one real
-        // per-tick cost in this file.
-        private const float ITEM_SCAN_INTERVAL = 1.0f;
-        // 0xB3 == 70% opacity. The legend is a key, not a readout.
-        private const string LEGEND_ALPHA_HEX = "E6";
+        // A camera or fixture keeps the floor resolved under it until its source
+        // moves further than this. Both are fixed for the round, so each casts its floor ray
+        // once per round instead of once per marker tick.
+        private const float STATIC_PLACEMENT_TOLERANCE_M = 0.25f;
         private const int MAP_RADAR_LAYER = 14;
         private const int ROOM_LAYER = 8;
         private const string StationaryMapUiPlaceholderName = "LethalCCTV_RadarPlaceholder_MapCameraStationaryUI";
@@ -152,77 +68,53 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _loggedReady;
         private static bool _loggedMissing;
         private static float _radarZoomMultiplier = 1f;
-        private static Material _cameraMarkerMaterial;
-        private static Material _activeCameraMarkerMaterial;
         private static Material _activeCameraHaloMaterial;
         private static Material _cameraConeMaterial;
-        private static Material _playerBackingMaterial;
-        private static Material _playerHealthyMaterial;
-        private static Material _playerHurtMaterial;
-        private static Material _playerCriticalMaterial;
         private static Material _playerFacingMaterial;
         private static Material _playerGlyphMaterial;
-        private static Material _enemyMarkerMaterial;
-        private static Material _objectiveMarkerMaterial;
-        private static Material _mainframeMarkerMaterial;
-        private static Material _stashMarkerMaterial;
-        private static Material _itemMarkerMaterial;
-        private static Mesh _circleMesh;
         private static Mesh _ringMesh;
-        private static Mesh _squareMesh;
-        private static Mesh _diamondMesh;
-        private static Mesh _mainframeMesh;
-        private static Mesh _stashMesh;
-        private static Mesh _triangleMesh;
         private static Mesh _coneMesh;
-        private static Mesh _xMesh;
         private static float _nextTargetUpdateAt;
         private static bool _active = true;
-        // Refreshed once at the top of every UpdateMarkers pass, after ApplyZoom
-        // has written orthographicSize for this tick. Every marker multiplies its
-        // world-metre size by it so a blip holds one on-screen size at any zoom.
+        // Used by camera cones and label text; styled glyphs use pixel radii.
         private static float _markerScreenScale = 1f;
+        private static float _blipScale = 1f;
         private static bool _radarViewValid;
-        // Built once from the marker colour constants; those are compile-time
-        // values, so the string never goes stale.
-        private static string _legendLabel;
-        private static float _nextItemScanAt;
-        private static readonly List<RadarMesh> _cameraMarkers = new List<RadarMesh>(64);
         private static readonly List<RadarMesh> _cameraCones = new List<RadarMesh>(64);
         private static readonly List<RadarMesh> _cameraHalos = new List<RadarMesh>(8);
-        private static readonly List<RadarLabel> _cameraLabels = new List<RadarLabel>(64);
-        private static readonly List<RadarMesh> _playerBackings = new List<RadarMesh>(8);
-        private static readonly List<RadarMesh> _playerMarkers = new List<RadarMesh>(8);
         private static readonly List<RadarMesh> _playerFacings = new List<RadarMesh>(8);
         private static readonly List<RadarMesh> _playerGlyphs = new List<RadarMesh>(8);
-        private static readonly List<RadarLabel> _playerLabels = new List<RadarLabel>(8);
-        private static readonly List<RadarMesh> _enemyMarkers = new List<RadarMesh>(32);
-        private static readonly List<RadarMesh> _objectiveMarkers = new List<RadarMesh>(8);
-        private static readonly List<RadarMesh> _facilityMarkers = new List<RadarMesh>(8);
-        private static readonly List<RadarLabel> _facilityLabels = new List<RadarLabel>(8);
-        private static readonly List<RadarMesh> _itemMarkers = new List<RadarMesh>(64);
-        private static readonly List<GrabbableObject> _itemScanBuffer = new List<GrabbableObject>(64);
-        private static readonly List<float> _floorYScratch = new List<float>(8);
+        // The health-tinted inner core of each teammate glyph and its dark edge.
+        private static readonly List<RadarMesh> _playerCores = new List<RadarMesh>(8);
+        private static readonly List<RadarMesh> _playerCoreOutlines = new List<RadarMesh>(8);
+        // Floor placement per camera and fixture, keyed by the source transform's
+        // instance id. Cleared with the cameras, so it never outlives its interior.
+        private static readonly Dictionary<int, StaticPlacement> _staticPlacements = new Dictionary<int, StaticPlacement>(64);
+        // "C01".."Cnn" keyed by camera index, formatted on first use and cleared with the
+        // placement cache so it only ever holds the current round's cameras.
+        private static readonly Dictionary<int, string> _cameraShortLabels = new Dictionary<int, string>(16);
+        private static readonly RadarMarkerLayout _markerLayout = new RadarMarkerLayout();
+        private static readonly Dictionary<string, string> _shortLabels = new Dictionary<string, string>(32);
+        private static readonly List<RadarMesh> _highlightRings = new List<RadarMesh>(8);
+        private static int _highlightCount;
+        private static Mesh _floorChevronMesh;
+        private static readonly List<RadarMesh> _styledMarkers = new List<RadarMesh>(128);
+        private static readonly List<RadarMesh> _styledOutlines = new List<RadarMesh>(128);
+        private static readonly List<RadarMesh> _labelPills = new List<RadarMesh>(32);
+        private static readonly List<RadarLabel> _styledLabels = new List<RadarLabel>(32);
+        private static readonly Material[] _styleMaterials = new Material[System.Enum.GetValues(typeof(RadarMarkerKind)).Length];
+        private static Mesh _facingWedgeMesh;
+        private static Mesh _roundedPillMesh;
+        private static Material _styleOutlineMaterial, _stylePillMaterial, _styleHighlightMaterial;
+        private static Material _styleCoreOutlineMaterial, _styleHealthyMaterial, _styleHurtMaterial, _styleCriticalMaterial;
+        private static Material _styleDangerMaterial;
+        private static int _styledCount, _styledLabelCount, _pillCount, _coreCount;
+        private static float _metresPerPixel;
+        private static PlayerControllerB _highlightedPlayer;
+        // This tick's floor selection, shared with the schematic through RadarFloorTabs.
+        private static bool _floorFiltering;
+        private static int _selectedFloorRank;
 
-        // #542 - one source of truth for every hue an operator has to tell apart.
-        // The materials in EnsureMarkerAssets read these, and so does the monitor
-        // legend strip, so a recolour can never leave the key disagreeing with
-        // the map. Orange belongs to the active camera alone; objectives moved to
-        // yellow because the two used to be byte-identical, and monsters moved
-        // off the circle entirely because their red sat a shade away from the
-        // critical-health player fill.
-        private static readonly Color ObjectiveMarkerColor = new Color(1.00f, 0.88f, 0.10f, 1.00f);
-        private static readonly Color ActiveCameraMarkerColor = new Color(1.00f, 0.52f, 0.02f, 1.00f);
-        private static readonly Color IdleCameraMarkerColor = new Color(0.42f, 0.78f, 1.00f, 0.98f);
-        private static readonly Color PlayerHealthyMarkerColor = new Color(0.30f, 1.00f, 0.46f, 0.98f);
-        private static readonly Color EnemyMarkerColor = new Color(1.00f, 0.18f, 0.10f, 1.00f);
-        private static readonly Color ItemMarkerColor = new Color(0.46f, 1.00f, 0.84f, 0.94f);
-        private static readonly Color MainframeMarkerColor = new Color(0.22f, 1.00f, 0.42f, 1.00f);
-        private static readonly Color StashMarkerColor = new Color(0.28f, 0.79f, 1.00f, 1.00f);
-
-        private static readonly Color CameraLabelColor = new Color(0.74f, 0.92f, 1.00f, 0.98f);
-        private static readonly Color ActiveCameraLabelColor = new Color(1.00f, 0.68f, 0.12f, 1f);
-        private static readonly Color PlayerLabelColor = new Color(0.92f, 0.97f, 1.00f, 0.98f);
 
         internal static bool IsEnabled =>
             SurveillanceBootstrap.Config != null &&
@@ -234,6 +126,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void SetCameras(IReadOnlyList<CCTVCamera> cameras)
         {
             _cameras = cameras;
+            _staticPlacements.Clear();
+            _cameraShortLabels.Clear();
         }
 
         internal static void ClearCameras()
@@ -241,9 +135,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _cameras = null;
             HideAllMarkers();
             // Per-level teardown: the next dungeon is a different interior, so the
-            // radar-sprite detection verdict must not carry over (issue #22 — the
-            // first interior of the session used to decide sprite-vs-geometry mode
-            // for every later moon because only ShutdownPartial reset this).
+            // radar-sprite detection verdict must not carry over: the first interior of the
+            // session would otherwise decide sprite-vs-geometry mode for every later moon.
             _interiorRadarChecked = false;
             _interiorHasRadarSprites = true;
             _loggedInteriorFallback = false;
@@ -252,10 +145,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextCullingOverrideAt = 0f;
             _loggedCullingOverride = false;
             _cullingOverridesSettled = false;
-            // Same reason: the scrap in the buffer belongs to the interior that
-            // just went away.
-            _itemScanBuffer.Clear();
-            _nextItemScanAt = 0f;
+            // Same reason: the floors resolved under this level's cameras and fixtures belong
+            // to the interior that just went away.
+            _staticPlacements.Clear();
+            _cameraShortLabels.Clear();
         }
 
         internal static Texture PeekTexture()
@@ -267,21 +160,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (!IsEnabled) return null;
             if (!_active) return PeekTexture();
+            // Each step is timed onto the LateUpdate Slow/EXTREME line.
+            long stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             EnsureReady();
+            long stepEndedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep("Radar.EnsureReady", stepEndedAt - stepStartedAt);
+            stepStartedAt = stepEndedAt;
             TickTargetThrottled();
-            // This is the path that actually runs while the radar is live
-            // (SyncRightMonitor); Tick() below has no registered caller.
+            stepEndedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep("Radar.TickTarget", stepEndedAt - stepStartedAt);
+            stepStartedAt = stepEndedAt;
             EnsureRadarSpritesUncullable();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(
+                "Radar.Sprites", System.Diagnostics.Stopwatch.GetTimestamp() - stepStartedAt);
             return HasLiveTexture ? _texture : null;
-        }
-
-        internal static void Tick()
-        {
-            if (!IsEnabled) return;
-            if (!_active) return;
-            EnsureReady();
-            TickTargetThrottled();
-            EnsureRadarSpritesUncullable();
         }
 
         /// <summary>
@@ -289,7 +181,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// AdjacentRoomCullingModified disables them with the rest of a tile's
         /// renderers whenever the local player is not adjacent — which is the
         /// normal case for a CCTV operator sitting in the ship, and leaves the
-        /// cloned map camera a black underlay (#569). CullFactory happens to fix
+        /// cloned map camera a black underlay. CullFactory happens to fix
         /// this by re-enabling tiles per rendering camera, which is why modded
         /// dev profiles never showed it. Registering the sprites in the culling
         /// component's visibility-override set keeps them enabled everywhere;
@@ -406,48 +298,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                    $"camEnabled={camEnabled} targetUpdateInterval={TARGET_UPDATE_INTERVAL:F3}s zoom={_radarZoomMultiplier:F2}x live={HasLiveTexture}";
         }
 
+        // Indoors the label is the shared floor tabs; without a published floor set
+        // every rank is 0, so it reads FLOOR 1 as for a single-floor interior.
         internal static string GetStatusLabel()
         {
             CCTVCamera active = MonitorFocus.GetActiveCamera();
             if (active == null) return "RADAR MAP  STANDBY";
-            return "RADAR MAP  " + ResolveActiveFloorLabel(active);
-        }
-
-        /// <summary>
-        /// #542 - the shape/colour key for the marker classes an operator has to
-        /// act on. Built from the same Color constants the marker materials use,
-        /// so the strip can never describe a colour the map no longer draws.
-        /// Glyphs are deliberately ASCII: every other string this UI renders is
-        /// ASCII too, and the vanilla control-tip font the monitor labels borrow
-        /// is not guaranteed to carry the geometric-shape block.
-        /// </summary>
-        internal static string GetLegendLabel()
-        {
-            if (_legendLabel != null)
-                return _legendLabel;
-
-            _legendLabel =
-                BuildLegendEntry(ObjectiveMarkerColor, "<>", "OBJECTIVE") + "   " +
-                BuildLegendEntry(IdleCameraMarkerColor, "^", "CAM") + "   " +
-                BuildLegendEntry(PlayerHealthyMarkerColor, "O", "CREW") + "   " +
-                BuildLegendEntry(EnemyMarkerColor, "X", "THREAT");
-            return _legendLabel;
-        }
-
-        /// <summary>
-        /// The alpha is baked into the tag rather than left to the label's own
-        /// colour: a TMP colour tag replaces the vertex colour outright, so a
-        /// dimmed TextMeshProUGUI.color would be discarded on every tagged span
-        /// and the strip would come back at full strength.
-        ///
-        /// The glyph goes through noparse because the objective diamond is drawn
-        /// as "&lt;&gt;", which a rich-text label would otherwise try to read as
-        /// markup and swallow.
-        /// </summary>
-        private static string BuildLegendEntry(Color color, string glyph, string name)
-        {
-            return "<color=#" + ColorUtility.ToHtmlStringRGB(color) + LEGEND_ALPHA_HEX + ">" +
-                   "<noparse>" + glyph + "</noparse> " + name + "</color>";
+            RadarOverlay.ResolveDynamicView(out bool interior, out bool hasFloor, out _);
+            if (!interior) return "RADAR MAP  OUTSIDE";
+            return hasFloor ? RadarOverlay.GetFloorTabsLabel() : "RADAR MAP  FLOOR 1";
         }
 
         internal static void AdjustZoom(float wheelSteps)
@@ -465,7 +324,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void Shutdown()
         {
-            // #502 — unbind before release. _mapCamera is a clone under _root,
+            // Unbind before release. _mapCamera is a clone under _root,
             // and _root is only Destroy()ed further down (deferred to end of
             // frame), so the camera outlives the texture it targets.
             if (_mapCamera != null)
@@ -623,9 +482,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _renderer.currentCameraDisabled = false;
                 _renderer.overrideCameraForOtherUse = false;
                 _renderer.overrideRadarCameraOnAlways = true;
-                // ALWAYS throttle. The old HD-data-conditional left a fallback path
-                // where vanilla's MCR would drive cam.enabled from mesh visibility —
-                // with no mesh assigned that means an HDRP radar render every frame.
+                // ALWAYS throttle: without it vanilla's MCR drives cam.enabled from mesh
+                // visibility, and with no mesh assigned that means an HDRP radar render every frame.
                 _renderer.renderAtLowerFramerate = true;
                 _renderer.fps = RADAR_FPS;
 
@@ -636,9 +494,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (System.Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Vanilla radar feed unavailable; using schematic fallback. {ex.GetType().Name}: {ex.Message}");
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.VanillaRadarFeed.setup", Y4NGZCore.Diagnostics.LogScope.Round))
+                {
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Vanilla radar feed setup threw; the CCTV radar uses the schematic fallback until a setup retry succeeds (retried every 1 s); check that no other mod changes the vanilla map camera or MapScreenUI.");
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Vanilla radar feed setup failed: {ex}");
+                }
                 ShutdownPartial();
             }
+        }
+
+        private static PlayerControllerB _followedPlayer;
+
+        public static PlayerControllerB FollowedPlayer => _followedPlayer;
+
+        public static void SetFollowPlayer(PlayerControllerB player)
+        {
+            _followedPlayer = IsValidFollowPlayer(player) ? player : null;
+        }
+
+        public static void ClearFollowPlayer()
+        {
+            _followedPlayer = null;
+        }
+
+        internal static bool IsValidFollowPlayer(PlayerControllerB player)
+        {
+            if (player == null ||
+                !RadarTargetSelection.IsAcceptedPlayer(
+                    player.isPlayerControlled, player.isPlayerDead, player.redirectToEnemy != null))
+                return false;
+
+            StartOfRound round = StartOfRound.Instance;
+            return round != null && RadarTargetSelection.IsConnectedPlayer(
+                round.allPlayerScripts, round.ClientPlayerList, player);
         }
 
         private static void TickTargetThrottled()
@@ -647,47 +535,80 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             _nextTargetUpdateAt = Time.unscaledTime + TARGET_UPDATE_INTERVAL;
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             TickTarget();
+            // Present only on a pass where the 6 Hz throttle let the tick run, so a
+            // Radar.TickTarget line without it is the throttle check alone. The step API sums
+            // milliseconds and prints nothing under 0.5 ms, so a zero-length step would never
+            // show; the run's own duration marks it instead.
+            RecordTickStep("Radar.TickTarget.Ran", startedAt);
         }
 
         private static void TickTarget()
         {
+            if (!MonitorFocus.IsFocused || !IsValidFollowPlayer(_followedPlayer))
+                ClearFollowPlayer();
+
             if (_targetObject == null || _renderer == null) return;
 
+            // Target resolution and each marker class are nested steps on the
+            // LateUpdate Slow/EXTREME line, so a slow tick names the part that owns it.
+            long stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             CCTVCamera active = MonitorFocus.GetActiveCamera();
-            Vector3 target = ResolveTargetPosition(active);
+            PlayerControllerB followedPlayer = _followedPlayer;
+            Vector3 target = ResolveTargetPosition(active, followedPlayer);
             ApplyStableTargetPose(target);
-            ApplyInteriorFallbackMask(active, target);
+            ApplyInteriorFallbackMask(followedPlayer != null ? followedPlayer.isInsideFactory : active != null);
             ApplyZoom(active);
-            UpdateMarkers(active, target);
+            RecordTickStep("Radar.Target.Resolve", stepStartedAt);
+            UpdateMarkers(active);
+            string targetName = followedPlayer != null
+                ? followedPlayer.playerUsername
+                : active != null ? active.ResolvedLabel : "CCTV";
 
             if (_renderer.radarTargets == null)
                 _renderer.radarTargets = new List<TransformAndName>();
             if (_renderer.radarTargets.Count == 0)
-                _renderer.radarTargets.Add(new TransformAndName(_targetObject.transform, "CCTV", nonPlayer: true));
+                _renderer.radarTargets.Add(new TransformAndName(_targetObject.transform, targetName, nonPlayer: true));
             else
-                _renderer.radarTargets[0] = new TransformAndName(_targetObject.transform, active != null ? active.ResolvedLabel : "CCTV", nonPlayer: true);
+                _renderer.radarTargets[0] = new TransformAndName(_targetObject.transform, targetName, nonPlayer: true);
 
             _renderer.targetTransformIndex = 0;
             _renderer.targetedPlayer = null;
-            _renderer.currentCameraDisabled = active == null;
+            _renderer.currentCameraDisabled = active == null && followedPlayer == null;
         }
 
-        private static Vector3 ResolveTargetPosition(CCTVCamera active)
+        private static Vector3 ResolveTargetPosition(CCTVCamera active, PlayerControllerB followedPlayer)
         {
-            if (active == null)
+            if (followedPlayer == null && active == null)
                 return StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
                     ? StartOfRound.Instance.elevatorTransform.position
                     : Vector3.zero;
 
-            if (TryResolveTileCenterAnchor(active, out Vector3 tileAnchor))
+            if (followedPlayer == null && TryResolveTileCenterAnchor(active, out Vector3 tileAnchor))
                 return tileAnchor;
 
-            Vector3 basePosition = active.transform.position;
+            Vector3 basePosition = followedPlayer != null
+                ? ResolveFollowPlayerPosition(followedPlayer)
+                : active.transform.position;
             if (TryProjectToFloor(basePosition, out Vector3 floor))
                 return floor + Vector3.up * TARGET_FLOOR_OFFSET_M;
 
             return basePosition;
+        }
+
+        internal static Vector3 ResolveFollowPlayerPosition(PlayerControllerB player)
+        {
+            switch (OperatorRadarNavigation.ResolveFollowSource(
+                player.isPlayerDead,
+                player.redirectToEnemy != null,
+                player.deadBody != null && player.deadBody.gameObject.activeSelf))
+            {
+                case FollowPositionSource.RedirectedEnemy: return player.redirectToEnemy.transform.position;
+                case FollowPositionSource.DeadBody: return player.deadBody.transform.position;
+                case FollowPositionSource.PlaceOfDeath: return player.placeOfDeath;
+                default: return player.transform.position;
+            }
         }
 
         private static bool TryResolveTileCenterAnchor(CCTVCamera active, out Vector3 target)
@@ -713,15 +634,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
-        private static void ApplyInteriorFallbackMask(CCTVCamera active, Vector3 target)
+        private static void ApplyInteriorFallbackMask(bool insideInterior)
         {
             if (_mapCamera == null) return;
 
-            // The fallback decision is per-INTERIOR, not per-room. The old
-            // target.y >= -80 guard flipped rooms above that height back to the
-            // sprites-only mask, which renders nothing in spriteless interiors —
-            // the radar "disappeared" in exactly those rooms (issue #22).
-            if (active == null || InteriorHasRadarSprites())
+            // The fallback decision is per-INTERIOR, not per-room: the sprites-only mask
+            // renders nothing in spriteless interiors, so a per-room switch would make the
+            // radar disappear in some rooms.
+            if (!insideInterior || InteriorHasRadarSprites())
             {
                 _mapCamera.cullingMask = _originalCullingMask;
                 return;
@@ -823,12 +743,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _targetObject.transform.SetPositionAndRotation(target, Quaternion.identity);
         }
 
-        private static void UpdateMarkers(CCTVCamera active, Vector3 target)
+        private static void UpdateMarkers(CCTVCamera active)
         {
             if (_markerRoot == null)
                 return;
 
-            if (active == null || !EnsureMarkerAssets())
+            if ((active == null && FollowedPlayer == null) || !EnsureMarkerAssets())
             {
                 HideAllMarkers();
                 return;
@@ -836,66 +756,60 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             // Read after ApplyZoom, which TickTarget runs immediately before this
             // and which writes orthographicSize every marker tick.
+            _blipScale = ResolveBlipScale();
             _markerScreenScale = ResolveMarkerScreenScale();
             _radarViewValid = ResolveRadarViewValid();
+            _metresPerPixel = 2f * _mapCamera.orthographicSize / _texture.height;
+            _markerLayout.Clear();
+            _styledCount = _styledLabelCount = _pillCount = _coreCount = 0;
+            _highlightCount = 0;
+            _highlightedPlayer = RadarMarkerStyle.HighlightedPlayerProvider != null
+                ? RadarMarkerStyle.HighlightedPlayerProvider() : null;
+            // The view and its floor tab come from the one resolve both radars share.
+            RadarOverlay.ResolveDynamicView(out bool interior, out _floorFiltering, out _selectedFloorRank);
 
-            int cameraCount = 0;
             int coneCount = 0;
             int haloCount = 0;
-            int labelCount = 0;
             var players = new PlayerMarkerCounts();
-            int enemyCount = 0;
-            int objectiveCount = 0;
-            int facilityCount = 0;
-            int facilityLabelCount = 0;
-            int itemCount = 0;
 
-            UpdateCameraMarkers(active, target, ref cameraCount, ref coneCount, ref haloCount, ref labelCount);
-            UpdatePlayerMarkers(active, target, ref players);
-            UpdateEnemyMarkers(active, target, ref enemyCount);
-            UpdateObjectiveMarkers(active, target, ref objectiveCount);
-            UpdateFacilityMarkers(target, ref facilityCount, ref facilityLabelCount);
-            UpdateItemMarkers(active, target, ref itemCount);
+            long stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            UpdateCameraMarkers(active, interior, ref coneCount, ref haloCount);
+            stepStartedAt = RecordTickStep("Radar.Markers.Cameras", stepStartedAt);
+            UpdatePlayerMarkers(interior, ref players);
+            stepStartedAt = RecordTickStep("Radar.Markers.Players", stepStartedAt);
+            UpdateEnemyMarkers(interior);
+            stepStartedAt = RecordTickStep("Radar.Markers.Enemies", stepStartedAt);
+            UpdateEntranceAndShipMarkers(interior);
+            UpdateObjectiveMarkers();
+            stepStartedAt = RecordTickStep("Radar.Markers.Objectives", stepStartedAt);
+            if (interior) UpdateFacilityMarkers();
+            stepStartedAt = RecordTickStep("Radar.Markers.Fixtures", stepStartedAt);
+            if (interior) UpdateItemMarkers();
+            RecordTickStep("Radar.Markers.Items", stepStartedAt);
 
-            DeactivateUnused(_cameraMarkers, cameraCount);
             DeactivateUnused(_cameraCones, coneCount);
             DeactivateUnused(_cameraHalos, haloCount);
-            DeactivateUnused(_cameraLabels, labelCount);
-            DeactivateUnused(_playerBackings, players.Backings);
-            DeactivateUnused(_playerMarkers, players.Fills);
             DeactivateUnused(_playerFacings, players.Facings);
             DeactivateUnused(_playerGlyphs, players.Glyphs);
-            DeactivateUnused(_playerLabels, players.Labels);
-            DeactivateUnused(_enemyMarkers, enemyCount);
-            DeactivateUnused(_objectiveMarkers, objectiveCount);
-            DeactivateUnused(_facilityMarkers, facilityCount);
-            DeactivateUnused(_facilityLabels, facilityLabelCount);
-            DeactivateUnused(_itemMarkers, itemCount);
+            DeactivateUnused(_playerCores, _coreCount);
+            DeactivateUnused(_playerCoreOutlines, _coreCount);
+            DeactivateUnused(_styledMarkers, _styledCount);
+            DeactivateUnused(_styledOutlines, _styledCount);
+            DeactivateUnused(_styledLabels, _styledLabelCount);
+            DeactivateUnused(_labelPills, _pillCount);
+            DeactivateUnused(_highlightRings, _highlightCount);
         }
 
         /// <summary>
-        /// Sizes are authored in world metres against an orthographic camera, so
-        /// without this every blip shrinks as the operator zooms out. Scaling by
-        /// the ratio of current to base orthographic size cancels that exactly,
-        /// making the constants "size at zoom 1.0".
-        ///
-        /// The operator's Radar Blip Scale rides on the same term, so one config
-        /// value reaches every marker class without any draw site knowing it
-        /// exists.
+        /// Camera cones keep their zoom-stable world reference while the marker shapes
+        /// and labels use shared pixel-space sizing at the current zoom.
         /// </summary>
         private static float ResolveMarkerScreenScale()
         {
-            float blipScale = ResolveBlipScale();
             if (_mapCamera == null || !_mapCamera.orthographic || _baseOrthographicSize <= 0f)
-                return blipScale;
+                return _blipScale;
 
-            // Dividing by the authoring reference rather than the live base
-            // ortho: rendered fraction = radius * scale / ortho, so this makes
-            // every marker's on-screen size radius / MARKER_REFERENCE_ORTHO_M -
-            // constant across zoom AND across map cameras of any size. See the
-            // constant's comment for the failure the old base-ortho division
-            // caused on large maps.
-            return (_mapCamera.orthographicSize / MARKER_REFERENCE_ORTHO_M) * blipScale;
+            return (_mapCamera.orthographicSize / MARKER_REFERENCE_ORTHO_M) * _blipScale;
         }
 
         /// <summary>
@@ -931,21 +845,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                    && Mathf.Abs(viewport.y - 0.5f) <= 0.25f;
         }
 
-        /// <summary>
-        /// A player draws up to four meshes plus a label, and each layer has its
-        /// own pool, so the used counts travel together rather than as five
-        /// separate ref ints.
-        /// </summary>
+        /// <summary>Used counts for the player's additional facing and floor glyph meshes.</summary>
         private struct PlayerMarkerCounts
         {
-            internal int Backings;
-            internal int Fills;
             internal int Facings;
             internal int Glyphs;
-            internal int Labels;
         }
 
-        private static void UpdateCameraMarkers(CCTVCamera active, Vector3 target, ref int markerCount, ref int coneCount, ref int haloCount, ref int labelCount)
+        /// <summary>
+        /// The floor found under a static marker's source, and where the source was
+        /// when it was found. A floor ray points straight down, so the hit shares the source's
+        /// x and z and only its height is worth keeping.
+        /// </summary>
+        private struct StaticPlacement
+        {
+            internal Vector3 Source;
+            internal bool HasFloor;
+            internal float FloorY;
+        }
+
+        private static void UpdateCameraMarkers(CCTVCamera active,
+            bool interior, ref int coneCount, ref int haloCount)
         {
             bool activeIncluded = false;
             if (_cameras != null)
@@ -955,58 +875,72 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     CCTVCamera camera = _cameras[i];
                     if (camera == null) continue;
                     if (camera == active) activeIncluded = true;
-                    AddCameraMarker(camera, active, target, ref markerCount, ref coneCount, ref haloCount, ref labelCount);
+                    AddCameraMarker(camera, active, interior, ref coneCount, ref haloCount);
                 }
             }
 
             if (!activeIncluded)
-                AddCameraMarker(active, active, target, ref markerCount, ref coneCount, ref haloCount, ref labelCount);
+                AddCameraMarker(active, active, interior, ref coneCount, ref haloCount);
+        }
+
+        /// <summary>
+        /// The live radar's camera-marker gate: the camera's indoor/outdoor context matches the
+        /// view and it is not hidden by the floor tab.
+        /// </summary>
+        private static bool IsCameraMarkerShown(CCTVCamera camera, CCTVCamera active, bool interior,
+            bool floorFiltering, int selectedFloorRank)
+        {
+            // A dynamic feed (drone lens) has no camera marker: the drone already shows as an enemy.
+            if (camera == null || camera.IsDynamicFeed || (camera.OwningTile != null) != interior)
+                return false;
+            if (!floorFiltering)
+                return true;
+            RadarMarkerKind kind = ReferenceEquals(camera, active) ? RadarMarkerKind.CameraActive : RadarMarkerKind.CameraIdle;
+            return RadarFloorTabs.Classify(kind, RadarOverlay.ResolveCameraFloorRank(camera), selectedFloorRank)
+                != RadarFloorClass.Hidden;
+        }
+
+        /// <summary>
+        /// For <see cref="RadarNavigationProjection"/>: true when the live radar draws
+        /// <paramref name="camera"/> as a camera marker (a bound camera, or the active feed) on the
+        /// selected floor tab. Cheap; no allocation.
+        /// </summary>
+        internal static bool DrawsCameraMarker(CCTVCamera camera)
+        {
+            if (camera == null) return false;
+            CCTVCamera active = MonitorFocus.GetActiveCamera();
+            if (active == null && FollowedPlayer == null) return false;
+            if (!ReferenceEquals(camera, active) && IndexOfCamera(camera) < 0) return false;
+            RadarOverlay.ResolveDynamicView(out bool interior, out bool floorFiltering, out int selectedFloorRank);
+            return IsCameraMarkerShown(camera, active, interior, floorFiltering, selectedFloorRank);
         }
 
         private static void AddCameraMarker(
             CCTVCamera camera,
             CCTVCamera active,
-            Vector3 target,
-            ref int markerCount,
+            bool interior,
             ref int coneCount,
-            ref int haloCount,
-            ref int labelCount)
+            ref int haloCount)
         {
-            if (camera == null || !ShouldShowCamera(camera, active, target))
+            // A camera on another floor tab is hidden whole: glyph, halo, cone and label.
+            if (!IsCameraMarkerShown(camera, active, interior, _floorFiltering, _selectedFloorRank))
                 return;
 
             Vector3 markerPosition = ResolveCameraMarkerPosition(camera);
+
             Vector3 forward = FlattenForward(camera.transform.forward);
             bool isActive = camera == active;
 
-            RadarMesh marker = EnsureRadarMesh(
-                _cameraMarkers,
-                markerCount++,
-                "CameraMarker",
-                EnsureTriangleMesh(),
-                isActive ? _activeCameraMarkerMaterial : _cameraMarkerMaterial);
-            marker.Transform.position = markerPosition;
-            marker.Transform.rotation = forward.sqrMagnitude > 1e-6f
-                ? Quaternion.LookRotation(forward, Vector3.up)
-                : Quaternion.identity;
-            float radius = (isActive ? ACTIVE_CAMERA_MARKER_RADIUS_M : CAMERA_MARKER_RADIUS_M) * _markerScreenScale;
-            marker.Transform.localScale = new Vector3(radius, radius, radius);
-
+            RadarMarkerKind kind = isActive ? RadarMarkerKind.CameraActive : RadarMarkerKind.CameraIdle;
+            if (!DrawStyledMarker(kind, markerPosition, forward, out markerPosition))
+                return;
             if (isActive)
             {
-                // Drawn from its own pool and behind the triangle by render queue,
-                // so the orange fill stays legible inside the ring rather than
-                // being tinted by it.
-                RadarMesh halo = EnsureRadarMesh(
-                    _cameraHalos,
-                    haloCount++,
-                    "CameraHalo",
-                    EnsureRingMesh(),
-                    _activeCameraHaloMaterial);
+                RadarMesh halo = EnsureRadarMesh(_cameraHalos, haloCount++, "CameraHalo",
+                    EnsureRingMesh(), _activeCameraHaloMaterial);
                 halo.Transform.position = markerPosition;
                 halo.Transform.rotation = Quaternion.identity;
-                float haloRadius = radius * CAMERA_ACTIVE_HALO_SCALE;
-                halo.Transform.localScale = new Vector3(haloRadius, haloRadius, haloRadius);
+                halo.Transform.localScale = Vector3.one * MarkerRadius(kind) * _metresPerPixel * CAMERA_ACTIVE_HALO_SCALE;
             }
 
             if (forward.sqrMagnitude > 1e-6f)
@@ -1028,32 +962,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
             }
 
-            RadarLabel label = EnsureCameraLabel(labelCount++);
-            UpdateCameraLabel(label, camera, markerPosition, isActive);
-        }
-
-        private static bool ShouldShowCamera(CCTVCamera camera, CCTVCamera active, Vector3 target)
-        {
-            if (camera == null || active == null)
-                return false;
-
-            Vector3 markerPosition = ResolveCameraMarkerPosition(camera);
-            return IsOnActiveInteriorFloor(markerPosition, target);
+            if (isActive)
+                DrawStyledLabel(FormatCameraShortLabel(camera), markerPosition, MarkerRadius(kind));
         }
 
         private static Vector3 ResolveCameraMarkerPosition(CCTVCamera camera)
         {
-            return ProjectMarkerPosition(camera.transform.position);
+            return ProjectStaticMarkerPosition(camera.transform);
         }
 
         /// <summary>
-        /// #542 - the one marker class an operator has to identify individually.
-        /// Every in-facility teammate is drawn; the floor and view-bounds tests
-        /// change how a teammate reads rather than whether they appear at all,
-        /// because "vanished" and "not in the facility" are otherwise the same
-        /// picture.
+        /// Crew in the selected indoor/outdoor context stay visible; a teammate
+        /// off the selected floor tab is drawn hollow rather than disappearing.
         /// </summary>
-        private static void UpdatePlayerMarkers(CCTVCamera active, Vector3 target, ref PlayerMarkerCounts counts)
+        private static void UpdatePlayerMarkers(bool interior, ref PlayerMarkerCounts counts)
         {
             StartOfRound sor = StartOfRound.Instance;
             if (sor == null || sor.allPlayerScripts == null)
@@ -1065,177 +987,179 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (player == null || !player.isPlayerControlled || player.isPlayerDead)
                     continue;
 
-                if (!player.isInsideFactory)
+                if (player.isInsideFactory != interior)
                     continue;
 
-                // The shared +/-8 m predicate stays exactly as cameras, enemies
-                // and objectives read it (#22 is open against that same window);
-                // only the presentation branches here.
-                bool onFloor = IsOnActiveInteriorFloor(player.transform.position, target);
+                // Outdoor blips are always on the outdoor plane. Indoors the shared
+                // floor rule draws a teammate on another tab hollow, never hidden.
+                float playerY = player.transform.position.y;
+                bool onFloor = ResolveFloorClass(RadarMarkerKind.Player, playerY) == RadarFloorClass.Same;
+                bool above = !onFloor && RadarFloorTabs.ResolveRankForWorldY(playerY) > _selectedFloorRank;
                 Vector3 markerPosition = ProjectMarkerPosition(player.transform.position);
                 if (!IsWithinRadarView(markerPosition, out Vector3 clamped, out Vector3 edgeDirection))
                 {
-                    AddOffScreenPlayerMarker(player, clamped, edgeDirection, ref counts);
+                    AddOffScreenPlayerMarker(player, clamped, edgeDirection, onFloor, above, ref counts);
                     continue;
                 }
 
-                AddPlayerMarker(player, markerPosition, onFloor, target, ref counts);
+                AddPlayerMarker(player, markerPosition, onFloor, above, ref counts);
             }
         }
 
-        private static void AddPlayerMarker(
-            PlayerControllerB player,
-            Vector3 markerPosition,
-            bool onFloor,
-            Vector3 target,
-            ref PlayerMarkerCounts counts)
+        private static void AddPlayerMarker(PlayerControllerB player, Vector3 markerPosition,
+            bool onFloor, bool above, ref PlayerMarkerCounts counts)
         {
-            float radius = PLAYER_MARKER_RADIUS_M * _markerScreenScale;
-
-            // Backing first, and always a filled disc even when the player is
-            // off-floor: it is the silhouette that keeps the blip legible over
-            // both dark corridors and bright vanilla tile sprites, so it must not
-            // change shape with floor or health.
-            RadarMesh backing = EnsureRadarMesh(
-                _playerBackings,
-                counts.Backings++,
-                "PlayerBacking",
-                EnsureCircleMesh(),
-                _playerBackingMaterial);
-            backing.Transform.position = markerPosition;
-            backing.Transform.rotation = Quaternion.identity;
-            backing.Transform.localScale = Vector3.one * radius * PLAYER_BACKING_SCALE;
-
-            // On another floor the fill goes hollow: a ring instead of a disc.
-            RadarMesh fill = EnsureRadarMesh(
-                _playerMarkers,
-                counts.Fills++,
-                "PlayerMarker",
-                onFloor ? EnsureCircleMesh() : EnsureRingMesh(),
-                ResolvePlayerHealthMaterial(player));
-            fill.Transform.position = markerPosition;
-            fill.Transform.rotation = Quaternion.identity;
-            fill.Transform.localScale = Vector3.one * radius;
-
-            Vector3 forward = FlattenForward(player.transform.forward);
-            if (forward.sqrMagnitude > 1e-6f)
+            RadarMarkerKind kind = onFloor ? RadarMarkerKind.Player : RadarMarkerKind.PlayerOtherFloor;
+            // A teammate is never dropped by the layout, so every one keeps its name pill.
+            DrawStyledMarker(kind, markerPosition, ResolveRadarScreenUp(), out markerPosition, required: true);
+            float radius = MarkerRadius(kind);
+            DrawPlayerCore(player, markerPosition, radius, !onFloor);
+            if (onFloor)
             {
-                RadarMesh facing = EnsureRadarMesh(
-                    _playerFacings,
-                    counts.Facings++,
-                    "PlayerFacing",
-                    EnsureConeMesh(),
-                    _playerFacingMaterial);
-                facing.Transform.position = markerPosition;
-                facing.Transform.rotation = Quaternion.LookRotation(forward, Vector3.up);
-                facing.Transform.localScale = Vector3.one * PLAYER_FACING_SCALE * _markerScreenScale;
+                Vector3 forward = FlattenForward(player.transform.forward);
+                if (forward.sqrMagnitude > 1e-6f)
+                {
+                    RadarMesh facing = EnsureRadarMesh(_playerFacings, counts.Facings++, "PlayerFacing",
+                        _facingWedgeMesh, _playerFacingMaterial);
+                    facing.Transform.position = markerPosition;
+                    facing.Transform.rotation = Quaternion.LookRotation(forward, Vector3.up);
+                    facing.Transform.localScale = Vector3.one * radius * _metresPerPixel;
+                }
             }
-
-            if (!onFloor)
+            else
             {
-                Vector3 screenUp = ResolveRadarScreenUp();
-                bool above = player.transform.position.y > target.y;
-                Vector3 sideOffset =
-                    ResolveRadarScreenRight() * (radius * PLAYER_GLYPH_SIDE_OFFSET_RADII);
-                AddPlayerGlyph(markerPosition, above ? screenUp : -screenUp, sideOffset, ref counts);
+                AddPlayerGlyph(markerPosition, above ? ResolveRadarScreenUp() : -ResolveRadarScreenUp(),
+                    ResolveRadarScreenRight() * (radius * _metresPerPixel * 1.5f), ref counts);
             }
-
-            AddPlayerLabel(player, markerPosition, ref counts);
+            bool highlighted = ReferenceEquals(player, _highlightedPlayer);
+            if (highlighted)
+                DrawPlayerHighlight(markerPosition, radius);
+            DrawStyledLabel(FormatPlayerLabel(player), markerPosition,
+                onFloor ? radius * 1.55f : radius, pill: true, highlighted: highlighted);
         }
 
-        /// <summary>
-        /// A teammate on the active floor but outside the orthographic bounds used
-        /// to simply not be drawn. Clamping to the edge as an arrow plus name keeps
-        /// the bearing readable without pretending the position is on-screen.
-        /// </summary>
-        private static void AddOffScreenPlayerMarker(
-            PlayerControllerB player,
-            Vector3 clampedPosition,
-            Vector3 edgeDirection,
-            ref PlayerMarkerCounts counts)
+        private static void AddOffScreenPlayerMarker(PlayerControllerB player, Vector3 clampedPosition,
+            Vector3 edgeDirection, bool onFloor, bool above, ref PlayerMarkerCounts counts)
         {
-            RadarMesh backing = EnsureRadarMesh(
-                _playerBackings,
-                counts.Backings++,
-                "PlayerBacking",
-                EnsureCircleMesh(),
-                _playerBackingMaterial);
-            backing.Transform.position = clampedPosition;
-            backing.Transform.rotation = Quaternion.identity;
-            backing.Transform.localScale =
-                Vector3.one * PLAYER_MARKER_RADIUS_M * _markerScreenScale * PLAYER_BACKING_SCALE * 0.82f;
-
+            RadarMarkerKind kind = onFloor ? RadarMarkerKind.Player : RadarMarkerKind.PlayerOtherFloor;
+            DrawStyledMarker(kind, clampedPosition, ResolveRadarScreenUp(), out clampedPosition, required: true);
+            float radius = MarkerRadius(kind);
+            DrawPlayerCore(player, clampedPosition, radius, !onFloor);
             AddPlayerGlyph(clampedPosition, edgeDirection, Vector3.zero, ref counts);
-            AddPlayerLabel(player, clampedPosition, ref counts);
+            if (!onFloor)
+                AddPlayerGlyph(clampedPosition, above ? ResolveRadarScreenUp() : -ResolveRadarScreenUp(),
+                    ResolveRadarScreenRight() * (radius * _metresPerPixel * 1.5f), ref counts);
+            bool highlighted = ReferenceEquals(player, _highlightedPlayer);
+            if (highlighted)
+                DrawPlayerHighlight(clampedPosition, radius);
+            DrawStyledLabel(FormatPlayerLabel(player), clampedPosition,
+                radius, pill: true, highlighted: highlighted);
         }
 
         /// <summary>
-        /// Point direction and placement are separate: the floor glyph points up
-        /// or down the screen while sitting beside the blip, whereas the
-        /// off-screen arrow points outward from the edge dot it is centred on.
+        /// The health tint (or a security mark's red pulse) fills only the inner core of
+        /// the yellow body. Built once per core radius; the mark pulse scales the transform.
         /// </summary>
-        private static void AddPlayerGlyph(
-            Vector3 position,
-            Vector3 pointDirection,
-            Vector3 offset,
-            ref PlayerMarkerCounts counts)
+        private static void DrawPlayerCore(PlayerControllerB player, Vector3 position, float bodyRadius, bool otherFloor)
         {
-            RadarMesh glyph = EnsureRadarMesh(
-                _playerGlyphs,
-                counts.Glyphs++,
-                "PlayerGlyph",
-                EnsureTriangleMesh(),
-                _playerGlyphMaterial);
+            bool marked = Y4NGZCompany.Facility.Security.SecurityMarkService.IsMarked(player);
+            if (!RadarMarkerStyle.HasPlayerCore(otherFloor, marked))
+                return;
+            float coreRadius = RadarMarkerStyle.ResolvePlayerCoreRadius(bodyRadius, 1f);
+            float pulse = marked ? Y4NGZCompany.Facility.Security.SecurityMarkService.RadarPulse(Time.unscaledTime) : 1f;
+            Quaternion rotation = Quaternion.LookRotation(ResolveRadarScreenUp(), Vector3.up);
+            Vector3 scale = Vector3.one * (_metresPerPixel * pulse);
+            RadarMesh edge = EnsureStyledRadarMesh(_playerCoreOutlines, _coreCount, "PlayerCoreOutline",
+                RadarMarkerKind.Player, coreRadius, true, _styleCoreOutlineMaterial);
+            edge.Transform.position = position;
+            edge.Transform.rotation = rotation;
+            edge.Transform.localScale = scale;
+            RadarMesh core = EnsureStyledRadarMesh(_playerCores, _coreCount++, "PlayerCore",
+                RadarMarkerKind.Player, coreRadius, false,
+                ResolveCoreMaterial(RadarMarkerStyle.ResolvePlayerCoreColor(player.health, marked)));
+            core.Transform.position = position;
+            core.Transform.rotation = rotation;
+            core.Transform.localScale = scale;
+        }
+
+        private static Material ResolveCoreMaterial(RadarColor color)
+        {
+            if (IsSameRgb(color, RadarMarkerStyle.Healthy)) return _styleHealthyMaterial;
+            return IsSameRgb(color, RadarMarkerStyle.Hurt) ? _styleHurtMaterial : _styleCriticalMaterial;
+        }
+
+        private static bool IsSameRgb(RadarColor a, RadarColor b)
+        {
+            return a.R == b.R && a.G == b.G && a.B == b.B;
+        }
+
+        private static void DrawPlayerHighlight(Vector3 position, float radius)
+        {
+            RadarMesh ring = EnsureRadarMesh(_highlightRings, _highlightCount++, "HighlightedPlayer",
+                EnsureRingMesh(), _styleHighlightMaterial);
+            ring.Transform.position = position;
+            ring.Transform.rotation = Quaternion.identity;
+            ring.Transform.localScale = Vector3.one * (radius + 3f) * _metresPerPixel;
+        }
+
+        private static void AddPlayerGlyph(Vector3 position, Vector3 pointDirection,
+            Vector3 offset, ref PlayerMarkerCounts counts)
+        {
+            RadarMesh glyph = EnsureRadarMesh(_playerGlyphs, counts.Glyphs++, "PlayerGlyph",
+                _floorChevronMesh, _playerGlyphMaterial);
             glyph.Transform.position = position + offset;
             glyph.Transform.rotation = pointDirection.sqrMagnitude > 1e-6f
                 ? Quaternion.LookRotation(pointDirection.normalized, Vector3.up)
                 : Quaternion.identity;
-            glyph.Transform.localScale = Vector3.one * PLAYER_MARKER_RADIUS_M * _markerScreenScale * PLAYER_GLYPH_SCALE;
-        }
-
-        private static void AddPlayerLabel(PlayerControllerB player, Vector3 markerPosition, ref PlayerMarkerCounts counts)
-        {
-            RadarLabel label = EnsureLabel(_playerLabels, counts.Labels++, "PlayerLabel", PLAYER_LABEL_HEIGHT_M, PlayerLabelColor);
-            if (label == null || label.Transform == null || label.Text == null)
-                return;
-
-            string text = FormatPlayerLabel(player);
-            if (label.Text.text != text)
-                label.Text.text = text;
-
-            label.Transform.position =
-                markerPosition +
-                ResolveRadarScreenUp() * (PLAYER_LABEL_OFFSET_M * _markerScreenScale) +
-                Vector3.up * 0.10f;
-            label.Transform.rotation = ResolveRadarTextRotation();
-            label.Transform.localScale = Vector3.one * _markerScreenScale;
-        }
-
-        /// <summary>
-        /// Three discrete tiers rather than a continuous ramp. The backing disc
-        /// carries the silhouette, so the fill only has to answer "fine / hurt /
-        /// about to go down" at a glance, and fixed materials avoid a per-player
-        /// MaterialPropertyBlock against a shader this file picks by fallback.
-        /// </summary>
-        private static Material ResolvePlayerHealthMaterial(PlayerControllerB player)
-        {
-            float health = player != null ? Mathf.Clamp(player.health, 0f, 100f) : 100f;
-            if (health >= PLAYER_HEALTH_HEALTHY_MIN)
-                return _playerHealthyMaterial;
-            if (health >= PLAYER_HEALTH_HURT_MIN)
-                return _playerHurtMaterial;
-            return _playerCriticalMaterial;
+            glyph.Transform.localScale = Vector3.one *
+                MarkerRadius(RadarMarkerKind.PlayerOtherFloor) * _metresPerPixel;
         }
 
         private static string FormatPlayerLabel(PlayerControllerB player)
         {
-            // Same fallback CctvTargetCache uses for its player targets.
-            string name = player != null && !string.IsNullOrWhiteSpace(player.playerUsername)
-                ? player.playerUsername.Trim()
-                : "PLAYER";
-            return name.Length > PLAYER_LABEL_MAX_CHARS
-                ? name.Substring(0, PLAYER_LABEL_MAX_CHARS)
-                : name;
+            return ShortMarkerLabel(player != null ? player.playerUsername : "PLAYER");
+        }
+
+        private static string ShortMarkerLabel(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return string.Empty;
+            if (_shortLabels.TryGetValue(name, out string cached)) return cached;
+            string trimmed = name.Trim();
+            cached = trimmed.Length > RadarMarkerStyle.LabelMaxChars
+                ? trimmed.Substring(0, RadarMarkerStyle.LabelMaxChars) : trimmed;
+            _shortLabels.Add(name, cached);
+            return cached;
+        }
+
+        private static void UpdateEntranceAndShipMarkers(bool interior)
+        {
+            if (!interior)
+            {
+                Transform ship = StartOfRound.Instance != null
+                    ? StartOfRound.Instance.elevatorTransform : null;
+                if (ship != null)
+                    DrawStyledMarker(RadarMarkerKind.Ship, ProjectMarkerPosition(ship.position),
+                        ResolveRadarScreenUp(), out _);
+                return;
+            }
+            if (!CctvTargetRegistry.IsSeeded)
+                CctvTargetRegistry.SeedExisting();
+            CctvTargetRegistry.Entrances.Prune();
+            for (int i = 0; i < CctvTargetRegistry.Entrances.Count; i++)
+            {
+                EntranceTeleport entrance = CctvTargetRegistry.Entrances[i];
+                if (entrance == null || !entrance.gameObject.activeInHierarchy || entrance.isEntranceToBuilding)
+                    continue;
+                Vector3 position = entrance.entrancePoint != null
+                    ? entrance.entrancePoint.position : entrance.transform.position;
+                RadarMarkerKind kind = entrance.entranceId == 0
+                    ? RadarMarkerKind.MainEntrance : RadarMarkerKind.FireExit;
+                if (!IsOnShownFloor(kind, position.y)) continue;
+                if (DrawStyledMarker(kind, ProjectMarkerPosition(position), ResolveRadarScreenUp(),
+                    out Vector3 drawn))
+                    DrawStyledLabel(entrance.entranceId == 0 ? "IN" : "FE",
+                        drawn, MarkerRadius(kind));
+            }
         }
 
         /// <summary>
@@ -1291,13 +1215,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
-        /// <summary>
-        /// #542 - monsters used to be a red circle, one shade away from the
-        /// critical-health player fill, which is the single most expensive
-        /// confusion this map can cause. They now own the X: no other class uses
-        /// it, and it survives being read at a glance in a crowded corridor.
-        /// </summary>
-        private static void UpdateEnemyMarkers(CCTVCamera active, Vector3 target, ref int count)
+        private static void UpdateEnemyMarkers(bool interior)
         {
             RoundManager round = RoundManager.Instance;
             if (round == null || round.SpawnedEnemies == null)
@@ -1309,123 +1227,104 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (enemy == null || enemy.isEnemyDead || enemy.isInsidePlayerShip)
                     continue;
 
-                if (enemy.isOutside || !IsOnActiveInteriorFloor(enemy.transform.position, target))
+                if (enemy.isOutside == interior ||
+                    !IsOnShownFloor(RadarMarkerKind.Enemy, enemy.transform.position.y))
                     continue;
 
-                RadarMesh marker = EnsureRadarMesh(
-                    _enemyMarkers,
-                    count++,
-                    "EnemyMarker",
-                    EnsureXMesh(),
-                    _enemyMarkerMaterial);
-                marker.Transform.position = ProjectMarkerPosition(enemy.transform.position);
-                marker.Transform.rotation = Quaternion.identity;
-                marker.Transform.localScale = Vector3.one * ENEMY_MARKER_RADIUS_M * _markerScreenScale;
+                DrawStyledMarker(RadarMarkerKind.Enemy, ProjectMarkerPosition(enemy.transform.position),
+                    ResolveRadarScreenUp(), out _,
+                    radiusMultiplier: RadarMarkerStyle.ResolveEnemyPulse(Time.unscaledTime));
             }
         }
 
-        private static void UpdateObjectiveMarkers(CCTVCamera active, Vector3 target, ref int count)
+        private static void UpdateObjectiveMarkers()
         {
-            if (active == null)
-                return;
-
+            long scanStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             IReadOnlyList<ContractObjectiveProvider.MarkerSnapshot> markers = ContractObjectiveProvider.GetMarkers();
+            RecordTickStep("Radar.Scan.Objectives", scanStartedAt);
             if (markers == null || markers.Count == 0)
                 return;
 
             for (int i = 0; i < markers.Count; i++)
             {
                 ContractObjectiveProvider.MarkerSnapshot objective = markers[i];
-                if (!ShouldShowObjectiveOnRadar(objective) || !IsOnActiveInteriorFloor(objective.Position, target))
+                if (!ShouldShowObjectiveOnRadar(objective) ||
+                    !IsOnShownFloor(RadarMarkerKind.Objective, objective.Position.y))
                     continue;
 
-                RadarMesh marker = EnsureRadarMesh(
-                    _objectiveMarkers,
-                    count++,
-                    "ObjectiveMarker",
-                    EnsureDiamondMesh(),
-                    _objectiveMarkerMaterial);
-                marker.Transform.position = ProjectMarkerPosition(objective.Position);
-                marker.Transform.rotation = Quaternion.identity;
-                // The Radius term is what makes a large objective room read as
-                // large, so it stays; both it and the floor under it are re-based
-                // on the new objective size.
-                float radius = Mathf.Max(
-                    OBJECTIVE_MARKER_RADIUS_M,
-                    objective.Radius * OBJECTIVE_RADIUS_TERM_SCALE);
-                marker.Transform.localScale = Vector3.one * radius * _markerScreenScale;
+                RadarMarkerKind kind = RadarMarkerKind.Objective;
+                if (DrawStyledMarker(kind, ProjectMarkerPosition(objective.Position),
+                    ResolveRadarScreenUp(), out Vector3 position,
+                    objective.ColorKind == 1 ? _styleDangerMaterial : null))
+                    DrawStyledLabel(ShortMarkerLabel(objective.Label), position, MarkerRadius(kind));
             }
         }
 
-        private static void UpdateFacilityMarkers(Vector3 target, ref int markerCount, ref int labelCount)
+        private static void UpdateFacilityMarkers()
         {
+            long scanStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             IReadOnlyList<FacilityRadarMarkerProvider.MarkerSnapshot> fixtures = FacilityRadarMarkerProvider.GetMarkers();
+            RecordTickStep("Radar.Scan.Facility", scanStartedAt);
             for (int i = 0; i < fixtures.Count; i++)
             {
                 FacilityRadarMarkerProvider.MarkerSnapshot fixture = fixtures[i];
-                if (fixture.Target == null || !IsOnActiveInteriorFloor(fixture.Position, target))
+                if (fixture.Target == null)
                     continue;
 
-                bool isMainframe = fixture.Kind == FacilityRadarMarkerProvider.MarkerKind.Mainframe;
-                Mesh mesh = isMainframe ? EnsureMainframeMesh() : EnsureStashMesh();
-                Material material = isMainframe ? _mainframeMarkerMaterial : _stashMarkerMaterial;
-                Color color = isMainframe ? MainframeMarkerColor : StashMarkerColor;
-                string shortLabel = isMainframe ? "MF" : "ST";
-
-                RadarMesh marker = EnsureRadarMesh(
-                    _facilityMarkers,
-                    markerCount++,
-                    "FacilityMarker",
-                    mesh,
-                    material);
-                Vector3 markerPosition = ProjectMarkerPosition(fixture.Position);
-                marker.Transform.position = markerPosition;
-                marker.Transform.rotation = Quaternion.identity;
-                marker.Transform.localScale = Vector3.one * FACILITY_MARKER_RADIUS_M * _markerScreenScale;
-
-                RadarLabel label = EnsureLabel(
-                    _facilityLabels,
-                    labelCount++,
-                    "FacilityLabel",
-                    FACILITY_LABEL_HEIGHT_M,
-                    color);
-                if (label?.Text != null)
-                {
-                    label.Text.text = shortLabel;
-                    label.Text.color = color;
-                    label.Text.fontSize = FACILITY_LABEL_HEIGHT_M;
-                }
-                if (label?.Transform != null)
-                {
-                    float offset = FACILITY_LABEL_OFFSET_M * _markerScreenScale;
-                    label.Transform.position = markerPosition + new Vector3(offset, 0.08f, offset * 0.58f);
-                    label.Transform.rotation = ResolveRadarTextRotation();
-                    label.Transform.localScale = Vector3.one * _markerScreenScale;
-                }
+                RadarMarkerKind kind = fixture.Kind == FacilityRadarMarkerProvider.MarkerKind.Mainframe
+                    ? RadarMarkerKind.Mainframe
+                    : fixture.Kind == FacilityRadarMarkerProvider.MarkerKind.DroneBay
+                        ? RadarMarkerKind.DroneBay : RadarMarkerKind.Stash;
+                if (!IsOnShownFloor(kind, fixture.Position.y))
+                    continue;
+                if (DrawStyledMarker(kind, ProjectStaticMarkerPosition(fixture.Target),
+                    ResolveRadarScreenUp(), out Vector3 position))
+                    DrawStyledLabel(
+                        kind == RadarMarkerKind.Mainframe ? "MF" : kind == RadarMarkerKind.DroneBay ? "BAY" : "ST",
+                        position, MarkerRadius(kind));
             }
         }
 
         /// <summary>
-        /// #542 - loose scrap was the one thing the outline channel showed in the
-        /// camera feed but the map never did. Behind its own config bool because a
-        /// heavily looted interior is the case where blips become noise.
+        /// Loose scrap blips. Behind their own config bool because a heavily looted
+        /// interior is the case where blips become noise.
+        ///
+        /// Reads <see cref="CctvTargetRegistry.Items"/>, which the item and network
+        /// lifecycle patches keep current on every peer, live on every tick, so an item that
+        /// spawns or despawns shows on the next tick. The registry is hydrated by one scan
+        /// here only if the bootstrap seed has somehow not run.
         /// </summary>
-        private static void UpdateItemMarkers(CCTVCamera active, Vector3 target, ref int count)
+        private static void UpdateItemMarkers()
         {
-            if (active == null || !ShowItemBlips)
+            if (!ShowItemBlips)
                 return;
 
-            RefreshItemScan();
-            for (int i = 0; i < _itemScanBuffer.Count; i++)
+            long scanStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!CctvTargetRegistry.IsSeeded)
+                CctvTargetRegistry.SeedExisting();
+            CctvTargetRegistry.RegistrySet<GrabbableObject> items = CctvTargetRegistry.Items;
+            items.Prune();
+            RecordTickStep("Radar.Scan.Items", scanStartedAt);
+
+            for (int i = 0; i < items.Count; i++)
             {
-                GrabbableObject item = _itemScanBuffer[i];
-                if (item == null || item.itemProperties == null)
+                GrabbableObject item = items[i];
+                // The scrap filter matches MainframeActionEffects.IsFacilityScrap.
+                if (item == null || item.itemProperties == null || !item.itemProperties.isScrap)
+                    continue;
+                if (item.isInShipRoom || item.isInElevator || !item.isInFactory)
                     continue;
                 // Carried scrap sits under its carrier's blip, so it would only
                 // ever be a smudge on the player marker.
                 if (item.isHeld || item.isPocketed || item.isHeldByEnemy)
                     continue;
-                if (!IsOnActiveInteriorFloor(item.transform.position, target))
+                // The registry also holds inactive objects; only active ones are drawn.
+                if (!item.gameObject.activeInHierarchy)
+                    continue;
+                // The CCTV loose-scrap dot follows the vanilla radar icon's visibility.
+                if (RadarOverlay.RadarIconHidden(item))
+                    continue;
+                if (!IsOnShownFloor(RadarMarkerKind.Scrap, item.transform.position.y))
                     continue;
                 // Items take the same view test as players but none of the edge
                 // treatment: forty arrows crowding the border would be noise, not
@@ -1434,40 +1333,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!IsWithinRadarView(item.transform.position, out _, out _))
                     continue;
 
-                RadarMesh marker = EnsureRadarMesh(
-                    _itemMarkers,
-                    count++,
-                    "ItemMarker",
-                    EnsureSquareMesh(),
-                    _itemMarkerMaterial);
-                marker.Transform.position = ProjectMarkerPosition(item.transform.position);
-                marker.Transform.rotation = Quaternion.identity;
-                marker.Transform.localScale = Vector3.one * ITEM_MARKER_RADIUS_M * _markerScreenScale;
-            }
-        }
-
-        /// <summary>
-        /// The scene sweep is the only allocating call on the marker path, so it
-        /// runs at 1 Hz into a reused list while positions are still read live at
-        /// the 6 Hz marker rate. The scrap filter matches RadarOverlay.CollectStats.
-        /// </summary>
-        private static void RefreshItemScan()
-        {
-            if (Time.unscaledTime < _nextItemScanAt)
-                return;
-
-            _nextItemScanAt = Time.unscaledTime + ITEM_SCAN_INTERVAL;
-            _itemScanBuffer.Clear();
-
-            GrabbableObject[] objects = UnityEngine.Object.FindObjectsOfType<GrabbableObject>();
-            for (int i = 0; i < objects.Length; i++)
-            {
-                GrabbableObject item = objects[i];
-                if (item == null || item.itemProperties == null) continue;
-                if (!item.itemProperties.isScrap) continue;
-                if (item.isInShipRoom || item.isInElevator) continue;
-                if (!item.isInFactory) continue;
-                _itemScanBuffer.Add(item);
+                DrawStyledMarker(RadarMarkerKind.Scrap, ProjectMarkerPosition(item.transform.position),
+                    ResolveRadarScreenUp(), out _);
             }
         }
 
@@ -1476,13 +1343,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SurveillanceBootstrap.Config.ShowRadarItemBlips.Value;
 
         /// <summary>
-        /// #542 - this used to run the incoming label through a hardcoded
-        /// whitelist, which silently dropped every marker whose wording was not
-        /// in it: BREAKER, AUDIT LEVER, PAYLOAD and INCINERATOR all reached the
-        /// radar and were thrown away. MoonContractState.GetCctvObjectiveMarkers
-        /// is the component that decides what is radar-worthy — it only emits a
-        /// marker for a live, unfinished objective — so the only gate left here
-        /// is the completion flag. Do not reintroduce a label filter; a new
+        /// MoonContractState.GetCctvObjectiveMarkers is the component that decides what is
+        /// radar-worthy — it only emits a marker for a live, unfinished objective — so the only
+        /// gate here is the completion flag. Do not add a label filter; a new
         /// contract must not have to be added to a list in this file to appear.
         /// </summary>
         private static bool ShouldShowObjectiveOnRadar(ContractObjectiveProvider.MarkerSnapshot objective)
@@ -1490,9 +1353,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return !objective.IsComplete;
         }
 
-        private static bool IsOnActiveInteriorFloor(Vector3 position, Vector3 target)
+        // The shared floor rule against this tick's selected tab: hidden, other floor
+        // (teammates only) or shown. Nothing is filtered without a published floor set.
+        private static RadarFloorClass ResolveFloorClass(RadarMarkerKind kind, float worldY)
         {
-            return Mathf.Abs(position.y - target.y) <= MARKER_FLOOR_WINDOW_M;
+            return _floorFiltering
+                ? RadarFloorTabs.Classify(kind, RadarFloorTabs.ResolveRankForWorldY(worldY), _selectedFloorRank)
+                : RadarFloorClass.Same;
+        }
+
+        private static bool IsOnShownFloor(RadarMarkerKind kind, float worldY)
+        {
+            return ResolveFloorClass(kind, worldY) != RadarFloorClass.Hidden;
         }
 
         private static Vector3 ProjectMarkerPosition(Vector3 position)
@@ -1500,6 +1372,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (TryProjectToFloor(position, out Vector3 floor))
                 return floor + Vector3.up * MARKER_FLOOR_OFFSET_M;
             return position + Vector3.up * MARKER_FLOOR_OFFSET_M;
+        }
+
+        /// <summary>
+        /// <see cref="ProjectMarkerPosition"/> for a marker whose source is fixed for
+        /// the round (a camera, a facility fixture): the floor ray is cast once and its height
+        /// reused until the source moves past <see cref="STATIC_PLACEMENT_TOLERANCE_M"/>. Players,
+        /// enemies, objectives and items move, so they keep casting every tick.
+        /// </summary>
+        private static Vector3 ProjectStaticMarkerPosition(Transform source)
+        {
+            Vector3 position = source.position;
+            int id = source.GetInstanceID();
+            if (!_staticPlacements.TryGetValue(id, out StaticPlacement placement) ||
+                (placement.Source - position).sqrMagnitude > STATIC_PLACEMENT_TOLERANCE_M * STATIC_PLACEMENT_TOLERANCE_M)
+            {
+                placement.Source = position;
+                placement.HasFloor = TryProjectToFloor(position, out Vector3 floor);
+                placement.FloorY = floor.y;
+                _staticPlacements[id] = placement;
+            }
+
+            if (placement.HasFloor)
+                position.y = placement.FloorY;
+            return position + Vector3.up * MARKER_FLOOR_OFFSET_M;
+        }
+
+        /// <summary>Records the time since <paramref name="startedAt"/> as a nested
+        /// LateUpdate step and returns the end timestamp, so consecutive steps chain.</summary>
+        private static long RecordTickStep(string step, long startedAt)
+        {
+            long endedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            SurveillanceBootstrap.RecordLateUpdateNestedStep(step, endedAt - startedAt);
+            return endedAt;
         }
 
         private static Vector3 FlattenForward(Vector3 forward)
@@ -1510,117 +1415,230 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return forward.normalized;
         }
 
-        private static string ResolveActiveFloorLabel(CCTVCamera active)
-        {
-            if (active == null)
-                return "STANDBY";
+        private static Color StyleColor(RadarColor color)
+        { return new Color32(color.R, color.G, color.B, color.A); }
 
-            List<float> floorYs = _floorYScratch;
-            floorYs.Clear();
-            if (_cameras != null)
+        private static float MarkerRadius(RadarMarkerKind kind)
+        {
+            return RadarMarkerStyle.ResolveRadiusPixels(kind, _texture.width, _texture.height, _blipScale);
+        }
+
+        /// <summary>
+        /// The radar's marker projection before any layout displacement: <paramref name="world"/>
+        /// in pixels (y up) of the live radar texture. False while the live texture is not up.
+        /// A point outside the view lands outside [0, width) x [0, height).
+        /// </summary>
+        internal static bool TryProjectToTexture(Vector3 world, out Vector2 pixels)
+        {
+            pixels = Vector2.zero;
+            if (!HasLiveTexture) return false;
+            Vector3 viewport = _mapCamera.WorldToViewportPoint(world);
+            pixels = new Vector2(viewport.x * _texture.width, viewport.y * _texture.height);
+            return true;
+        }
+
+        // A required marker (a teammate) that the layout cannot fit stays at its own point
+        // instead of being dropped, so crew glyphs and name pills never disappear in a crowd.
+        private static bool PlaceStyledMarker(Vector3 position, float radiusPixels, bool required, out Vector3 placed)
+        {
+            placed = position;
+            if (_mapCamera == null) return true;
+            Vector3 viewport = _mapCamera.WorldToViewportPoint(position);
+            if (viewport.z <= 0f || viewport.x < 0f || viewport.x > 1f || viewport.y < 0f || viewport.y > 1f)
+                return true;
+            float x = viewport.x * _texture.width, y = viewport.y * _texture.height;
+            if (!_markerLayout.Place(x, y, radiusPixels, _texture.width, _texture.height,
+                out float px, out float py))
+                return required;
+            placed = position + ResolveRadarScreenRight() * ((px - x) * _metresPerPixel)
+                + ResolveRadarScreenUp() * ((py - y) * _metresPerPixel);
+            return true;
+        }
+
+        private static bool DrawStyledMarker(RadarMarkerKind kind, Vector3 position, Vector3 forward,
+            out Vector3 placed, Material overrideMaterial = null, float radiusMultiplier = 1f, bool required = false)
+        {
+            float radiusPixels = MarkerRadius(kind) * radiusMultiplier;
+            if (!PlaceStyledMarker(position, radiusPixels, required, out placed))
+                return false;
+            Quaternion rotation = Quaternion.LookRotation(
+                forward.sqrMagnitude > 1e-6f ? forward : ResolveRadarScreenUp(), Vector3.up);
+            RadarMesh outline = EnsureStyledRadarMesh(_styledOutlines, _styledCount, "StyledOutline",
+                kind, radiusPixels, true, _styleOutlineMaterial);
+            outline.Transform.position = placed;
+            outline.Transform.rotation = rotation;
+            outline.Transform.localScale = Vector3.one * _metresPerPixel;
+            Material material = overrideMaterial != null ? overrideMaterial : _styleMaterials[(int)kind];
+            RadarMesh glyph = EnsureStyledRadarMesh(_styledMarkers, _styledCount++, "StyledGlyph",
+                kind, radiusPixels, false, material);
+            glyph.Transform.position = placed;
+            glyph.Transform.rotation = rotation;
+            glyph.Transform.localScale = Vector3.one * _metresPerPixel;
+            return true;
+        }
+
+        private static void DrawStyledLabel(string text, Vector3 position, float radiusPixels,
+            bool pill = false, bool highlighted = false)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            RadarLabel label = EnsureLabel(_styledLabels, _styledLabelCount++, "StyledLabel",
+                PLAYER_LABEL_HEIGHT_M, StyleColor(RadarMarkerStyle.LabelText));
+            if (label?.Text == null) return;
+            if (label.Text.text != text) label.Text.text = text;
+            label.Transform.position = position + ResolveRadarScreenUp() *
+                (RadarMarkerStyle.LabelOffsetPixels(radiusPixels, highlighted) * _metresPerPixel) + Vector3.up * 0.10f;
+            label.Transform.rotation = ResolveRadarTextRotation();
+            label.Transform.localScale = Vector3.one * (9f * _metresPerPixel / PLAYER_LABEL_HEIGHT_M);
+            if (!pill) return;
+            RadarMesh backing = EnsureRadarMesh(_labelPills, _pillCount++, "NamePill",
+                _roundedPillMesh, _stylePillMaterial);
+            // Pill mesh spans [-1, 1] per axis; its visible height is 13 px.
+            backing.Transform.position = label.Transform.position - Vector3.up * 0.015f;
+            backing.Transform.rotation = label.Transform.rotation;
+            backing.Transform.localScale = new Vector3(
+                (Mathf.Max(10f, text.Length * 6f) + 2f * RadarMarkerStyle.PillPaddingPixels) * _metresPerPixel * 0.5f,
+                13f * _metresPerPixel * 0.5f, 1f);
+        }
+
+        private static RadarMesh EnsureStyledRadarMesh(List<RadarMesh> pool, int index, string name,
+            RadarMarkerKind kind, float radiusPixels, bool outline, Material material)
+        {
+            RadarMesh marker = EnsureRadarMesh(pool, index, name, null, material);
+            if (marker.StyleMesh == null)
             {
-                for (int i = 0; i < _cameras.Count; i++)
+                marker.StyleMesh = new Mesh { name = "LethalCCTV_Style_" + name + "_" + index };
+                marker.StyleMesh.MarkDynamic();
+                marker.StyleVertices = new List<Vector3>(256);
+                marker.StyleTriangles = new List<int>(768);
+            }
+            if (marker.StyleKind != kind || marker.StyleRadius != radiusPixels)
+            {
+                BuildStyleMesh(marker.StyleVertices, marker.StyleTriangles, kind, radiusPixels, outline);
+                marker.StyleMesh.Clear();
+                marker.StyleMesh.SetVertices(marker.StyleVertices);
+                marker.StyleMesh.SetTriangles(marker.StyleTriangles, 0);
+                marker.StyleMesh.RecalculateBounds();
+                marker.StyleKind = kind;
+                marker.StyleRadius = radiusPixels;
+            }
+            if (marker.Filter.sharedMesh != marker.StyleMesh)
+                marker.Filter.sharedMesh = marker.StyleMesh;
+            return marker;
+        }
+
+        private static void BuildStyleMesh(List<Vector3> vertices, List<int> triangles,
+            RadarMarkerKind kind, float radiusPixels, bool outline)
+        {
+            vertices.Clear();
+            triangles.Clear();
+            RadarContour[] contours = RadarMarkerStyle.GetContours(kind);
+            for (int c = 0; c < contours.Length; c++)
+            {
+                RadarContour contour = contours[c];
+                RadarPoint[] points = contour.Points;
+                if (contour.Mode == RadarContourMode.Fill)
                 {
-                    CCTVCamera camera = _cameras[i];
-                    if (camera == null)
-                        continue;
-
-                    AddFloorGroupY(floorYs, ResolveCameraFloorY(camera));
+                    int start = vertices.Count;
+                    for (int i = 0; i < points.Length; i++)
+                        vertices.Add(new Vector3(points[i].X * radiusPixels, 0f, points[i].Y * radiusPixels));
+                    for (int i = 1; i < points.Length - 1; i++)
+                        AddStyleTriangle(triangles, start, start + i, start + i + 1);
+                    if (!outline) continue;
                 }
-            }
 
-            float activeY = ResolveCameraFloorY(active);
-            AddFloorGroupY(floorYs, activeY);
-            floorYs.Sort();
-
-            int activeIndex = FindFloorGroupIndex(floorYs, activeY);
-            int entranceIndex = ResolveMainEntranceFloorGroupIndex(floorYs);
-            int floorRank = Mathf.Max(0, activeIndex) - Mathf.Max(0, entranceIndex);
-            return FormatFloorLabel(floorRank);
-        }
-
-        private static float ResolveCameraFloorY(CCTVCamera camera)
-        {
-            if (camera == null)
-                return 0f;
-
-            Tile tile = camera.OwningTile;
-            if (tile != null && tile.Placement != null)
-            {
-                Bounds local = DungeonCameraSpawner.ComputeWorldAabbLocal(tile);
-                if (local.size.sqrMagnitude < 1e-6f)
-                    local = tile.Placement.LocalBounds;
-                if (local.size.sqrMagnitude >= 1e-6f)
+                float halfWidth = contour.Mode == RadarContourMode.Fill
+                    ? RadarMarkerStyle.OutlinePixels
+                    : RadarMarkerStyle.StrokePixels * 0.5f +
+                        (outline ? RadarMarkerStyle.OutlinePixels : 0f);
+                // Both under-stroke and filled outlines are pixel-distance offsets
+                // from the contour, not a radial scale of a six-pixel template.
+                int segments = contour.Closed ? points.Length : points.Length - 1;
+                for (int i = 0; i < segments; i++)
                 {
-                    Vector3 floorPoint = new Vector3(local.center.x, local.min.y, local.center.z);
-                    return (tile.Placement.Position + tile.Placement.Rotation * floorPoint).y;
+                    RadarPoint a = points[i], b = points[(i + 1) % points.Length];
+                    float dx = b.X - a.X, dy = b.Y - a.Y;
+                    float length = Mathf.Sqrt(dx * dx + dy * dy);
+                    if (length < 1e-5f) continue;
+                    float nx = -dy / length * halfWidth, ny = dx / length * halfWidth;
+                    int start = vertices.Count;
+                    vertices.Add(new Vector3(a.X * radiusPixels + nx, 0f, a.Y * radiusPixels + ny));
+                    vertices.Add(new Vector3(a.X * radiusPixels - nx, 0f, a.Y * radiusPixels - ny));
+                    vertices.Add(new Vector3(b.X * radiusPixels - nx, 0f, b.Y * radiusPixels - ny));
+                    vertices.Add(new Vector3(b.X * radiusPixels + nx, 0f, b.Y * radiusPixels + ny));
+                    AddStyleTriangle(triangles, start, start + 1, start + 2);
+                    AddStyleTriangle(triangles, start, start + 2, start + 3);
                 }
-                return tile.Placement.Position.y;
+                // Round joins close the gaps between segment quads without
+                // letting their width grow with the marker's radius or pulse.
+                for (int i = 0; i < points.Length; i++)
+                    AddStyleDisc(vertices, triangles, points[i], radiusPixels, halfWidth);
             }
-
-            return camera.transform.position.y;
         }
 
-        private static void AddFloorGroupY(List<float> floorYs, float y)
+        private static void AddStyleDisc(List<Vector3> vertices, List<int> triangles,
+            RadarPoint point, float radiusPixels, float halfWidth)
         {
-            if (floorYs == null)
-                return;
-
-            int existing = FindFloorGroupIndex(floorYs, y);
-            if (existing >= 0)
+            const int segments = 12;
+            int center = vertices.Count;
+            float x = point.X * radiusPixels, y = point.Y * radiusPixels;
+            vertices.Add(new Vector3(x, 0f, y));
+            for (int i = 0; i < segments; i++)
             {
-                floorYs[existing] = (floorYs[existing] + y) * 0.5f;
-                return;
+                float angle = i * Mathf.PI * 2f / segments;
+                vertices.Add(new Vector3(x + Mathf.Cos(angle) * halfWidth, 0f,
+                    y + Mathf.Sin(angle) * halfWidth));
             }
-
-            floorYs.Add(y);
+            for (int i = 0; i < segments; i++)
+                AddStyleTriangle(triangles, center, center + 1 + i, center + 1 + (i + 1) % segments);
         }
 
-        private static int FindFloorGroupIndex(List<float> floorYs, float y)
+        private static void AddStyleTriangle(List<int> triangles, int a, int b, int c)
         {
-            if (floorYs == null)
-                return -1;
+            triangles.Add(a); triangles.Add(b); triangles.Add(c);
+            triangles.Add(a); triangles.Add(c); triangles.Add(b);
+        }
 
-            for (int i = 0; i < floorYs.Count; i++)
+        private static Mesh BuildFloorChevronMesh()
+        {
+            RadarPoint[] points = RadarMarkerStyle.FloorChevron;
+            const float halfWidth = 0.12f;
+            var vertices = new Vector3[8];
+            var triangles = new int[24];
+            for (int i = 0; i < 2; i++)
             {
-                if (Mathf.Abs(floorYs[i] - y) <= FLOOR_GROUP_TOLERANCE_M)
-                    return i;
+                float dx = points[i + 1].X - points[i].X;
+                float dy = points[i + 1].Y - points[i].Y;
+                float length = Mathf.Sqrt(dx * dx + dy * dy);
+                float nx = -dy / length * halfWidth, ny = dx / length * halfWidth;
+                int j = i * 4, t = i * 12;
+                vertices[j] = new Vector3(points[i].X + nx, 0f, points[i].Y + ny);
+                vertices[j + 1] = new Vector3(points[i].X - nx, 0f, points[i].Y - ny);
+                vertices[j + 2] = new Vector3(points[i + 1].X - nx, 0f, points[i + 1].Y - ny);
+                vertices[j + 3] = new Vector3(points[i + 1].X + nx, 0f, points[i + 1].Y + ny);
+                triangles[t] = j; triangles[t + 1] = j + 1; triangles[t + 2] = j + 2;
+                triangles[t + 3] = j; triangles[t + 4] = j + 2; triangles[t + 5] = j + 3;
+                triangles[t + 6] = j; triangles[t + 7] = j + 2; triangles[t + 8] = j + 1;
+                triangles[t + 9] = j; triangles[t + 10] = j + 3; triangles[t + 11] = j + 2;
             }
-
-            return -1;
+            return CreateFlatMesh("LethalCCTV_RadarFloorChevron", vertices, triangles);
         }
 
-        private static int ResolveMainEntranceFloorGroupIndex(List<float> floorYs)
+        private static Mesh BuildPillMesh()
         {
-            if (floorYs == null || floorYs.Count == 0)
-                return 0;
-            EntranceTeleport entrance = CctvTargetRegistry.FindInteriorMainEntrance();
-            if (entrance == null)
-                return 0;
-            float entranceY = (entrance.entrancePoint != null ? entrance.entrancePoint : entrance.transform).position.y;
-
-            int best = 0;
-            float bestDiff = Mathf.Abs(floorYs[0] - entranceY);
-            for (int i = 1; i < floorYs.Count; i++)
+            // Four rounded corners; mesh lives in TMP's local XY plane.
+            var vertices = new Vector3[17];
+            var triangles = new int[96];
+            for (int i = 0; i < 16; i++)
             {
-                float diff = Mathf.Abs(floorYs[i] - entranceY);
-                if (diff >= bestDiff)
-                    continue;
-
-                best = i;
-                bestDiff = diff;
+                float angle = i * Mathf.PI / 8f;
+                float x = Mathf.Cos(angle), y = Mathf.Sin(angle);
+                vertices[i + 1] = new Vector3(Mathf.Sign(x) * 0.62f + x * 0.38f,
+                    Mathf.Sign(y) * 0.62f + y * 0.38f, 0f);
+                int t = i * 6, next = (i + 1) % 16 + 1;
+                triangles[t] = 0; triangles[t + 1] = i + 1; triangles[t + 2] = next;
+                triangles[t + 3] = 0; triangles[t + 4] = next; triangles[t + 5] = i + 1;
             }
-
-            return best;
-        }
-
-        private static string FormatFloorLabel(int floorRank)
-        {
-            if (floorRank == 0)
-                return "FLOOR 1";
-            if (floorRank > 0)
-                return "FLOOR " + (floorRank + 1).ToString();
-            return "BASEMENT " + (-floorRank).ToString();
+            return CreateFlatMesh("LethalCCTV_RadarNamePill", vertices, triangles);
         }
 
         private static RadarMesh EnsureRadarMesh(
@@ -1636,12 +1654,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RadarMesh marker = pool[index];
             if (marker == null || marker.GameObject == null)
             {
+                if (marker != null && marker.StyleMesh != null)
+                    UnityEngine.Object.Destroy(marker.StyleMesh);
                 marker = CreateRadarMesh(name + "_" + index.ToString("D2"));
                 pool[index] = marker;
             }
 
             marker.GameObject.SetActive(true);
-            marker.Filter.sharedMesh = mesh;
+            if (mesh != null && marker.Filter.sharedMesh != mesh)
+                marker.Filter.sharedMesh = mesh;
             marker.Renderer.sharedMaterial = material;
             return marker;
         }
@@ -1662,10 +1683,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return new RadarMesh(go, filter, renderer);
         }
 
-        private static RadarLabel EnsureCameraLabel(int index)
-        {
-            return EnsureLabel(_cameraLabels, index, "CameraLabel", CAMERA_LABEL_HEIGHT_M, CameraLabelColor);
-        }
 
         private static RadarLabel EnsureLabel(
             List<RadarLabel> pool,
@@ -1719,22 +1736,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return new RadarLabel(go, text, renderer);
         }
 
-        private static void UpdateCameraLabel(RadarLabel label, CCTVCamera camera, Vector3 markerPosition, bool isActive)
-        {
-            if (label == null || label.Transform == null || label.Text == null)
-                return;
-
-            string text = FormatCameraShortLabel(camera);
-            if (label.Text.text != text)
-                label.Text.text = text;
-
-            label.Text.color = isActive ? ActiveCameraLabelColor : CameraLabelColor;
-            label.Text.fontSize = isActive ? CAMERA_LABEL_HEIGHT_M * 1.15f : CAMERA_LABEL_HEIGHT_M;
-            float offset = CAMERA_LABEL_OFFSET_M * _markerScreenScale;
-            label.Transform.position = markerPosition + new Vector3(offset, 0.08f, offset * 0.58f);
-            label.Transform.rotation = ResolveRadarTextRotation();
-            label.Transform.localScale = Vector3.one * _markerScreenScale;
-        }
 
         private static Quaternion ResolveRadarTextRotation()
         {
@@ -1751,8 +1752,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             int index = camera.CameraIndex >= 0 ? camera.CameraIndex : IndexOfCamera(camera);
             return index >= 0
-                ? "C" + (index + 1).ToString("00")
+                ? ResolveCameraShortLabel(index)
                 : "CAM";
+        }
+
+        private static string ResolveCameraShortLabel(int index)
+        {
+            if (!_cameraShortLabels.TryGetValue(index, out string label))
+            {
+                label = "C" + (index + 1).ToString("00");
+                _cameraShortLabels[index] = label;
+            }
+            return label;
         }
 
         private static int IndexOfCamera(CCTVCamera camera)
@@ -1791,181 +1802,90 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void HideAllMarkers()
         {
-            DeactivateUnused(_cameraMarkers, 0);
             DeactivateUnused(_cameraCones, 0);
             DeactivateUnused(_cameraHalos, 0);
-            DeactivateUnused(_cameraLabels, 0);
-            DeactivateUnused(_playerBackings, 0);
-            DeactivateUnused(_playerMarkers, 0);
             DeactivateUnused(_playerFacings, 0);
             DeactivateUnused(_playerGlyphs, 0);
-            DeactivateUnused(_playerLabels, 0);
-            DeactivateUnused(_enemyMarkers, 0);
-            DeactivateUnused(_objectiveMarkers, 0);
-            DeactivateUnused(_facilityMarkers, 0);
-            DeactivateUnused(_facilityLabels, 0);
-            DeactivateUnused(_itemMarkers, 0);
+            DeactivateUnused(_playerCores, 0);
+            DeactivateUnused(_playerCoreOutlines, 0);
+            DeactivateUnused(_styledMarkers, 0);
+            DeactivateUnused(_styledOutlines, 0);
+            DeactivateUnused(_styledLabels, 0);
+            DeactivateUnused(_labelPills, 0);
+            DeactivateUnused(_highlightRings, 0);
         }
 
         private static bool EnsureMarkerAssets()
         {
-            _circleMesh = _circleMesh != null ? _circleMesh : CreateCircleMesh();
             _ringMesh = _ringMesh != null ? _ringMesh : CreateRingMesh();
-            _squareMesh = _squareMesh != null ? _squareMesh : CreateSquareMesh();
-            _diamondMesh = _diamondMesh != null ? _diamondMesh : CreateDiamondMesh();
-            _mainframeMesh = _mainframeMesh != null ? _mainframeMesh : CreateMainframeMesh();
-            _stashMesh = _stashMesh != null ? _stashMesh : CreateStashMesh();
-            _triangleMesh = _triangleMesh != null ? _triangleMesh : CreateTriangleMesh();
             _coneMesh = _coneMesh != null ? _coneMesh : CreateConeMesh();
-            _xMesh = _xMesh != null ? _xMesh : CreateXMesh();
-
-            _cameraMarkerMaterial = _cameraMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarCameraMarker",
-                IdleCameraMarkerColor,
-                transparent: true);
-            _activeCameraMarkerMaterial = _activeCameraMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarActiveCameraMarker",
-                ActiveCameraMarkerColor,
-                transparent: true);
-            // Behind the triangle by queue, and dim enough that it frames the
-            // active camera without competing with it for attention.
+            RadarColor active = RadarMarkerStyle.GetColor(RadarMarkerKind.CameraActive);
             _activeCameraHaloMaterial = _activeCameraHaloMaterial ?? CreateRadarMaterial(
                 "LethalCCTV_RadarActiveCameraHalo",
-                new Color(
-                    ActiveCameraMarkerColor.r,
-                    ActiveCameraMarkerColor.g,
-                    ActiveCameraMarkerColor.b,
-                    0.45f),
-                transparent: true,
-                renderQueueOffset: -2);
+                new Color32(active.R, active.G, active.B, 115), true, -2);
             _cameraConeMaterial = _cameraConeMaterial ?? CreateRadarMaterial(
                 "LethalCCTV_RadarCameraCone",
-                new Color(
-                    ActiveCameraMarkerColor.r,
-                    ActiveCameraMarkerColor.g,
-                    ActiveCameraMarkerColor.b,
-                    0.30f),
-                transparent: true);
-            // The player stack shares ZTest Always with everything else here, so
-            // draw order comes from render queue alone: backing, then the facing
-            // wedge, then the health fill over both, then the glyph on top.
-            _playerBackingMaterial = _playerBackingMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarPlayerBacking",
-                new Color(0.02f, 0.04f, 0.06f, 0.94f),
-                transparent: true,
-                renderQueueOffset: -4);
-            _playerHealthyMaterial = _playerHealthyMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarPlayerHealthy",
-                PlayerHealthyMarkerColor,
-                transparent: true,
-                renderQueueOffset: -2);
-            _playerHurtMaterial = _playerHurtMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarPlayerHurt",
-                new Color(1.00f, 0.76f, 0.10f, 0.98f),
-                transparent: true,
-                renderQueueOffset: -2);
-            _playerCriticalMaterial = _playerCriticalMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarPlayerCritical",
-                new Color(1.00f, 0.26f, 0.18f, 0.98f),
-                transparent: true,
-                renderQueueOffset: -2);
+                new Color32(active.R, active.G, active.B, 77), true, -3);
             _playerFacingMaterial = _playerFacingMaterial ?? CreateRadarMaterial(
-                // Under the fill, not over it: the disc keeps a clean health
-                // colour and the wedge reads as a beam leaving it.
-                "LethalCCTV_RadarPlayerFacing",
-                new Color(0.86f, 0.96f, 1.00f, 0.40f),
-                transparent: true,
-                renderQueueOffset: -3);
+                "LethalCCTV_RadarPlayerFacing", StyleColor(RadarMarkerStyle.Facing), true, -3);
+            // Above the crew core (queue +2), so the off-screen edge arrow stays readable on it.
             _playerGlyphMaterial = _playerGlyphMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarPlayerGlyph",
-                new Color(0.92f, 0.98f, 1.00f, 0.96f),
-                transparent: true);
-            _enemyMarkerMaterial = _enemyMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarEnemyMarker",
-                EnemyMarkerColor,
-                transparent: true);
-            // Yellow, not the orange it used to share byte-for-byte with the
-            // active camera and its cone. Orange is now the active camera's
-            // alone.
-            _objectiveMarkerMaterial = _objectiveMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarObjectiveMarker",
-                ObjectiveMarkerColor,
-                transparent: true);
-            _mainframeMarkerMaterial = _mainframeMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarMainframeMarker",
-                MainframeMarkerColor,
-                transparent: true);
-            _stashMarkerMaterial = _stashMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarStashMarker",
-                StashMarkerColor,
-                transparent: true);
-            // Mint: the one hue not already spoken for by cameras (blue), the
-            // active camera (orange), objectives (yellow), players
-            // (green/amber/red) or monsters (red).
-            _itemMarkerMaterial = _itemMarkerMaterial ?? CreateRadarMaterial(
-                "LethalCCTV_RadarItemMarker",
-                ItemMarkerColor,
-                transparent: true);
-
-            return _circleMesh != null
-                && _ringMesh != null
-                && _squareMesh != null
-                && _diamondMesh != null
-                && _mainframeMesh != null
-                && _stashMesh != null
-                && _triangleMesh != null
-                && _coneMesh != null
-                && _xMesh != null
-                && _cameraMarkerMaterial != null
-                && _activeCameraMarkerMaterial != null
-                && _activeCameraHaloMaterial != null
-                && _cameraConeMaterial != null
-                && _playerBackingMaterial != null
-                && _playerHealthyMaterial != null
-                && _playerHurtMaterial != null
-                && _playerCriticalMaterial != null
-                && _playerFacingMaterial != null
-                && _playerGlyphMaterial != null
-                && _enemyMarkerMaterial != null
-                && _objectiveMarkerMaterial != null
-                && _mainframeMarkerMaterial != null
-                && _stashMarkerMaterial != null
-                && _itemMarkerMaterial != null;
+                "LethalCCTV_RadarPlayerGlyph", StyleColor(RadarMarkerStyle.OtherFloor), true, 3);
+            return EnsureStyleAssets() && _coneMesh != null && _ringMesh != null
+                && _cameraConeMaterial != null && _activeCameraHaloMaterial != null
+                && _playerFacingMaterial != null && _playerGlyphMaterial != null;
         }
 
-        private static Mesh EnsureCircleMesh()
+        private static bool EnsureStyleAssets()
         {
-            return _circleMesh ?? (_circleMesh = CreateCircleMesh());
+            for (int i = 0; i < _styleMaterials.Length; i++)
+            {
+                RadarMarkerKind kind = (RadarMarkerKind)i;
+                _styleMaterials[i] = _styleMaterials[i] ?? CreateRadarMaterial(
+                    "LethalCCTV_Styled_" + kind, StyleColor(RadarMarkerStyle.GetColor(kind)), true);
+                if (_styleMaterials[i] == null)
+                    return false;
+            }
+            _styleOutlineMaterial = _styleOutlineMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledOutline", StyleColor(RadarMarkerStyle.Outline), true, -4);
+            _stylePillMaterial = _stylePillMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledNamePill", StyleColor(RadarMarkerStyle.LabelPill), true, -2);
+            _styleHighlightMaterial = _styleHighlightMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledHighlight", StyleColor(RadarMarkerStyle.Highlight), true, 1);
+            // The crew core and its dark edge draw over the yellow body (queue 0).
+            _styleCoreOutlineMaterial = _styleCoreOutlineMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledCoreOutline", StyleColor(RadarMarkerStyle.Outline), true, 1);
+            _styleHealthyMaterial = _styleHealthyMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledHealthy", StyleColor(RadarMarkerStyle.Healthy), true, 2);
+            _styleHurtMaterial = _styleHurtMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledHurt", StyleColor(RadarMarkerStyle.Hurt), true, 2);
+            _styleCriticalMaterial = _styleCriticalMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledCritical", StyleColor(RadarMarkerStyle.Critical), true, 2);
+            _styleDangerMaterial = _styleDangerMaterial ?? CreateRadarMaterial(
+                "LethalCCTV_StyledDanger", StyleColor(RadarMarkerStyle.Danger), true);
+            _roundedPillMesh = _roundedPillMesh != null ? _roundedPillMesh : BuildPillMesh();
+            _floorChevronMesh = _floorChevronMesh != null ? _floorChevronMesh : BuildFloorChevronMesh();
+            if (_facingWedgeMesh == null)
+            {
+                RadarPoint[] points = RadarMarkerStyle.FacingWedge;
+                _facingWedgeMesh = CreateFlatMesh("LethalCCTV_RadarFacingWedge",
+                    new[] { new Vector3(points[0].X, 0f, points[0].Y),
+                        new Vector3(points[1].X, 0f, points[1].Y),
+                        new Vector3(points[2].X, 0f, points[2].Y) },
+                    new[] { 0, 1, 2, 0, 2, 1 });
+            }
+            return _styleOutlineMaterial != null && _stylePillMaterial != null
+                && _styleHighlightMaterial != null && _styleCoreOutlineMaterial != null
+                && _styleHealthyMaterial != null && _styleHurtMaterial != null
+                && _styleCriticalMaterial != null
+                && _styleDangerMaterial != null && _roundedPillMesh != null
+                && _floorChevronMesh != null && _facingWedgeMesh != null;
         }
+
 
         private static Mesh EnsureRingMesh()
         {
             return _ringMesh ?? (_ringMesh = CreateRingMesh());
-        }
-
-        private static Mesh EnsureSquareMesh()
-        {
-            return _squareMesh ?? (_squareMesh = CreateSquareMesh());
-        }
-
-        private static Mesh EnsureDiamondMesh()
-        {
-            return _diamondMesh ?? (_diamondMesh = CreateDiamondMesh());
-        }
-
-        private static Mesh EnsureMainframeMesh()
-        {
-            return _mainframeMesh ?? (_mainframeMesh = CreateMainframeMesh());
-        }
-
-        private static Mesh EnsureStashMesh()
-        {
-            return _stashMesh ?? (_stashMesh = CreateStashMesh());
-        }
-
-        private static Mesh EnsureTriangleMesh()
-        {
-            return _triangleMesh ?? (_triangleMesh = CreateTriangleMesh());
         }
 
         private static Mesh EnsureConeMesh()
@@ -1973,44 +1893,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return _coneMesh ?? (_coneMesh = CreateConeMesh());
         }
 
-        private static Mesh EnsureXMesh()
-        {
-            return _xMesh ?? (_xMesh = CreateXMesh());
-        }
-
-        private static Mesh CreateCircleMesh()
-        {
-            const int segments = 18;
-            Vector3[] vertices = new Vector3[segments + 1];
-            int[] triangles = new int[segments * 6];
-            vertices[0] = Vector3.zero;
-            for (int i = 0; i < segments; i++)
-            {
-                float angle = (Mathf.PI * 2f * i) / segments;
-                vertices[i + 1] = new Vector3(Mathf.Sin(angle), 0f, Mathf.Cos(angle));
-            }
-
-            int cursor = 0;
-            for (int i = 0; i < segments; i++)
-            {
-                int a = i + 1;
-                int b = i == segments - 1 ? 1 : i + 2;
-                triangles[cursor++] = 0;
-                triangles[cursor++] = a;
-                triangles[cursor++] = b;
-                triangles[cursor++] = 0;
-                triangles[cursor++] = b;
-                triangles[cursor++] = a;
-            }
-
-            return CreateFlatMesh("LethalCCTV_RadarCircleMesh", vertices, triangles);
-        }
-
-        /// <summary>
-        /// Hollow counterpart to the circle, at the same outer radius so a
-        /// teammate one floor away keeps the same footprint as one on the active
-        /// floor and only the fill changes.
-        /// </summary>
+        /// <summary>Reusable halo/ring mesh for active cameras and highlighted players.</summary>
         private static Mesh CreateRingMesh()
         {
             const int segments = 18;
@@ -2055,114 +1938,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return CreateFlatMesh("LethalCCTV_RadarRingMesh", vertices, triangles);
         }
 
-        private static Mesh CreateSquareMesh()
-        {
-            const float half = 0.78f;
-            Vector3[] vertices =
-            {
-                new Vector3(-half, 0f, -half),
-                new Vector3(-half, 0f, half),
-                new Vector3(half, 0f, half),
-                new Vector3(half, 0f, -half),
-            };
-            int[] triangles =
-            {
-                0, 1, 2, 0, 2, 1,
-                0, 2, 3, 0, 3, 2,
-            };
-            return CreateFlatMesh("LethalCCTV_RadarSquareMesh", vertices, triangles);
-        }
 
-        private static Mesh CreateDiamondMesh()
-        {
-            Vector3[] vertices =
-            {
-                Vector3.zero,
-                new Vector3(0f, 0f, 1f),
-                new Vector3(1f, 0f, 0f),
-                new Vector3(0f, 0f, -1f),
-                new Vector3(-1f, 0f, 0f),
-            };
-            int[] triangles =
-            {
-                0, 1, 2, 0, 2, 1,
-                0, 2, 3, 0, 3, 2,
-                0, 3, 4, 0, 4, 3,
-                0, 4, 1, 0, 1, 4,
-            };
-            return CreateFlatMesh("LethalCCTV_RadarDiamondMesh", vertices, triangles);
-        }
 
-        /// <summary>A circuit-cross silhouette reserved for the mainframe.</summary>
-        private static Mesh CreateMainframeMesh()
-        {
-            const float armLength = 1.05f;
-            const float armHalfWidth = 0.23f;
-            Vector3[] vertices =
-            {
-                new Vector3(-armLength, 0f, -armHalfWidth),
-                new Vector3(-armLength, 0f, armHalfWidth),
-                new Vector3(armLength, 0f, armHalfWidth),
-                new Vector3(armLength, 0f, -armHalfWidth),
-                new Vector3(-armHalfWidth, 0f, -armLength),
-                new Vector3(-armHalfWidth, 0f, armLength),
-                new Vector3(armHalfWidth, 0f, armLength),
-                new Vector3(armHalfWidth, 0f, -armLength),
-            };
-            int[] triangles =
-            {
-                0, 1, 2, 0, 2, 1,
-                0, 2, 3, 0, 3, 2,
-                4, 5, 6, 4, 6, 5,
-                4, 6, 7, 4, 7, 6,
-            };
-            return CreateFlatMesh("LethalCCTV_RadarMainframeMesh", vertices, triangles);
-        }
 
-        /// <summary>A hollow vault door with a solid central lock, reserved for stashes.</summary>
-        private static Mesh CreateStashMesh()
-        {
-            const float outer = 1f;
-            const float inner = 0.58f;
-            const float hub = 0.17f;
-            Vector3[] vertices =
-            {
-                new Vector3(-outer, 0f, -outer),
-                new Vector3(-outer, 0f, outer),
-                new Vector3(outer, 0f, outer),
-                new Vector3(outer, 0f, -outer),
-                new Vector3(-inner, 0f, -inner),
-                new Vector3(-inner, 0f, inner),
-                new Vector3(inner, 0f, inner),
-                new Vector3(inner, 0f, -inner),
-                new Vector3(-hub, 0f, -hub),
-                new Vector3(-hub, 0f, hub),
-                new Vector3(hub, 0f, hub),
-                new Vector3(hub, 0f, -hub),
-            };
-            int[] triangles =
-            {
-                0, 1, 5, 0, 5, 1, 0, 5, 4, 0, 4, 5,
-                1, 2, 6, 1, 6, 2, 1, 6, 5, 1, 5, 6,
-                2, 3, 7, 2, 7, 3, 2, 7, 6, 2, 6, 7,
-                3, 0, 4, 3, 4, 0, 3, 4, 7, 3, 7, 4,
-                8, 9, 10, 8, 10, 9,
-                8, 10, 11, 8, 11, 10,
-            };
-            return CreateFlatMesh("LethalCCTV_RadarStashMesh", vertices, triangles);
-        }
 
-        private static Mesh CreateTriangleMesh()
-        {
-            Vector3[] vertices =
-            {
-                new Vector3(0f, 0f, 1f),
-                new Vector3(-0.72f, 0f, -0.55f),
-                new Vector3(0.72f, 0f, -0.55f),
-            };
-            int[] triangles = { 0, 1, 2, 0, 2, 1 };
-            return CreateFlatMesh("LethalCCTV_RadarTriangleMesh", vertices, triangles);
-        }
 
         private static Mesh CreateConeMesh()
         {
@@ -2177,44 +1956,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return CreateFlatMesh("LethalCCTV_RadarConeMesh", vertices, triangles);
         }
 
-        /// <summary>
-        /// Two crossed bars on the XZ plane, sized so the arm tips very nearly
-        /// reach the unit radius every other marker mesh is authored against —
-        /// at the enemy ratio that is a bold X rather than a thin scratch, which
-        /// is the whole point of moving monsters off the circle.
-        /// </summary>
-        private static Mesh CreateXMesh()
-        {
-            const float armLength = 1.05f;
-            const float armHalfWidth = 0.30f;
-            float diagonal = Mathf.Sqrt(0.5f);
-
-            Vector3 alongA = new Vector3(diagonal, 0f, diagonal) * armLength;
-            Vector3 acrossA = new Vector3(diagonal, 0f, -diagonal) * armHalfWidth;
-            Vector3 alongB = new Vector3(diagonal, 0f, -diagonal) * armLength;
-            Vector3 acrossB = new Vector3(diagonal, 0f, diagonal) * armHalfWidth;
-
-            Vector3[] vertices =
-            {
-                -alongA - acrossA,
-                -alongA + acrossA,
-                alongA + acrossA,
-                alongA - acrossA,
-                -alongB - acrossB,
-                -alongB + acrossB,
-                alongB + acrossB,
-                alongB - acrossB,
-            };
-            // Wound both ways, same as every other mesh in this file.
-            int[] triangles =
-            {
-                0, 1, 2, 0, 2, 1,
-                0, 2, 3, 0, 3, 2,
-                4, 5, 6, 4, 6, 5,
-                4, 6, 7, 4, 7, 6,
-            };
-            return CreateFlatMesh("LethalCCTV_RadarXMesh", vertices, triangles);
-        }
 
         private static Mesh CreateFlatMesh(string name, Vector3[] vertices, int[] triangles)
         {
@@ -2433,41 +2174,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 throw new System.InvalidOperationException("ManualCameraRenderer radar target placeholder missing");
         }
 
-        private static GameObject ResolveChildGameObject(Transform root, GameObject sourceObject, string fallbackName)
-        {
-            Transform found = FindDeepChild(root, sourceObject != null ? sourceObject.name : null);
-            if (found != null) return found.gameObject;
-
-            var go = new GameObject(fallbackName);
-            go.transform.SetParent(root, worldPositionStays: false);
-            return go;
-        }
-
-        private static Transform ResolveChildTransform(Transform root, Transform sourceTransform, string fallbackName)
-        {
-            Transform found = FindDeepChild(root, sourceTransform != null ? sourceTransform.name : null);
-            if (found != null) return found;
-
-            var go = new GameObject(fallbackName);
-            go.transform.SetParent(root, worldPositionStays: false);
-            return go.transform;
-        }
-
-        private static T ResolveChildComponent<T>(Transform root, Component sourceComponent, string fallbackName)
-            where T : Component
-        {
-            Transform found = FindDeepChild(root, sourceComponent != null ? sourceComponent.name : null);
-            if (found != null)
-            {
-                T component = found.GetComponent<T>();
-                if (component != null) return component;
-            }
-
-            var go = new GameObject(fallbackName);
-            go.transform.SetParent(root, worldPositionStays: false);
-            return go.AddComponent<T>();
-        }
-
         private static Transform FindDeepChild(Transform root, string name)
         {
             if (root == null || string.IsNullOrEmpty(name)) return null;
@@ -2517,13 +2223,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void TrySetUntagged(GameObject go)
         {
             if (go == null) return;
-            try
-            {
-                go.tag = "Untagged";
-            }
-            catch
-            {
-            }
+            go.tag = "Untagged";
         }
 
         private static void DisableClonedAnimators(GameObject root)
@@ -2538,8 +2238,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (animator == null)
                     continue;
 
-                try { animator.cullingMode = AnimatorCullingMode.CullCompletely; } catch { }
-                try { animator.enabled = false; } catch { }
+                animator.cullingMode = AnimatorCullingMode.CullCompletely;
+                animator.enabled = false;
             }
         }
 
@@ -2557,19 +2257,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (target == null)
                 return;
 
-            try
-            {
-                HUDManager hud = HUDManager.Instance;
-                TextMeshProUGUI[] tips = hud != null ? hud.controlTipLines : null;
-                if (tips != null && tips.Length > 0 && tips[0] != null && tips[0].font != null)
-                    target.font = tips[0].font;
-            }
-            catch { }
+            HUDManager hud = HUDManager.Instance;
+            TextMeshProUGUI[] tips = hud != null ? hud.controlTipLines : null;
+            if (tips != null && tips.Length > 0 && tips[0] != null && tips[0].font != null)
+                target.font = tips[0].font;
         }
 
         private static void ShutdownPartial()
         {
-            // #502 — unbind before release. _mapCamera is a clone under _root,
+            // Unbind before release. _mapCamera is a clone under _root,
             // and _root is only Destroy()ed further down (deferred to end of
             // frame), so the camera outlives the texture it targets.
             if (_mapCamera != null)
@@ -2599,52 +2295,60 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ClearMarkerPools()
         {
-            _cameraMarkers.Clear();
             _cameraCones.Clear();
             _cameraHalos.Clear();
-            _cameraLabels.Clear();
-            _playerBackings.Clear();
-            _playerMarkers.Clear();
             _playerFacings.Clear();
             _playerGlyphs.Clear();
-            _playerLabels.Clear();
-            _enemyMarkers.Clear();
-            _objectiveMarkers.Clear();
-            _facilityMarkers.Clear();
-            _facilityLabels.Clear();
-            _itemMarkers.Clear();
-            // The GameObjects the buffer's entries belong to are the level's, not
-            // ours, but a stale list would outlive the interior it was scanned in.
-            _itemScanBuffer.Clear();
-            _nextItemScanAt = 0f;
+            DestroyStyledMeshes(_playerCores);
+            DestroyStyledMeshes(_playerCoreOutlines);
+            _playerCores.Clear();
+            _playerCoreOutlines.Clear();
+            // Static placement cache belongs to one level and must not survive it.
+            _staticPlacements.Clear();
+            _cameraShortLabels.Clear();
+            _shortLabels.Clear();
+            DestroyStyledMeshes(_styledMarkers);
+            DestroyStyledMeshes(_styledOutlines);
+            _styledMarkers.Clear();
+            _styledOutlines.Clear();
+            _styledLabels.Clear();
+            _labelPills.Clear();
+            _highlightRings.Clear();
+            _markerLayout.Clear();
+            _highlightedPlayer = null;
+        }
+
+        private static void DestroyStyledMeshes(List<RadarMesh> markers)
+        {
+            for (int i = 0; i < markers.Count; i++)
+            {
+                RadarMesh marker = markers[i];
+                if (marker != null && marker.StyleMesh != null)
+                    UnityEngine.Object.Destroy(marker.StyleMesh);
+            }
         }
 
         private static void DestroyMarkerResources()
         {
-            DestroyMaterial(ref _cameraMarkerMaterial);
-            DestroyMaterial(ref _activeCameraMarkerMaterial);
             DestroyMaterial(ref _activeCameraHaloMaterial);
             DestroyMaterial(ref _cameraConeMaterial);
-            DestroyMaterial(ref _playerBackingMaterial);
-            DestroyMaterial(ref _playerHealthyMaterial);
-            DestroyMaterial(ref _playerHurtMaterial);
-            DestroyMaterial(ref _playerCriticalMaterial);
             DestroyMaterial(ref _playerFacingMaterial);
             DestroyMaterial(ref _playerGlyphMaterial);
-            DestroyMaterial(ref _enemyMarkerMaterial);
-            DestroyMaterial(ref _objectiveMarkerMaterial);
-            DestroyMaterial(ref _mainframeMarkerMaterial);
-            DestroyMaterial(ref _stashMarkerMaterial);
-            DestroyMaterial(ref _itemMarkerMaterial);
-            DestroyMesh(ref _circleMesh);
             DestroyMesh(ref _ringMesh);
-            DestroyMesh(ref _squareMesh);
-            DestroyMesh(ref _diamondMesh);
-            DestroyMesh(ref _mainframeMesh);
-            DestroyMesh(ref _stashMesh);
-            DestroyMesh(ref _triangleMesh);
             DestroyMesh(ref _coneMesh);
-            DestroyMesh(ref _xMesh);
+            for (int i = 0; i < _styleMaterials.Length; i++)
+                DestroyMaterial(ref _styleMaterials[i]);
+            DestroyMesh(ref _facingWedgeMesh);
+            DestroyMesh(ref _floorChevronMesh);
+            DestroyMesh(ref _roundedPillMesh);
+            DestroyMaterial(ref _styleOutlineMaterial);
+            DestroyMaterial(ref _stylePillMaterial);
+            DestroyMaterial(ref _styleHighlightMaterial);
+            DestroyMaterial(ref _styleCoreOutlineMaterial);
+            DestroyMaterial(ref _styleHealthyMaterial);
+            DestroyMaterial(ref _styleHurtMaterial);
+            DestroyMaterial(ref _styleCriticalMaterial);
+            DestroyMaterial(ref _styleDangerMaterial);
         }
 
         private static void DestroyMaterial(ref Material material)
@@ -2682,6 +2386,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal readonly Transform Transform;
             internal readonly MeshFilter Filter;
             internal readonly MeshRenderer Renderer;
+            internal Mesh StyleMesh;
+            internal List<Vector3> StyleVertices;
+            internal List<int> StyleTriangles;
+            internal RadarMarkerKind StyleKind;
+            internal float StyleRadius = -1f;
 
             internal RadarMesh(GameObject gameObject, MeshFilter filter, MeshRenderer renderer)
             {
