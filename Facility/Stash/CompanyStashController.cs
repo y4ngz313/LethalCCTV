@@ -8,6 +8,7 @@ using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
 using Y4NGZCompany.Experience.Scan;
+using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Facility.Security;
 namespace Y4NGZCompany.Facility.Stash
 {
@@ -19,12 +20,10 @@ namespace Y4NGZCompany.Facility.Stash
 
         private const float ResultDisplaySeconds = 1.15f;
         private const float LootSpawnDelaySeconds = 0.65f;
-        private const float LootLateralOffsetStep = 0.25f;
         private const float AuthoredCabinetScaleY = 1.0035087f;
         private const string AccessDeniedText = "Denied";
         private const string AccessGrantedText = "Granted";
         private static readonly Vector3 KeypadMountedRootLocalPosition = new Vector3(-0.17f, 1.45f, 0.26f);
-        private static readonly Vector3 GoldBarStableRootLocalPosition = new Vector3(0f, 0.75f, -0.08f);
 
         private readonly NetworkVariable<bool> _isUnlocked = new NetworkVariable<bool>(
             false,
@@ -49,7 +48,7 @@ namespace Y4NGZCompany.Facility.Stash
         private Animation _legacyAnimation;
         private Transform _leftDoor;
         private Transform _rightDoor;
-        private Transform _goldBarSpawnAnchor;
+        private readonly bool[] _shelfSlots = new bool[CompanyStashShelfSlots.Levels * CompanyStashShelfSlots.Columns];
         private Quaternion _leftClosedRotation;
         private Quaternion _rightClosedRotation;
         private bool _capturedDoorRotations;
@@ -426,10 +425,6 @@ namespace Y4NGZCompany.Facility.Stash
                              ?? FindChildByNameToken(transform, "door_r")
                              ?? FindChildByNameToken(transform, "rightdoor")
                              ?? FindChildByNameToken(transform, "doorright");
-            if (_goldBarSpawnAnchor == null)
-                _goldBarSpawnAnchor = FindChildByNameToken(transform, "GoldBarSpawnAnchor")
-                                      ?? FindChildByNameToken(transform, "LootSpawnAnchor")
-                                      ?? FindChildByNameToken(transform, "LootAnchor");
 
             CaptureDoorRotations();
             MountKeypadToDoor();
@@ -464,6 +459,8 @@ namespace Y4NGZCompany.Facility.Stash
                 collider.center = center;
                 collider.size = size;
             }
+
+            CompanyStashShelfSlots.EnsureSupports(cabinet);
         }
 
         private void BeginSpawnGoldBarLootServer()
@@ -503,7 +500,7 @@ namespace Y4NGZCompany.Facility.Stash
                 return;
             }
 
-            GameObject spawned = SpawnStashLootItem(goldBar, 0);
+            GameObject spawned = SpawnStashLootItem(goldBar);
             if (spawned == null)
                 return;
 
@@ -534,7 +531,6 @@ namespace Y4NGZCompany.Facility.Stash
                 return;
             }
 
-            int lateralOffsetStep = 1;
             for (int rollIndex = 0; rollIndex < rollCount; rollIndex++)
             {
                 int entryIndex = WeightedLootPool.PickIndex(entries, UnityEngine.Random.value);
@@ -547,8 +543,7 @@ namespace Y4NGZCompany.Facility.Stash
                 int spawnedCount = 0;
                 for (int instanceIndex = 0; instanceIndex < entry.Count; instanceIndex++)
                 {
-                    GameObject spawned = SpawnStashLootItem(item, lateralOffsetStep);
-                    lateralOffsetStep++;
+                    GameObject spawned = SpawnStashLootItem(item);
                     if (spawned?.GetComponent<NetworkObject>() != null)
                         spawnedCount++;
                 }
@@ -557,21 +552,25 @@ namespace Y4NGZCompany.Facility.Stash
             }
         }
 
-        private GameObject SpawnStashLootItem(Item item, int lateralOffsetIndex)
+        private GameObject SpawnStashLootItem(Item item)
         {
             if (item?.spawnPrefab == null)
                 return null;
 
-            Vector3 spawnPosition = ResolveLootSpawnPosition(lateralOffsetIndex);
-            Quaternion spawnRotation = ResolveLootSpawnRotation();
+            // The pose vanilla's fall settles the item into, so the measured size is its resting size.
+            Quaternion spawnRotation = Quaternion.Euler(
+                item.restingRotation.x,
+                (transform.rotation * Quaternion.Euler(0f, 90f, 0f)).eulerAngles.y,
+                item.restingRotation.z);
             Transform propsContainer = StartOfRound.Instance?.propsContainer;
-            GameObject spawned = Instantiate(item.spawnPrefab, spawnPosition, spawnRotation, propsContainer);
+            GameObject spawned = Instantiate(item.spawnPrefab, transform.position, spawnRotation, propsContainer);
             if (spawned == null)
                 return null;
 
             if (!spawned.activeSelf)
                 spawned.SetActive(true);
 
+            Vector3 spawnPosition = ResolveLootSpawnPosition(spawned, item);
             spawned.transform.SetPositionAndRotation(spawnPosition, spawnRotation);
             PrepareStashLoot(spawned, item);
 
@@ -586,20 +585,48 @@ namespace Y4NGZCompany.Facility.Stash
             return spawned;
         }
 
-        private Vector3 ResolveLootSpawnPosition(int lateralOffsetIndex)
+        // Items vanilla drops fall from the start point; the others keep their spawn position, so they start at their rest.
+        private Vector3 ResolveLootSpawnPosition(GameObject spawned, Item item)
         {
-            Vector3 spawnPosition = transform.TransformPoint(GoldBarStableRootLocalPosition);
-            if (lateralOffsetIndex <= 0)
-                return spawnPosition;
+            Transform cabinet = transform.Find("Cabinet");
+            Vector3 start;
+            if (cabinet != null
+                && CompanyStashShelfSlots.TryReserve(_shelfSlots, MeasureCabinetLocalSize(spawned, cabinet), out Vector3 surfacePoint))
+            {
+                start = CompanyStashShelfSlots.SpawnStart(transform, cabinet, surfacePoint);
+            }
+            else
+            {
+                CctvModuleConfig.Log?.LogInfo($"[MoonContracts] Company Stash '{DisplayName}' has no shelf space for '{item.itemName}'; it goes in front of the stash.");
+                start = transform.TransformPoint(new Vector3(0f, 0.5f, 0.75f));
+            }
 
-            int offsetMagnitude = (lateralOffsetIndex + 1) / 2;
-            float offsetDirection = lateralOffsetIndex % 2 == 0 ? -1f : 1f;
-            return spawnPosition + transform.right * (LootLateralOffsetStep * offsetMagnitude * offsetDirection);
+            return item.itemSpawnsOnGround ? start : CompanyStashShelfSlots.RestingPosition(start, item.verticalOffset);
         }
 
-        private Quaternion ResolveLootSpawnRotation()
+        private static Vector3 MeasureCabinetLocalSize(GameObject spawned, Transform cabinet)
         {
-            return transform.rotation * Quaternion.Euler(0f, 90f, 0f);
+            Bounds? world = null;
+            foreach (Renderer renderer in spawned.GetComponentsInChildren<Renderer>())
+            {
+                if (!renderer.enabled)
+                    continue;
+
+                if (world.HasValue)
+                {
+                    Bounds merged = world.Value;
+                    merged.Encapsulate(renderer.bounds);
+                    world = merged;
+                }
+                else
+                {
+                    world = renderer.bounds;
+                }
+            }
+
+            return world.HasValue
+                ? MainframeSpawnDiagnostics.ConvertWorldBoundsToLocal(cabinet, world.Value).size
+                : Vector3.zero;
         }
 
         private static void PrepareStashLoot(GameObject spawned, Item item)
@@ -613,25 +640,6 @@ namespace Y4NGZCompany.Facility.Stash
 
             grabbable.itemProperties = item;
             grabbable.isInFactory = true;
-            grabbable.fallTime = 0f;
-            grabbable.hasHitGround = true;
-            grabbable.reachedFloorTarget = true;
-            grabbable.startFallingPosition = spawned.transform.localPosition;
-            grabbable.targetFloorPosition = spawned.transform.localPosition;
-            grabbable.isHeld = false;
-            grabbable.isPocketed = false;
-            grabbable.heldByPlayerOnServer = false;
-            grabbable.playerHeldBy = null;
-
-            Rigidbody body = grabbable.propBody != null ? grabbable.propBody : spawned.GetComponent<Rigidbody>();
-            if (body != null)
-            {
-                body.velocity = Vector3.zero;
-                body.angularVelocity = Vector3.zero;
-                body.useGravity = false;
-                body.isKinematic = true;
-                body.constraints = RigidbodyConstraints.FreezeRotation;
-            }
 
             if (item.isScrap && (item.minValue > 0 || item.maxValue > 0))
             {

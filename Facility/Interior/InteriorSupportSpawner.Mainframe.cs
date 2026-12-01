@@ -212,17 +212,20 @@ namespace Y4NGZCompany.Facility.Interior
                 RequireFloorContact = true,
                 RequireBodyClearance = true,
                 RequireReachableInteractionPoint = true,
+                RequirePlayerRoute = true,
                 DebugLabel = "AuthoredMainframe"
             };
 
             bool selectedCanonical = false;
             AuthoredInteriorPlacementPose canonicalPose = default;
             PlacementPose placementPose = default;
-            IEnumerator select = SelectViableAuthoredMainframeBudgeted(request, shouldYield, (pose, supportPose) =>
+            PlayerRouteResult route = default;
+            IEnumerator select = SelectViableAuthoredMainframeBudgeted(request, shouldYield, (pose, supportPose, selectedRoute) =>
             {
                 selectedCanonical = true;
                 canonicalPose = pose;
                 placementPose = supportPose;
+                route = selectedRoute;
             });
             while (select.MoveNext())
                 yield return select.Current;
@@ -250,7 +253,7 @@ namespace Y4NGZCompany.Facility.Interior
 
             AuthoredPlacementRoundReport.RecordSpawned(canonicalPose.Record);
             CctvModuleConfig.Log?.LogInfo(
-                $"[MoonContracts.Mainframe] AUTHORED_SPAWN tile='{tile.name}' world=({worldPosition.x:F2},{worldPosition.y:F2},{worldPosition.z:F2}) local=({local.x:F2},{local.y:F2},{local.z:F2}) yaw={worldRotation.eulerAngles.y:F1} source={source}.");
+                $"[MoonContracts.Mainframe] AUTHORED_SPAWN tile='{tile.name}' world=({worldPosition.x:F2},{worldPosition.y:F2},{worldPosition.z:F2}) local=({local.x:F2},{local.y:F2},{local.z:F2}) yaw={worldRotation.eulerAngles.y:F1} source={source} {route.Describe()}.");
 
             onSpawned?.Invoke(tile);
         }
@@ -280,7 +283,7 @@ namespace Y4NGZCompany.Facility.Interior
         private static IEnumerator SelectViableAuthoredMainframeBudgeted(
             InteriorPlacementRequest request,
             Func<bool> shouldYield,
-            Action<AuthoredInteriorPlacementPose, PlacementPose> onSelected)
+            Action<AuthoredInteriorPlacementPose, PlacementPose, PlayerRouteResult> onSelected)
         {
             if (!AuthoredInteriorPlacementStore.TryResolvePoses(AuthoredInteriorPlacementKinds.Mainframe, out List<AuthoredInteriorPlacementPose> candidates)
                 || candidates == null
@@ -300,6 +303,8 @@ namespace Y4NGZCompany.Facility.Interior
             if (compatible.Count == 0)
                 yield break;
 
+            // Every authored pose must show a player route, which never starts at an unvalidated anchor.
+            InteriorAnchorService.ReresolveProvisionalEntranceAnchors();
             Shuffle(compatible, new System.Random(BuildSelectionSeed("mainframe")));
             for (int i = 0; i < compatible.Count; i++)
             {
@@ -314,6 +319,7 @@ namespace Y4NGZCompany.Facility.Interior
                         source,
                         25000f,
                         out PlacementPose candidatePose,
+                        out PlayerRouteResult route,
                         candidate.Record))
                 {
                     if (shouldYield != null && shouldYield())
@@ -329,7 +335,7 @@ namespace Y4NGZCompany.Facility.Interior
                 }
                 CctvModuleConfig.Log?.LogInfo(
                     $"[MoonContracts.Mainframe] Selected authored mainframe id='{candidate.Record?.objectId ?? "<unknown>"}' from compatible={compatible.Count}.");
-                onSelected(candidate, candidatePose);
+                onSelected(candidate, candidatePose, route);
                 yield break;
             }
         }

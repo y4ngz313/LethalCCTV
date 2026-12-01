@@ -8,18 +8,18 @@ using UnityEngine;
 using UnityEngine.Networking;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
+using Y4NGZCompany.Facility.Security.Drone;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
     /// Central audio hub for the physical mainframe interaction. Owns a 2D one-shot AudioSource
     /// (menu/transition/hack cues), a ring of 2D typing AudioSources (see MainframeAudioPolicy for
-    /// the click gate) and a 3D looping AudioSource carrying the fan hum,
-    /// which runs from spawn rather than only during a session so the machine is audible as you
-    /// approach it. Clips are authored under src/LethalCCTV/assets/audio/mainframe, ship in this package's
-    /// ContractAudio/Mainframe folder and are loaded once,
-    /// mirroring the PayloadCartAudio loader. All clips are peak-normalized on disk (~-1 dBFS);
-    /// the per-cue volume scalars below shape the mix (fan hum very subtle, beeps moderate).
+    /// the click gate) and a dedicated 3D looping AudioSource with OccludeAudio carrying the fan
+    /// hum, which runs from spawn rather than only during a session so the machine is audible as
+    /// you approach it. All four sources route onto SoundManager's diagetic mixer while 2D cues
+    /// remain local-only. Base scalars live in MainframeAudioPolicy and multiply by the live
+    /// Mainframe Audio Volume setting.
     /// </summary>
     internal sealed class MainframeAudio : MonoBehaviour
     {
@@ -28,18 +28,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <summary>Extensions probed for each cue, in preference order. Short input cues ship as
         /// .wav so no decoder priming delay sits between the keypress and the beep.</summary>
         private static readonly string[] AudioExtensions = { ".wav", ".ogg", ".mp3" };
-
-        // Per-cue volume scalars applied over disk-normalized clips (all peak ~= -1 dBFS).
-        private const float ScreenTransitionVolume = 0.55f;
-        private const float PowerOffVolume = 0.55f;
-        private const float NavigateVolume = 0.35f;
-        private const float SelectVolume = 0.48f;
-        private const float HackStartVolume = 0.55f;
-        private const float HackProgressVolume = 0.45f;
-        private const float HackSuccessVolume = 0.65f;
-        private const float HackFailVolume = 0.60f;
-        private const float FanLoopVolume = 0.09f;
-        private const float IdleBeepVolume = 0.16f;
 
         // 3D falloff for the fan hum: full level at the console, gone a room away.
         private const float FanMinDistance = 1.5f;
@@ -94,11 +82,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _oneShot = gameObject.AddComponent<AudioSource>();
             ConfigureSource(_oneShot, loop: false, spatialBlend: 0f);
 
-            _fanLoopSource = gameObject.AddComponent<AudioSource>();
+            // Dedicated child object keeps OccludeAudio's low-pass/reverb filters isolated to
+            // the 3D fan hum so 2D local UI and typing cues stay crisp.
+            var fanObject = new GameObject("MainframeFanAudio");
+            fanObject.transform.SetParent(transform, worldPositionStays: false);
+            _fanLoopSource = fanObject.AddComponent<AudioSource>();
             ConfigureSource(_fanLoopSource, loop: true, spatialBlend: 1f);
-            _fanLoopSource.volume = FanLoopVolume;
+            _fanLoopSource.volume = ScaledVolume(MainframeAudioPolicy.FanLoopVolume);
             _fanLoopSource.minDistance = FanMinDistance;
             _fanLoopSource.maxDistance = FanMaxDistance;
+            OccludeAudio occlude = fanObject.AddComponent<OccludeAudio>();
+            occlude.useReverb = true;
 
             for (int i = 0; i < _typingVoices.Length; i++)
             {
@@ -106,17 +100,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ConfigureSource(_typingVoices[i], loop: false, spatialBlend: 0f);
             }
 
+            RouteAllSourcesToWorldMixer();
             TryResolveVanillaTypingClip();
         }
 
         private void OnEnable()
         {
+            RouteAllSourcesToWorldMixer();
+            if (CctvModuleConfig.MainframeAudioVolume != null)
+                CctvModuleConfig.MainframeAudioVolume.SettingChanged += OnVolumeSettingChanged;
             StartFanLoop();
             StartLoadBatch();
         }
 
         private void OnDisable()
         {
+            if (CctvModuleConfig.MainframeAudioVolume != null)
+                CctvModuleConfig.MainframeAudioVolume.SettingChanged -= OnVolumeSettingChanged;
             // Disabling stops the load coroutine; OnEnable restarts the batch.
             _loadBatchRunning = false;
             StopIdle();
@@ -127,6 +127,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void OnDestroy()
         {
+            if (CctvModuleConfig.MainframeAudioVolume != null)
+                CctvModuleConfig.MainframeAudioVolume.SettingChanged -= OnVolumeSettingChanged;
             if (ReferenceEquals(Current, this))
                 Current = null;
         }
@@ -138,7 +140,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (Time.unscaledTime >= _nextIdleBeepAt)
             {
-                PlayOneShot(_idleBeep, IdleBeepVolume);
+                PlayOneShot(_idleBeep, MainframeAudioPolicy.IdleBeepVolume);
                 ScheduleNextIdleBeep();
             }
         }
@@ -147,23 +149,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>Screen load/transition sweep: boot, the jump into the hacked menu after a
         /// successful hack, and each menu view change once hacked.</summary>
-        internal void PlayScreenTransition() => PlayOneShot(_screenTransition, ScreenTransitionVolume);
-        internal void PlayPowerOff() => PlayOneShot(_powerOff, PowerOffVolume);
-        internal void PlayNavigate() => PlayOneShot(NextBeep(), NavigateVolume);
-        internal void PlaySelect() => PlayOneShot(NextBeep(), SelectVolume);
-        internal void PlayHackStart() => PlayOneShot(_hackStart, HackStartVolume);
-        internal void PlayHackSuccess() => PlayOneShot(_hackSuccess, HackSuccessVolume);
-        internal void PlayHackFail() => PlayOneShot(_beepIncorrect, HackFailVolume);
+        internal void PlayScreenTransition() => PlayOneShot(_screenTransition, MainframeAudioPolicy.ScreenTransitionVolume);
+        internal void PlayPowerOff() => PlayOneShot(_powerOff, MainframeAudioPolicy.PowerOffVolume);
+        internal void PlayNavigate() => PlayOneShot(NextBeep(), MainframeAudioPolicy.NavigateVolume);
+        internal void PlaySelect() => PlayOneShot(NextBeep(), MainframeAudioPolicy.SelectVolume);
+        internal void PlayHackStart() => PlayOneShot(_hackStart, MainframeAudioPolicy.HackStartVolume);
+        internal void PlayHackSuccess() => PlayOneShot(_hackSuccess, MainframeAudioPolicy.HackSuccessVolume);
+        internal void PlayHackFail() => PlayOneShot(_beepIncorrect, MainframeAudioPolicy.HackFailVolume);
 
         /// <summary>Target-linked acknowledgement. Pinned to the third beep rather than the
         /// round-robin so progress reads as one consistent ack. Safe to share with the input
         /// pool: navigate/select only fire in the hacked control menu, this only in the
         /// minigame, so the two are never heard on the same screen.</summary>
-        internal void PlayHackProgress() => PlayOneShot(_beeps[2] != null ? _beeps[2] : NextBeep(), HackProgressVolume);
+        internal void PlayHackProgress() => PlayOneShot(_beeps[2] != null ? _beeps[2] : NextBeep(), MainframeAudioPolicy.HackProgressVolume);
 
         /// <summary>Rejected access: the trace lockout itself, and interaction attempts made
         /// while the lockout is still counting down.</summary>
-        internal void PlayLockedOut() => PlayOneShot(_beepIncorrect, HackFailVolume);
+        internal void PlayLockedOut() => PlayOneShot(_beepIncorrect, MainframeAudioPolicy.HackFailVolume);
 
         /// <summary>A keystroke click. Played on a ring of dedicated sources behind one gate, so
         /// clicks never pile up: at most <see cref="MainframeAudioPolicy.TypingVoiceCount"/> overlap and
@@ -183,9 +185,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (clip == null || typingSource == null)
                 return;
 
+            float volume = ScaledVolume(MainframeAudioPolicy.TypingVolume);
+            if (volume <= 0f)
+                return;
+
+            SecurityDroneAssets.RouteToWorldMixer(typingSource);
             typingSource.Stop();
             typingSource.clip = clip;
-            typingSource.volume = MainframeAudioPolicy.TypingVolume;
+            typingSource.volume = volume;
             typingSource.Play();
         }
 
@@ -265,17 +272,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_fanLoopSource == null || _fanLoop == null)
                 return;
 
+            SecurityDroneAssets.RouteToWorldMixer(_fanLoopSource);
+            float fanVolume = ScaledVolume(MainframeAudioPolicy.FanLoopVolume);
+
             // A re-enable landing inside the wind-down ramp must claim the source
             // back, otherwise the ramp still in flight would stop the loop it just restarted.
             CctvAudioFade.CancelFade(_fanLoopSource);
             if (_fanLoopSource.isPlaying)
             {
-                _fanLoopSource.volume = FanLoopVolume;
+                _fanLoopSource.volume = fanVolume;
                 return;
             }
 
             _fanLoopSource.clip = _fanLoop;
-            _fanLoopSource.volume = FanLoopVolume;
+            _fanLoopSource.volume = fanVolume;
             _fanLoopSource.Play();
         }
 
@@ -284,7 +294,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (clip == null || _oneShot == null)
                 return;
 
-            _oneShot.PlayOneShot(clip, Mathf.Clamp01(volumeScale));
+            float volume = ScaledVolume(volumeScale);
+            if (volume <= 0f)
+                return;
+
+            SecurityDroneAssets.RouteToWorldMixer(_oneShot);
+            _oneShot.PlayOneShot(clip, volume);
+        }
+
+        private void OnVolumeSettingChanged(object sender, EventArgs args)
+        {
+            if (_fanLoopSource != null && _fanLoopSource.isPlaying)
+                _fanLoopSource.volume = ScaledVolume(MainframeAudioPolicy.FanLoopVolume);
+        }
+
+        private void RouteAllSourcesToWorldMixer()
+        {
+            SecurityDroneAssets.RouteToWorldMixer(_oneShot);
+            SecurityDroneAssets.RouteToWorldMixer(_fanLoopSource);
+            for (int i = 0; i < _typingVoices.Length; i++)
+                SecurityDroneAssets.RouteToWorldMixer(_typingVoices[i]);
+        }
+
+        private static float ScaledVolume(float baseVolume)
+        {
+            float setting = CctvModuleConfig.MainframeAudioVolume != null
+                ? CctvModuleConfig.MainframeAudioVolume.Value
+                : MainframeAudioPolicy.DefaultVolumeSetting;
+            return MainframeAudioPolicy.ScaleVolume(baseVolume, setting);
         }
 
         private void ScheduleNextIdleBeep()

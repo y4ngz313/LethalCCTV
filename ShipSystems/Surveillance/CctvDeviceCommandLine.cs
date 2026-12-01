@@ -5,6 +5,7 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
 using Y4NGZCompany.Facility.Cameras;
+using Y4NGZCore.Bindings;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -20,6 +21,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static TextMeshProUGUI _readout;
         private static float _statusUntil, _nextHoverAt;
         private static int _closedFrame = -1;
+        private static string _commandKeyLabel, _commandHint;
         internal static bool IsOpen => _keyboard != null;
         internal static bool ConsumesInput => IsOpen || _closedFrame == Time.frameCount;
 
@@ -85,9 +87,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (CctvDeviceCommands.TryDescribe(hover, out string label))
             {
                 EnsureUi();
-                SetText(label + "   /   LMB COMMAND");
+                SetText(label + CommandHint());
             }
             else if (_root != null) _root.gameObject.SetActive(false);
+        }
+
+        // The ping action opens command entry (MonitorFocus.OnPingMarkerPerformed), so the hint names its bound
+        // key; it is recomposed only when that label changes.
+        private static string CommandHint()
+        {
+            string key = BindingLabel.Of(MonitorFocus.GetFocusAction(MonitorFocus.FocusAction.Ping));
+            if (!ReferenceEquals(key, _commandKeyLabel))
+            {
+                _commandKeyLabel = key;
+                _commandHint = "   /   " + key.ToUpperInvariant() + " COMMAND";
+            }
+            return _commandHint;
         }
 
         private static void Submit()

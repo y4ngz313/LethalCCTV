@@ -3,7 +3,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Core;
+using Y4NGZCore.Bindings;
 
 using Y4NGZCompany.Facility.Mainframe;
 namespace Y4NGZCompany.ShipSystems.Surveillance
@@ -13,14 +13,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float InteractRange = 4.0f;
         private const float StandRange = 2.45f;
         private const float AimDot = 0.76f;
-        // #716 E7: vanilla writes its interact prompts action-first with the key last, so these
-        // no longer read "[E] Hack Mainframe". The key itself is resolved at display time by
-        // CctvInteractKey rather than written as a placeholder: this controller assigns
-        // player.cursorTip.text directly and writes a HUD control-tip line, and neither surface
-        // gets the game's "[LMB]" substitution - that only happens when the game copies an
-        // InteractTrigger's hoverTip. A placeholder here would reach the player as literal
-        // "[LMB]" text. Both surfaces therefore share one string, and both follow a rebind,
-        // which is honest: activation below accepts the bound Interact action.
+        // Vanilla writes its interact prompts action-first with the key last. The key is the
+        // player's bound Interact key: this controller assigns player.cursorTip.text directly and
+        // writes a HUD control-tip line, and neither surface gets the game's "[LMB]" substitution,
+        // which only happens when the game copies an InteractTrigger's hoverTip. Both surfaces
+        // share one string, and activation below reads the same Interact action.
         private const string HackAction = "Hack mainframe";
         private const string UseAction = "Use mainframe";
         private const string LockoutPrompt = "MAINFRAME LOCKOUT";
@@ -30,12 +27,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private Transform _screenCenter;
         private Transform _playerRootAnchor;
         private InputAction _interactAction;
-        private bool _interactActionResolved;
+        private bool _interactMissingLogged;
         private bool _tipActive;
         private bool _cursorActive;
         private bool _canUseThisFrame;
         private string _capturedTipText;
         private string _activePrompt;
+        // The prompt CurrentPrompt last composed and the verb and key token it was composed from.
+        private string _prompt;
+        private string _promptVerb;
+        private string _promptToken;
         // #716 E7: the exact string last written to the cursor tip. HideHoverCursor only clears
         // the tip when it still holds our text, so it has to compare against what was actually
         // written - not against a freshly built prompt, which can differ once the interact key
@@ -168,17 +169,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// The prompt both the cursor tip and the HUD control-tip line show. Built rather than
-        /// stored because the key comes from the player's live binding; the lockout notice
-        /// names no key and so needs no token.
+        /// The prompt both the cursor tip and the HUD control-tip line show, recomposed only when the
+        /// verb or the bound key's token changes; the lockout notice names no key.
         /// </summary>
         private string CurrentPrompt()
         {
             if (_mainframe != null && _mainframe.IsLockedOut)
                 return LockoutPrompt;
 
-            string action = _mainframe != null && _mainframe.IsHacked ? UseAction : HackAction;
-            return $"{action} : {CctvInteractKey.Token()}";
+            string verb = _mainframe != null && _mainframe.IsHacked ? UseAction : HackAction;
+            string token = BindingLabel.Token(_interactAction);
+            if (!ReferenceEquals(verb, _promptVerb) || !ReferenceEquals(token, _promptToken))
+            {
+                _promptVerb = verb;
+                _promptToken = token;
+                _prompt = verb + " : " + token;
+            }
+            return _prompt;
         }
 
         private void Activate(PlayerControllerB player)
@@ -207,43 +214,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Mainframe interaction session refused to start.");
         }
 
+        // InputSystem.actions is the one asset for the whole session, so the action is kept once found.
         private void ResolveInteractAction()
         {
-            if (_interactActionResolved)
+            if (_interactAction != null)
                 return;
 
-            _interactActionResolved = true;
-            try
+            _interactAction = BindingLabel.Vanilla("Interact");
+            if (_interactAction == null && !_interactMissingLogged)
             {
-                _interactAction = InputSystem.actions != null
-                    ? InputSystem.actions.FindAction("Interact")
-                    : null;
+                _interactMissingLogged = true;
+                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Vanilla 'Interact' InputAction not resolvable; the mainframe cannot be opened until it is.");
             }
-            catch
-            {
-                _interactAction = null;
-            }
-
-            if (_interactAction == null)
-                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Vanilla 'Interact' InputAction not resolvable; falling back to Keyboard.current.eKey.");
         }
 
         private bool IsInteractPressed()
         {
-            bool actionPressed = false;
-            if (_interactAction != null)
-            {
-                try
-                {
-                    actionPressed = _interactAction.WasPressedThisFrame();
-                }
-                catch
-                {
-                    actionPressed = false;
-                }
-            }
-
-            return actionPressed || (Keyboard.current != null && Keyboard.current.eKey.wasPressedThisFrame);
+            ResolveInteractAction();
+            return _interactAction != null && _interactAction.WasPressedThisFrame();
         }
 
         private void StopActiveSession(string reason)
@@ -325,7 +313,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _tipActive = true;
             }
 
-            hud.controlTipLines[0].text = prompt;
+            // Written only when the row differs, which also re-applies the prompt after another writer replaced it.
+            if (!string.Equals(hud.controlTipLines[0].text, prompt, StringComparison.Ordinal))
+                hud.controlTipLines[0].text = prompt;
             _activePrompt = prompt;
         }
 
@@ -351,7 +341,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 player.cursorIcon.enabled = true;
             }
             if (player.cursorTip != null)
-                player.cursorTip.text = prompt;
+            {
+                if (!string.Equals(player.cursorTip.text, prompt, StringComparison.Ordinal))
+                    player.cursorTip.text = prompt;
+            }
             _cursorActive = true;
             _activeCursorPrompt = prompt;
         }

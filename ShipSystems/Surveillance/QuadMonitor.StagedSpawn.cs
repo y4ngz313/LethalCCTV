@@ -29,6 +29,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             QuadrantsB,
             ScreenAndAnchors,
             FocusChromeGeometry,
+            FocusChromeFontResolve,
             FocusChromeFontWarm,
             FocusChromeFontWarmAtlas,
             FocusChromeFontWarmMesh,
@@ -48,6 +49,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             "SurveillanceBootstrap.ShipStage.MonitorSpawn.QuadrantsB",
             "SurveillanceBootstrap.ShipStage.MonitorSpawn.ScreenAndAnchors",
             "SurveillanceBootstrap.ShipStage.MonitorSpawn.FocusChromeGeometry",
+            "SurveillanceBootstrap.ShipStage.FocusChromeFontResolve",
             ShipStageGate.FocusChromeFontWarm,
             "SurveillanceBootstrap.ShipStage.FocusChromeFontWarmAtlas",
             "SurveillanceBootstrap.ShipStage.FocusChromeFontWarmMesh",
@@ -291,7 +293,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                     CreateFocusChromeGeometry(b);
                     RecordSpawnStep("QuadMonitor.Spawn.FocusChrome", stepStartedAt);
-                    b.Stage = SpawnStage.FocusChromeFontWarm;
+                    b.Stage = SpawnStage.FocusChromeFontResolve;
+                    break;
+                case SpawnStage.FocusChromeFontResolve:
+                    stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    ResolveFocusChromeFont(b);
+                    RecordSpawnStep("QuadMonitor.Spawn.FocusChromeFontResolve", stepStartedAt);
                     break;
                 case SpawnStage.FocusChromeFontWarm:
                     stepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();

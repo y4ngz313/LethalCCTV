@@ -76,6 +76,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Mesh _coneMesh;
         private static float _nextTargetUpdateAt;
         private static bool _active = true;
+        private static bool _markersNeedHide;
+        private static bool _hasRenderedLiveFrame;
+        private static int _initialRenderArmedFrame = -1;
         // Used by camera cones and label text; styled glyphs use pixel radii.
         private static float _markerScreenScale = 1f;
         private static float _blipScale = 1f;
@@ -128,11 +131,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _cameras = cameras;
             _staticPlacements.Clear();
             _cameraShortLabels.Clear();
+            // New round/level cameras: require at least one fresh radar render before
+            // Unmanned Idle Render Hz = 0 can freeze the camera (#2166).
+            _hasRenderedLiveFrame = false;
+            _initialRenderArmedFrame = -1;
         }
 
         internal static void ClearCameras()
         {
             _cameras = null;
+            _hasRenderedLiveFrame = false;
+            _initialRenderArmedFrame = -1;
             HideAllMarkers();
             // Per-level teardown: the next dungeon is a different interior, so the
             // radar-sprite detection verdict must not carry over: the first interior of the
@@ -270,20 +279,55 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void SetActive(bool active)
         {
             _active = active;
-            if (_root != null && _root.activeSelf != active)
-                _root.SetActive(active);
-            if (_renderer != null && _renderer.enabled != active)
-                _renderer.enabled = active;
             if (!active)
             {
-                if (_mapCamera != null)
+                if (_root != null && _root.activeSelf)
+                    _root.SetActive(false);
+                if (_renderer != null && _renderer.enabled)
+                    _renderer.enabled = false;
+                if (_mapCamera != null && _mapCamera.enabled)
                     _mapCamera.enabled = false;
-                HideAllMarkers();
+                // If SetActive(false) aborted a pending initial render before HDRP rendered
+                // this frame, drop the armed latch so we do not falsely mark a live frame.
+                if (!_hasRenderedLiveFrame && _initialRenderArmedFrame == Time.frameCount)
+                    _initialRenderArmedFrame = -1;
+                // Only sweep the 11 marker pools when markers may actually be active;
+                // Tick calls SetActive(false) every frame while outdoors/indoors (#2166).
+                if (_markersNeedHide)
+                    HideAllMarkers();
+                return;
             }
-            else if (_root != null && !_root.activeSelf)
-            {
+
+            if (_root != null && !_root.activeSelf)
                 _root.SetActive(true);
+
+            // Throttle the unmanned radar camera to match the right compositor's share
+            // of Unmanned Idle Render Hz instead of running hardcoded 4 Hz while unfocused (#2166).
+            bool mapCameraEnabled = _mapCamera != null && _mapCamera.enabled;
+            CctvUnmannedPerfPolicy.StepUnmannedRadarRenderLatch(
+                mapCameraEnabled,
+                Time.frameCount,
+                ref _initialRenderArmedFrame,
+                ref _hasRenderedLiveFrame);
+
+            float targetFps = CctvUnmannedPerfPolicy.ResolveRadarCameraFps(
+                MonitorFocus.IsFocused,
+                RADAR_FPS,
+                QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
+            bool freezeUnmanned = CctvUnmannedPerfPolicy.ShouldFreezeUnmannedRadar(
+                targetFps,
+                _hasRenderedLiveFrame);
+            if (_renderer != null)
+            {
+                bool wantRenderer = !freezeUnmanned;
+                if (_renderer.enabled != wantRenderer)
+                    _renderer.enabled = wantRenderer;
+                float effectiveFps = targetFps > 0f ? targetFps : RADAR_FPS;
+                if (wantRenderer && Mathf.Abs(_renderer.fps - effectiveFps) > 0.01f)
+                    _renderer.fps = effectiveFps;
             }
+            if (freezeUnmanned && _mapCamera != null && _mapCamera.enabled)
+                _mapCamera.enabled = false;
         }
 
         internal static string GetRenderDiagnostics()
@@ -354,6 +398,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextTargetUpdateAt = 0f;
             _radarZoomMultiplier = 1f;
             _active = true;
+            _markersNeedHide = false;
+            _hasRenderedLiveFrame = false;
+            _initialRenderArmedFrame = -1;
         }
 
         private static void EnsureReady()
@@ -753,6 +800,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 HideAllMarkers();
                 return;
             }
+
+            _markersNeedHide = true;
 
             // Read after ApplyZoom, which TickTarget runs immediately before this
             // and which writes orthographicSize every marker tick.
@@ -1802,6 +1851,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void HideAllMarkers()
         {
+            _markersNeedHide = false;
             DeactivateUnused(_cameraCones, 0);
             DeactivateUnused(_cameraHalos, 0);
             DeactivateUnused(_playerFacings, 0);
@@ -2290,6 +2340,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _interiorHasRadarSprites = true;
             _loggedInteriorFallback = false;
             _nextTargetUpdateAt = 0f;
+            _markersNeedHide = false;
+            _hasRenderedLiveFrame = false;
+            _initialRenderArmedFrame = -1;
             ClearMarkerPools();
         }
 

@@ -12,11 +12,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (SurveillanceBootstrap.Config != null && !SurveillanceBootstrap.Config.AllowRadarView.Value)
                 return false;
 
-            Keyboard keyboard = Keyboard.current;
-            if (keyboard != null && keyboard.spaceKey.isPressed)
-                return true;
-
-            return false;
+            InputAction action = GetFocusAction(FocusAction.RadarHold);
+            return action != null && action.IsPressed();
         }
 
         private static void ResetStationRadarLookView()
@@ -36,8 +33,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 CCTVStationEvents.RaiseRadarViewChanged(false);
             }
 
-            // Do not force-write the gameplay camera from input callbacks. The
-            // regular focus tick will hold the monitor anchor unless SPACE is held.
+            // Do not force-write the gameplay camera from input callbacks. The regular
+            // focus tick will hold the monitor anchor unless the radar view is held.
         }
 
         private static void ScheduleStationCameraControlActivation()

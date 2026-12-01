@@ -16,8 +16,10 @@ namespace LethalCCTV
     [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
     // Hard: Core 1.0.12 supplies the HUD theme-package registry (HudThemePackages, HudSurfaceSlot) consumed by CCTV;
     // Core 1.0.13 supplies the outline module (OutlineEffect, Outline, OutlineRuntimeAssets) the CCTV feed draws through;
-    // Core 1.0.14 supplies Outline.opacity, which carries the halo's pop-in and fade (docs/CCTV_OPERATIONS.md "Outline effect").
-    [BepInDependency(CorePlugin.PluginGuid, "1.0.14")]
+    // Core 1.0.14 supplies Outline.opacity, which carries the halo's pop-in and fade (docs/CCTV_OPERATIONS.md "Outline effect");
+    // Core 1.0.16 supplies BindingLabel, which names the player's bound keys in every CCTV prompt;
+    // Core 1.0.17 supplies HudRoundEndCard.Encloses, which keeps the station focus off the round-end card.
+    [BepInDependency(CorePlugin.PluginGuid, "1.0.17")]
     [BepInDependency("com.y4ngz.interactions", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.rune580.LethalCompanyInputUtils", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.sigurd.csync", BepInDependency.DependencyFlags.HardDependency)]
@@ -56,7 +58,7 @@ namespace LethalCCTV
     {
         public const string PluginGuid = "com.y4ngz.company.lethalcctv";
         public const string PluginName = "LethalCCTV";
-        public const string PluginVersion = "1.3.4";
+        public const string PluginVersion = "1.3.8";
 
         /// <summary>
         /// This build's wire-protocol revision for the module handshake. Covers

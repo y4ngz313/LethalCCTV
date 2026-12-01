@@ -9,6 +9,7 @@ using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Shared;
+using Y4NGZCompany.ShipSystems.Surveillance;
 using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Facility.Cameras
@@ -50,6 +51,57 @@ namespace Y4NGZCompany.Facility.Cameras
                     materials[materialIndex] = CreateRuntimeImportedMaterial(materials[materialIndex], lensSlot);
                 }
                 renderer.sharedMaterials = materials;
+            }
+        }
+
+        private static bool s_sharedWarmed;
+
+        /// <summary>True until <see cref="WarmSharedAssets"/> has run once while the props are on.</summary>
+        internal static bool SharedWarmPending =>
+            !s_sharedWarmed && SurveillanceBootstrap.Config != null
+            && SurveillanceBootstrap.Config.PhysicalCameraVisualsEnabled.Value;
+
+        // Builds what every prop shares (the runtime replacement materials, the lens dot
+        // material, the spark material and the first particle system) through the same calls a
+        // prop build makes, so the camera pass's prop slices only find them cached. The throwaway
+        // instance sits under an inactive root: nothing on it runs or renders.
+        internal static void WarmSharedAssets()
+        {
+            s_sharedWarmed = true;
+            long startedAt = CctvChildTiming.Start();
+            GameObject instanceRoot = null;
+            GameObject sparksHost = null;
+            try
+            {
+                EnsureLensMaterial();
+                GameObject prefab = PhysicalCameraVisualLoader.TryLoad();
+                if (prefab != null)
+                {
+                    instanceRoot = new GameObject("LethalCCTV_CameraVisualWarm");
+                    instanceRoot.SetActive(false);
+                    GameObject instance = Object.Instantiate(prefab, instanceRoot.transform);
+                    instance.name = "SecurityCameraPrefab";
+                    RepairImportedMaterials(instance);
+                }
+                else
+                {
+                    EnsureBodyMaterial();
+                    EnsureDarkMaterial();
+                }
+                startedAt = CctvChildTiming.Record("CCTVCameraVisual.Warm.Materials", startedAt);
+
+                sparksHost = new GameObject("LethalCCTV_CameraSparksWarm");
+                FacilitySparksEffectBuilder.BuildSparks(sparksHost.transform, "CameraWarmSparks");
+                CctvChildTiming.Record("CCTVCameraVisual.Warm.Sparks", startedAt);
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][CameraVisual] shared warm-up failed; the first prop build pays for it. {ex}");
+            }
+            finally
+            {
+                if (instanceRoot != null) Object.DestroyImmediate(instanceRoot);
+                if (sparksHost != null) Object.DestroyImmediate(sparksHost);
             }
         }
 

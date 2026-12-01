@@ -216,10 +216,33 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (graphics == null || graphics.Length == 0)
                 return;
 
-            _lowerLeftSuppressedGraphics = graphics;
-            _lowerLeftSuppressedGraphicStates = new bool[graphics.Length];
+            // Filter out LethalCCTV's own graphics once at capture time so the
+            // reassert hot path never marshals transform.name strings (#2166).
+            var filtered = new List<Graphic>(graphics.Length);
             for (int i = 0; i < graphics.Length; i++)
-                _lowerLeftSuppressedGraphicStates[i] = graphics[i] != null && graphics[i].enabled;
+            {
+                Graphic graphic = graphics[i];
+                if (graphic == null)
+                    continue;
+                if (graphic.transform != null &&
+                    CctvUnmannedPerfPolicy.IsOwnedLowerLeftGraphicName(graphic.transform.name))
+                {
+                    continue;
+                }
+                filtered.Add(graphic);
+            }
+
+            if (filtered.Count == 0)
+            {
+                _lowerLeftSuppressedGraphics = Array.Empty<Graphic>();
+                _lowerLeftSuppressedGraphicStates = Array.Empty<bool>();
+                return;
+            }
+
+            _lowerLeftSuppressedGraphics = filtered.ToArray();
+            _lowerLeftSuppressedGraphicStates = new bool[_lowerLeftSuppressedGraphics.Length];
+            for (int i = 0; i < _lowerLeftSuppressedGraphics.Length; i++)
+                _lowerLeftSuppressedGraphicStates[i] = _lowerLeftSuppressedGraphics[i].enabled;
         }
 
         private static void SetSuppressedLowerLeftGraphics(bool enabled)
@@ -232,12 +255,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Graphic graphic = _lowerLeftSuppressedGraphics[i];
                 if (graphic == null)
                     continue;
-
-                if (graphic.transform != null &&
-                    graphic.transform.name.StartsWith("LethalCCTV_", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
 
                 if (graphic.enabled != enabled)
                     graphic.enabled = enabled;
@@ -367,6 +384,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _nextReassertAt = 0f;
                 _nextFullSuppressionAt = 0f;
                 _nextFastMaterialVerifyAt = 0f;
+                _lastAfterVanillaUpdateReassertFrame = -1;
+                _lastAfterVanillaLateUpdateReassertFrame = -1;
                 _forceFastMaterialVerify = false;
                 _lastCompositorRenderAt = 0f;
                 _compositorDirty = true;

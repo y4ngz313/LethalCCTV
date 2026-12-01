@@ -637,6 +637,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationCameraControlActive = false;
             _stationCameraControlEnablePending = false;
             _stationCameraControlEnableAt = 0f;
+            _stationZoom = default;
+            _zoomBindingsChanged = false;
             _stationRadarLookBlend = 0f;
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;

@@ -24,6 +24,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// same shape as the existing 0.2s FullSuppression/FastMaterialVerify intervals.</summary>
         private const float FastReassertIntervalSeconds = 0.1f;
         private static float _nextFastReassertAt;
+        private static int _lastAfterVanillaUpdateReassertFrame = -1;
+        private static int _lastAfterVanillaLateUpdateReassertFrame = -1;
         private static bool _stoodDownForQuotaPresentation;
         private static bool _stoodDownForExternalMonitorTakeover;
 
@@ -147,15 +149,29 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        internal static void ReassertCctvScreenOwnershipAfterVanilla()
+        internal static void ReassertCctvScreenOwnershipAfterVanilla(bool isLateUpdate = true)
         {
-            if (!_cctvModeActive)
+            int frame = Time.frameCount;
+            int lastPhaseFrame = isLateUpdate
+                ? _lastAfterVanillaLateUpdateReassertFrame
+                : _lastAfterVanillaUpdateReassertFrame;
+            if (!CctvUnmannedPerfPolicy.ShouldRunAfterVanillaOwnershipReassert(
+                _cctvModeActive,
+                _leftRenderTexture != null || _rightRenderTexture != null,
+                _wasMonitorVisible,
+                MonitorFocus.IsFocused,
+                frame,
+                lastPhaseFrame))
+            {
                 return;
-            if (_leftRenderTexture == null && _rightRenderTexture == null)
-                return;
+            }
 
+            if (isLateUpdate)
+                _lastAfterVanillaLateUpdateReassertFrame = frame;
+            else
+                _lastAfterVanillaUpdateReassertFrame = frame;
             // force: this is the event-driven hook fired right after a patched vanilla
-            // writer ran; it must never be absorbed by the polled-cadence gate.
+            // writer ran while the wall is observable; it must not wait for the polled gate.
             ReassertCctvScreenOwnershipFast(Time.unscaledTime, force: true);
         }
 
@@ -444,6 +460,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _leftSwitchFlashUntil = 0f;
             _lastLeftCameraLabel = null;
             _lastLeftPageLabel = null;
+            _lastAfterVanillaUpdateReassertFrame = -1;
+            _lastAfterVanillaLateUpdateReassertFrame = -1;
             _cctvModeActive = false;
             _loggedWaitingForTarget = false;
             _loggedCreated = false;
@@ -522,6 +540,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // because RefreshLeftCameraAndPageLabels sees no change to apply.
             _lastLeftCameraLabel = null;
             _lastLeftPageLabel = null;
+            _lastAfterVanillaUpdateReassertFrame = -1;
+            _lastAfterVanillaLateUpdateReassertFrame = -1;
             // The blank is a property of the CURRENT textures; a rig rebuild
             // hands out fresh ones, so drop the latch and let the power gate
             // re-clear them on the next unpowered tick.

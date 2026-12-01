@@ -167,6 +167,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 || protectedRoot.IsChildOf(candidate);
         }
 
+        /// <summary>
+        /// True when <paramref name="candidate"/> is round-end presentation or sits inside it: vanilla's
+        /// <paramref name="endgameStats"/> (the report, XP and fines pages) or a live round-end card. Each keeps its own
+        /// visibility: vanilla's Animator drives the pages, and the card repairs its own hide, which a held group refuses.
+        /// The focus scan never takes such a candidate. One that only encloses it stays admitted: hiding an ancestor
+        /// never raises a hidden child.
+        /// </summary>
+        internal static bool IsRoundEndPresentation(Transform candidate, Transform endgameStats)
+        {
+            if (candidate == null)
+                return false;
+
+            return (endgameStats != null && candidate.IsChildOf(endgameStats)) || HudRoundEndCard.Encloses(candidate);
+        }
+
         // Held groups are matched by reference, as the registry matches them, so a group destroyed
         // while held still clears out of the set.
         private sealed class ReferenceComparer : IEqualityComparer<CanvasGroup>

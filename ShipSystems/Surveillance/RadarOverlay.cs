@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using DunGen;
 using GameNetcodeStuff;
+using Unity.Collections;
 using Y4NGZCompany.Facility.Cameras;
 using UnityEngine;
 
@@ -64,8 +65,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _footprintsReady;
         private static readonly HashSet<Tile> _seenTiles = new HashSet<Tile>();
         private static Texture2D _mapTexture;
-        private static Color32[] _pixels;
-        private static Color32[] _staticPixels;
+        private static NativeArray<Color32> _pixels;
+        private static NativeArray<Color32> _staticPixels;
         private static MapBounds _cachedBounds;
         private const int EXTERIOR_STATIC_LAYER_INDEX = int.MinValue + 1;
         private static float BlipScale => Mathf.Clamp(
@@ -97,7 +98,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static long _outlinesTicks;
         private static long _labelCopyTicks;
         private static long _copyDynamicTicks;
-        private static long _setPixelsTicks;
         private static long _applyTicks;
         private static long _footprintTicks;
         private static long _contractMarkersTicks;
@@ -120,12 +120,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // The round-start prewarm, stepped once per frame from LateUpdate.
         // The publish tail is three stages: the static layer is copied into the private
         // buffer in row chunks, the dynamic layer is drawn one layer per unit, and only then does
-        // the buffer go to the texture, in one SetPixels32/Apply.
+        // the buffer, a live view of the texture's CPU data, go to the GPU in one Apply.
         private enum PrewarmStage
         {
             Idle,
             Footprints,
             Texture,
+            StaticBuffer,
             StaticLayer,
             ContractMarkers,
             FacilityMarkers,
@@ -250,7 +251,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _contractMarkersTicks = 0L;
             _facilityMarkersTicks = 0L;
             _copyDynamicTicks = 0L;
-            _setPixelsTicks = 0L;
             _applyTicks = 0L;
             _prewarmFrames = 0;
             _prewarmWorkTicks = 0L;
@@ -318,12 +318,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return false;
                 }
                 case PrewarmStage.Texture:
-                {
-                    // The 7 MB pixel buffers and the texture (2.76 ms) get their own slice;
-                    // the static raster starts on the next one. A later round that finds them
+                    // The texture and the static buffer each get their own slice; the static
+                    // raster starts on the one after the buffer. A later round that finds them
                     // allocated goes straight on.
-                    bool allocating = _mapTexture == null || _pixels == null || _staticPixels == null;
-                    EnsureTexture();
+                    if (!HasMapTexture)
+                    {
+                        CreateMapTexture();
+                        _prewarmStage = PrewarmStage.StaticBuffer;
+                        return false;
+                    }
+                    goto case PrewarmStage.StaticBuffer;
+                case PrewarmStage.StaticBuffer:
+                {
+                    bool allocating = !_staticPixels.IsCreated;
+                    if (allocating) CreateStaticBuffer();
                     ResolveDynamicView(out bool isInterior, out _, out _);
                     ResolveStaticLayerFloor(isInterior, out bool hasActiveFloor, out int activeFloorRank, out int activeFloorIndex);
                     BeginStaticRaster(hasActiveFloor, activeFloorRank, activeFloorIndex);
@@ -425,7 +433,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (unitStartedAt >= deadline) return false;
                 int endRow = Mathf.Min(MAP_TEXTURE_HEIGHT, _publishCursor + PUBLISH_COPY_ROWS_PER_UNIT);
                 int start = _publishCursor * MAP_TEXTURE_WIDTH;
-                System.Array.Copy(_staticPixels, start, _pixels, start, (endRow - _publishCursor) * MAP_TEXTURE_WIDTH);
+                NativeArray<Color32>.Copy(_staticPixels, start, _pixels, start, (endRow - _publishCursor) * MAP_TEXTURE_WIDTH);
                 int rows = endRow - _publishCursor;
                 _publishCursor = endRow;
                 _copyDynamicTicks += System.Diagnostics.Stopwatch.GetTimestamp() - unitStartedAt;
@@ -504,7 +512,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 $"label+copy={TicksToMs(_labelCopyTicks):0.0}ms contractMarkers={TicksToMs(_contractMarkersTicks):0.0}ms " +
                 $"facilityMarkers={TicksToMs(_facilityMarkersTicks):0.0}ms " +
                 $"tail: copy+dynamic={TicksToMs(_copyDynamicTicks):0.0}ms " +
-                $"setPixels={TicksToMs(_setPixelsTicks):0.0}ms apply={TicksToMs(_applyTicks):0.0}ms; " +
+                $"apply={TicksToMs(_applyTicks):0.0}ms; " +
                 $"footprints={_tileFootprints.Count} (#1433, #1478)");
         }
 
@@ -606,8 +614,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 UnityEngine.Object.Destroy(_mapTexture);
                 _mapTexture = null;
             }
-            _pixels = null;
-            _staticPixels = null;
+            _pixels = default;
+            if (_staticPixels.IsCreated) _staticPixels.Dispose();
+            _staticPixels = default;
             _dirty = true;
             _dirtyRevision++;
             _staticDirty = true;
@@ -615,9 +624,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             VanillaRadarFeed.Shutdown();
         }
 
+        private static bool HasMapTexture => _mapTexture != null && _pixels.IsCreated;
+
         private static void EnsureTexture()
         {
-            if (_mapTexture != null && _pixels != null && _staticPixels != null) return;
+            if (!HasMapTexture) CreateMapTexture();
+            if (!_staticPixels.IsCreated) CreateStaticBuffer();
+        }
+
+        // The pixel buffer is a view of the texture's CPU data, so a write lands in the texture
+        // and Apply uploads it. Its first content is never read: the static raster's background
+        // fill covers every row before the first copy into the static layer.
+        private static void CreateMapTexture()
+        {
             long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             _mapTexture = new Texture2D(MAP_TEXTURE_WIDTH, MAP_TEXTURE_HEIGHT, TextureFormat.RGBA32, false)
             {
@@ -625,13 +644,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 filterMode = FilterMode.Point,
                 wrapMode = TextureWrapMode.Clamp,
             };
-            _pixels = new Color32[MAP_TEXTURE_WIDTH * MAP_TEXTURE_HEIGHT];
-            _staticPixels = new Color32[MAP_TEXTURE_WIDTH * MAP_TEXTURE_HEIGHT];
+            _pixels = _mapTexture.GetPixelData<Color32>(0);
             _dirty = true;
             _dirtyRevision++;
             _staticDirty = true;
-            _allocTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
+            _allocTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
             CctvChildTiming.Record("Radar.Prewarm.Texture", startedAt);
+        }
+
+        private static void CreateStaticBuffer()
+        {
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _staticPixels = new NativeArray<Color32>(
+                MAP_TEXTURE_WIDTH * MAP_TEXTURE_HEIGHT, Allocator.Persistent, NativeArrayOptions.ClearMemory);
+            _staticDirty = true;
+            _allocTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
+            CctvChildTiming.Record("Radar.Prewarm.StaticBuffer", startedAt);
         }
 
         private static void BeginFootprints()
@@ -958,7 +986,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             long tailStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            System.Array.Copy(_staticPixels, _pixels, _pixels.Length);
+            _pixels.CopyFrom(_staticPixels);
             MapBounds bounds = _cachedBounds;
             MarkerLayout.Clear();
             hasActiveFloor = dynamicHasFloor;
@@ -1043,8 +1071,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             pixels = Vector2.zero;
             if (!IsMapPublished) return false;
-            // The buffer row is already the displayed y-up coordinate: SetPixels32 stores row 0
-            // at the texture's bottom, and both RawImages show the map unflipped.
+            // The buffer row is already the displayed y-up coordinate: the texture's CPU data
+            // stores row 0 at its bottom, and both RawImages show the map unflipped.
             Vector2Int pixel = WorldToPixel(world, _cachedBounds);
             pixels = new Vector2(pixel.x, pixel.y);
             return true;
@@ -1056,11 +1084,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void CommitMapPixels()
         {
-            long setPixelsStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            _mapTexture.SetPixels32(_pixels);
             long applyStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            _setPixelsTicks = applyStartedAt - setPixelsStartedAt;
-            CctvChildTiming.Record("Radar.Publish.SetPixels32", setPixelsStartedAt);
             _mapTexture.Apply(updateMipmaps: false, makeNoLongerReadable: false);
             _applyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - applyStartedAt;
             CctvChildTiming.Record("Radar.Publish.Apply", applyStartedAt);
@@ -1183,7 +1207,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         DrawFloorLabel(_cachedBounds, _rasterHasActiveFloor, _rasterActiveFloorRank);
                     int endRow = Mathf.Min(MAP_TEXTURE_HEIGHT, _rasterCursor + LABEL_COPY_ROWS_PER_UNIT);
                     int start = _rasterCursor * MAP_TEXTURE_WIDTH;
-                    System.Array.Copy(_pixels, start, _staticPixels, start, (endRow - _rasterCursor) * MAP_TEXTURE_WIDTH);
+                    NativeArray<Color32>.Copy(_pixels, start, _staticPixels, start, (endRow - _rasterCursor) * MAP_TEXTURE_WIDTH);
                     _rasterCursor = endRow;
                     if (endRow < MAP_TEXTURE_HEIGHT) return;
                     _cachedFloorIndex = _rasterActiveFloorIndex;
@@ -1605,10 +1629,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             DrawThickLine(left.x, left.y, rightPx.x, rightPx.y, COLOR_BRIDGE, radius: 1);
         }
 
-        private static void FillRows(Color32 color, int startRow, int endRow)
+        private static unsafe void FillRows(Color32 color, int startRow, int endRow)
         {
-            int end = endRow * MAP_TEXTURE_WIDTH;
-            for (int i = startRow * MAP_TEXTURE_WIDTH; i < end; i++) _pixels[i] = color;
+            int pixelCount = (endRow - startRow) * MAP_TEXTURE_WIDTH;
+            if (pixelCount <= 0) return;
+            var first = (Color32*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(_pixels) + startRow * MAP_TEXTURE_WIDTH;
+            Unity.Collections.LowLevel.Unsafe.UnsafeUtility.MemCpyReplicate(first, &color, sizeof(Color32), pixelCount);
         }
 
         private static void DrawGrid()

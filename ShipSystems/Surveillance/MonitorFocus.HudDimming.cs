@@ -570,6 +570,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Transform focusControlsOverlay = CCTVFocusControlsOverlay.RootTransform;
             if (CctvFocusHudHold.TouchesProtected(transform, focusControlsOverlay))
                 return true;
+            HUDManager hud = HUDManager.Instance;
+            Animator endgameStats = hud != null ? hud.endgameStatsAnimator : null;
+            if (CctvFocusHudHold.IsRoundEndPresentation(transform, endgameStats != null ? endgameStats.transform : null))
+                return true;
 
             return WouldDimPlayerScreenTexture(transform);
         }

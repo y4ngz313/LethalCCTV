@@ -57,9 +57,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
+        /// The font the chrome labels use, resolved on its own frame: the first resolve of the
+        /// session scans the loaded font assets, which the material and TMP setup of
+        /// <see cref="WarmFocusChromeFont"/> must not share a frame with. A missing font skips
+        /// the warm; CreateFocusChromeLabels reports it.
+        /// </summary>
+        private static void ResolveFocusChromeFont(SpawnBuild b)
+        {
+            b.FocusChromeFontAsset = ResolveTMPFontAsset();
+            b.Stage = b.FocusChromeFontAsset != null ? SpawnStage.FocusChromeFontWarm : SpawnStage.FocusChromeLabels;
+        }
+
+        /// <summary>
         /// The first TextMeshPro of the session carries a large one-time TMP setup cost, so the
         /// warm is three stages on
-        /// three gate frames: this one builds the one font material every chrome label shares
+        /// three gate frames, after <see cref="ResolveFocusChromeFont"/>: this one builds the one
+        /// font material every chrome label shares
         /// (cull-off, so no label instances <c>tmp.fontMaterial</c> of its own) and the hidden
         /// warm label with the exact font, bold style and material (TMP component setup and font
         /// definition read); <see cref="WarmFocusChromeFontAtlas"/> populates a dynamic glyph atlas;
@@ -68,16 +81,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static void WarmFocusChromeFont(SpawnBuild b)
         {
-            long childStartedAt = CctvChildTiming.Start();
-            TMP_FontAsset fontAsset = ResolveTMPFontAsset();
+            TMP_FontAsset fontAsset = b.FocusChromeFontAsset;
             if (fontAsset == null)
             {
-                // CreateFocusChromeLabels reports the missing font; the warm has nothing to do.
                 b.Stage = SpawnStage.FocusChromeLabels;
                 return;
             }
-            childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Resolve", childStartedAt);
-
+            long childStartedAt = CctvChildTiming.Start();
             Material fontMaterial = EnsureFocusChromeFontMaterial(b, fontAsset);
             childStartedAt = CctvChildTiming.Record("QuadMonitor.Spawn.FocusChromeFontWarm.Material", childStartedAt);
 

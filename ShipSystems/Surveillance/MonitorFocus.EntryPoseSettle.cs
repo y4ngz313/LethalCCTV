@@ -239,13 +239,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
+        private static Transform ResolveCameraContainerTransform(PlayerControllerB player)
+        {
+            if (player == null)
+                return null;
+            if (player.cameraContainerTransform != null)
+                return player.cameraContainerTransform;
+            if (player.gameplayCamera != null && player.gameplayCamera.transform.parent != null)
+                return player.gameplayCamera.transform.parent;
+            return null;
+        }
+
         private static StationPlayerPoseSnapshot CaptureStationPlayerPoseSnapshot(PlayerControllerB player)
         {
             if (player == null)
                 return default;
 
             bool hadController = player.thisController != null;
-            bool cameraBaselineCaptured = player.gameplayCamera != null;
+            // Capture the camera container rather than gameplayCamera.transform so FPV's
+            // transient local camera shift is never baked into the station handback baseline.
+            Transform cameraContainer = ResolveCameraContainerTransform(player);
+            bool cameraBaselineCaptured = cameraContainer != null;
             return new StationPlayerPoseSnapshot
             {
                 Valid = true,
@@ -269,7 +283,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 WasCrouching = player.isCrouching,
                 CameraBaselineCaptured = cameraBaselineCaptured,
                 CameraPlayerLocalPosition = cameraBaselineCaptured
-                    ? player.transform.InverseTransformPoint(player.gameplayCamera.transform.position)
+                    ? player.transform.InverseTransformPoint(cameraContainer.position)
                     : Vector3.zero,
             };
         }

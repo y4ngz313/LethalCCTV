@@ -30,9 +30,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // large authored offsets that would land the button outside the ship.
         private const string TemplateChildName = "ButtonContainer/ButtonAnimContainer";
         private const string RedButtonChildName = "RedButton";
-        // "[LMB]" is the vanilla interact placeholder the game rewrites to the
-        // player's bound interact key when it renders a hover tip.
-        private const string HoverTip = "View cameras : [LMB]";
         private const string GlassChildName = "ButtonGlass";
         // Vanilla ButtonGlassOpen end pose of the glass' local euler angles.
         private static readonly Vector3 GlassOpenEuler = new Vector3(-180f, 291.843f, -180f);
@@ -267,7 +264,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (CCTVMonitorFeedSync.IsEntryAvailable(out string reason))
             {
                 _trigger.interactable = true;
-                _trigger.hoverTip = HoverTip;
+                _trigger.hoverTip = CCTVVanillaMonitorButtons.EntryHoverTip;
             }
             else
             {
@@ -423,7 +420,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             _listener = OnPressed;
             _trigger.onInteract.AddListener(_listener);
-            _trigger.hoverTip = HoverTip;
+            _trigger.hoverTip = CCTVVanillaMonitorButtons.EntryHoverTip;
             _trigger.interactable = true;
         }
 

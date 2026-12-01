@@ -153,9 +153,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // "replaced" runs INSIDE the next EnterFocus (folding yaw
                 // mid-intro), "shutdown" has no tick left to drain the
                 // reassert, and a dead player's camera belongs to the
-                // death/spectate transition.
+                // death/spectate transition. A session that ends while the
+                // focus view still drives the camera (an Interactions-side
+                // stop, a failed exit begin, an exit clip that outruns the
+                // glide) still has cameraUp at the focus view's pitch; the
+                // handback writes cameraUp and enforces the invariant itself.
                 if (IsFinalSessionEndReason(reason) &&
                     !string.Equals(reason, "shutdown", StringComparison.Ordinal) &&
+                    !MonitorFocus.IsPhysicalFocusViewActive &&
                     sessionPlayer != null &&
                     !sessionPlayer.isPlayerDead &&
                     sessionPlayer.isPlayerControlled)

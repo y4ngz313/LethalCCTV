@@ -1,6 +1,7 @@
 ﻿using BepInEx.Configuration;
 using BepInEx.Logging;
 using Y4NGZCompany.Facility.Mainframe;
+using Y4NGZCompany.ShipSystems.Surveillance;
 
 namespace Y4NGZCompany.Bootstrap
 {
@@ -89,6 +90,7 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<float> CctvSecurityMarkDurationSeconds;
         internal static ConfigEntry<bool> CctvSecurityShutdownClosesSecurityDoors;
 
+        internal static ConfigEntry<float> MainframeAudioVolume;
         internal static ConfigEntry<float> MainframeSpawnSuppressMinutes;
         internal static ConfigEntry<float> MainframeScrapScanCooldownSeconds;
         internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyLogin;
@@ -391,6 +393,16 @@ namespace Y4NGZCompany.Bootstrap
                 new ConfigDescription(
                     "When an alarm goes off the facility lights stay out for the whole alarm, and for at least this many seconds. At the default of 5 even a very short alarm keeps the lights off for 5 seconds. Your own setting.",
                     new AcceptableValueRange<float>(0f, 8f)));
+
+            MainframeAudioVolume = config.Bind(
+                MainframeSection,
+                "Mainframe Audio Volume",
+                MainframeAudioPolicy.DefaultVolumeSetting,
+                new ConfigDescription(
+                    "How loud the facility mainframe's terminal sounds and fan hum are, from 0 (silent) to 2 (twice as loud). The default is 1. Your own setting.",
+                    new AcceptableValueRange<float>(
+                        MainframeAudioPolicy.MinVolumeSetting,
+                        MainframeAudioPolicy.MaxVolumeSetting)));
 
             MainframeSpawnSuppressMinutes = config.Bind(
                 MainframeSection,

@@ -132,6 +132,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             (!_physicalFocusViewActive || !_focusViewAnimating);
         // True from the exit glide start until cleanup finishes; ExitFocus is a no-op then.
         internal static bool IsFocusExitInProgress => _isExitingFocus || _focusViewExitPending;
+        // True while the focus view drives the gameplay camera; EndPhysicalFocusView
+        // writes the handback cameraUp, enforces the exit camera invariant and clears it.
+        internal static bool IsPhysicalFocusViewActive => _physicalFocusViewActive;
         /// <summary>
         /// Hitch-clamped elapsed seconds of the enter camera path, or -1 when
         /// the enter path is not animating. The authored hand table and the
@@ -445,7 +448,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             public Renderer Renderer;
             public bool WasEnabled;
-            public Material[] SharedMaterials;
             public ShadowCastingMode ShadowCastingMode;
             public bool ReceiveShadows;
             public bool ForceRenderingOff;
@@ -462,6 +464,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static readonly List<LocalRendererState> _focusHiddenLocalRenderers = new List<LocalRendererState>();
         private static readonly List<LocalRendererState> _focusForcedLocalRenderers = new List<LocalRendererState>();
+        private static bool _obstructorMaskEntryCrouching;
         private static bool _localFirstPersonArmsActiveLogged;
         private static bool _firstPersonArmsCameraPoseCaptured;
         private static Transform _firstPersonArmsCameraPoseRoot;

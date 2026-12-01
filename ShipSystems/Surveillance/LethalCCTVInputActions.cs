@@ -20,13 +20,14 @@ using Y4NGZCompany.Bootstrap;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     // [InputAction] does not stack on a single property: two separate properties wire
-    // E and Escape independently and both subscribe to the same handler.
+    // the two exit keys independently and both subscribe to the same handler. The property
+    // names are the saved identity of a player's rebinds; the Name is only the menu text.
     internal class LethalCCTVInputActions : LcInputActions
     {
-        [InputAction(KeyboardControl.E, Name = "Exit CCTV Focus (E)")]
+        [InputAction(KeyboardControl.E, Name = "Exit CCTV Focus")]
         public InputAction ExitFocusKeyE { get; set; }
 
-        [InputAction(KeyboardControl.Escape, Name = "Exit CCTV Focus (Escape)")]
+        [InputAction(KeyboardControl.Escape, Name = "Exit CCTV Focus (Alternate)")]
         public InputAction ExitFocusKeyEscape { get; set; }
 
         // Left/Right cycle the active pane (the pane that mouselook drives); Up/Down
@@ -43,8 +44,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         [InputAction(KeyboardControl.DownArrow, Name = "CCTV Navigate Down")]
         public InputAction PageNext { get; set; }
 
-        // PageUp/PageDown step the camera list; with the radar focused (Space held)
-        // they move the radar floor tab instead and the arrows pick a camera by direction.
+        // PageUp/PageDown step the camera list; with the radar view held they move the
+        // radar floor tab instead and the arrows pick a camera by direction.
         [InputAction("<Keyboard>/pageUp", Name = "CCTV Page Up")]
         public InputAction PageUpKey { get; set; }
 
@@ -57,11 +58,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         [InputAction(KeyboardControl.V, Name = "CCTV Walkie Push To Talk")]
         public InputAction WalkiePushToTalk { get; set; }
 
-        // Bound to no handler; it stays so the keybind menu does not change. H is free in vanilla
-        // and unused by every other focus-mode binding above (E/ESC, arrows, ENTER, LMB, V) as
-        // well as SPACE/RMB, which are handled outside this asset.
-        [InputAction("<Keyboard>/h", Name = "CCTV Toggle Controls Overlay")]
-        public InputAction ToggleControlsOverlayKey { get; set; }
+        [InputAction("<Keyboard>/space", Name = "CCTV Radar View (Hold)")]
+        public InputAction RadarHold { get; set; }
 
+        // InputUtils turns scroll/up and scroll/down into buttons, so a wheel notch is a press.
+        [InputAction("<Mouse>/scroll/up", Name = "CCTV Zoom In")]
+        public InputAction ZoomIn { get; set; }
+
+        [InputAction("<Mouse>/scroll/down", Name = "CCTV Zoom Out")]
+        public InputAction ZoomOut { get; set; }
     }
 }

@@ -13,20 +13,51 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     }
 
     /// <summary>
-    /// Unity-free rules behind the mainframe audio (#1741): what is allowed to make a sound, how
-    /// often, and which clip folder wins. MainframeAudio and MainframeTerminalPages call these so the
-    /// regression suite can run the same rules without a game.
+    /// Unity-free rules behind the mainframe audio: calibrated per-cue scalars, volume scaling,
+    /// transition suppression, typing rate limits and clip search order. MainframeAudio and
+    /// MainframeTerminalPages call these so the regression suite runs the exact shipped rules.
     /// </summary>
     internal static class MainframeAudioPolicy
     {
         internal const string ClipSubfolder = "Mainframe";
 
-        internal const float TypingVolume = 0.30f;
+        // Per-cue base volume scalars applied over disk-normalized clips (~-1 dBFS peak) so
+        // mainframe playback sits alongside vanilla TerminalAudio and MonitorFocus cues.
+        internal const float ScreenTransitionVolume = 0.12f;
+        internal const float PowerOffVolume = 0.12f;
+        internal const float NavigateVolume = 0.06f;
+        internal const float SelectVolume = 0.08f;
+        internal const float HackStartVolume = 0.10f;
+        internal const float HackProgressVolume = 0.08f;
+        internal const float HackSuccessVolume = 0.10f;
+        internal const float HackFailVolume = 0.09f;
+        internal const float IdleBeepVolume = 0.04f;
+        internal const float FanLoopVolume = 0.045f;
+
+        internal const float TypingVolume = 0.14f;
         internal const double TypingMinIntervalSeconds = 0.045;
         internal const int TypingVoiceCount = 2;
 
+        internal const float MinVolumeSetting = 0f;
+        internal const float MaxVolumeSetting = 2f;
+        internal const float DefaultVolumeSetting = 1f;
+
         internal const float IdleBeepMinSeconds = 20f;
         internal const float IdleBeepMaxSeconds = 40f;
+
+        /// <summary>Applies the user-facing Mainframe Audio Volume multiplier to a base cue scalar,
+        /// clamping the setting to [0, 2] and the resulting AudioSource volume to [0, 1].</summary>
+        internal static float ScaleVolume(float baseVolume, float volumeMultiplier)
+        {
+            if (float.IsNaN(baseVolume) || float.IsNaN(volumeMultiplier))
+                return 0f;
+
+            float clampedMultiplier = volumeMultiplier < MinVolumeSetting
+                ? MinVolumeSetting
+                : (volumeMultiplier > MaxVolumeSetting ? MaxVolumeSetting : volumeMultiplier);
+            float scaled = baseVolume * clampedMultiplier;
+            return scaled < 0f ? 0f : (scaled > 1f ? 1f : scaled);
+        }
 
         /// <summary>A keystroke is audible only in the local operator's session and only when it
         /// changed the prompt: letters, digits, space and Backspace edit it; arrows, Enter, Escape,
@@ -37,9 +68,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>The screen sweep plays when the page kind changes (or on the first page of a
-        /// session), not when the same page re-renders under a bumped version.</summary>
-        internal static bool ShouldPlayTransition(MainframeTerminalPage? lastSoundedPage, MainframeTerminalPage page)
+        /// session), except when an action cue already sounded on the same frame or when the same
+        /// page re-renders under a bumped version.</summary>
+        internal static bool ShouldPlayTransition(
+            MainframeTerminalPage? lastSoundedPage,
+            MainframeTerminalPage page,
+            bool actionCuePlayedThisFrame = false)
         {
+            if (actionCuePlayedThisFrame)
+                return false;
+
             return !lastSoundedPage.HasValue || lastSoundedPage.Value != page;
         }
 

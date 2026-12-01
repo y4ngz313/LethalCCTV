@@ -10,7 +10,7 @@ using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
-using Y4NGZCompany.Core;
+using Y4NGZCore.Bindings;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Facility.Security;
 using Y4NGZCompany.Facility.Stash;
@@ -92,6 +92,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private float _nextLockerCount;
         private int _lockersSealed;
         private int _lockersTotal;
+        // The vanilla Interact action the locked and menu pages name; kept once found.
+        private InputAction _interactAction;
         private int _finger;
 
         private bool _session;
@@ -275,40 +277,54 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             _flow.OnActionBegan(kind, token, board, difficulty, _mainframe.IsLocalActionSession(token));
-            if (_session)
-                _audio?.PlayHackStart();
-            Render(force: true);
+            bool playedActionCue = false;
+            if (_session && _audio != null)
+            {
+                _audio.PlayHackStart();
+                playedActionCue = true;
+            }
+            Render(force: true, suppressTransitionSound: playedActionCue);
         }
 
         private void OnActionAttempt(MainframeAction kind, uint token, int attemptsLeft, int likeness, string word)
         {
             _flow.OnActionAttempt(kind, token, attemptsLeft, likeness, word);
-            if (_session)
-                _audio?.PlayHackFail();
-            Render(force: true);
+            bool playedActionCue = false;
+            if (_session && _audio != null)
+            {
+                _audio.PlayHackFail();
+                playedActionCue = true;
+            }
+            Render(force: true, suppressTransitionSound: playedActionCue);
         }
 
         private void OnBracketUsed(MainframeAction kind, uint token, int bracketIndex, MainframeBracketEffect effect, int attemptsLeft)
         {
             _flow.OnBracketUsed(kind, token, bracketIndex, effect, attemptsLeft);
-            if (_session)
-                _audio?.PlayHackProgress();
-            Render(force: true);
+            bool playedActionCue = false;
+            if (_session && _audio != null)
+            {
+                _audio.PlayHackProgress();
+                playedActionCue = true;
+            }
+            Render(force: true, suppressTransitionSound: playedActionCue);
         }
 
         private void OnActionCompleted(MainframeAction kind, uint token, bool success, string resultText)
         {
             bool wasLive = _flow.Game != null && _flow.Game.Kind == kind && _flow.Game.Token == token;
             _flow.OnActionCompleted(kind, token, success, resultText, Time.unscaledTime);
-            if (wasLive && _session)
+            bool playedActionCue = false;
+            if (wasLive && _session && _audio != null)
             {
                 if (success)
-                    _audio?.PlayHackSuccess();
+                    _audio.PlayHackSuccess();
                 else
-                    _audio?.PlayLockedOut();
+                    _audio.PlayLockedOut();
+                playedActionCue = true;
             }
 
-            Render(force: true);
+            Render(force: true, suppressTransitionSound: playedActionCue);
         }
 
         private void OnLockoutChanged(float secondsRemaining)
@@ -448,9 +464,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _typed = string.Empty;
             _keystroke?.Invoke(5, 1.3f);
             _flow.Submit(typed, Time.unscaledTime);
-            if (_session && _flow.Page != MainframeTerminalPage.Game)
-                _audio?.PlaySelect();
-            Render(force: true);
+            bool playedActionCue = false;
+            if (_session && _flow.Page != MainframeTerminalPage.Game && _audio != null)
+            {
+                _audio.PlaySelect();
+                playedActionCue = true;
+            }
+            Render(force: true, suppressTransitionSound: playedActionCue);
             WriteField();
         }
 
@@ -553,7 +573,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         // ---- Rendering --------------------------------------------------------------------
 
-        private void Render(bool force)
+        private void Render(bool force, bool suppressTransitionSound = false)
         {
             if (_field == null)
                 return;
@@ -570,8 +590,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _renderedVersion = _flow.PageVersion;
                 _typed = string.Empty;
                 StartTypewriter();
-                if (_session && MainframeAudioPolicy.ShouldPlayTransition(_lastSoundedPage, _flow.Page))
-                    _audio?.PlayScreenTransition();
+                if (_session && _audio != null && MainframeAudioPolicy.ShouldPlayTransition(_lastSoundedPage, _flow.Page, suppressTransitionSound))
+                    _audio.PlayScreenTransition();
                 if (_session)
                     _lastSoundedPage = _flow.Page;
             }
@@ -650,7 +670,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 MoonName = StartOfRound.Instance != null && StartOfRound.Instance.currentLevel != null
                     ? StartOfRound.Instance.currentLevel.PlanetName
                     : null,
-                InteractKey = CctvInteractKey.Token().Trim('[', ']'),
+                InteractKey = BindingLabel.Of(_interactAction ??= BindingLabel.Vanilla("Interact")),
                 SecurityKnown = profile.Known,
                 SecurityActive = profile.Active,
                 SecurityShutdown = profile.Shutdown,
@@ -770,6 +790,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 string stripped = StripComponents(clone);
                 int silenced = SilenceEvents(clone);
                 string hidden = IsolateFieldBranch(clone.transform, fieldTransform, scrollbarTransform);
+                int groupsShown = ShowTextWay(clone.transform, field.textComponent.transform);
 
                 clone.transform.SetParent(_root, false);
                 _screen = (RectTransform)clone.transform;
@@ -786,7 +807,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         "[LethalCCTV][MainframeTerminal] Cloned the ship terminal screen " +
                         $"'{RelativePath(terminal.transform.root, source.transform) ?? source.name}': field='{fieldPath}', " +
                         $"scrollbar='{scrollbarPath ?? "<none>"}', hidden=[{hidden}], stripped=[{stripped}], " +
-                        $"silenced persistent listeners={silenced}, font='{(_text.font != null ? _text.font.name : "<none>")}'.");
+                        $"silenced persistent listeners={silenced}, groups shown={groupsShown}, font='{(_text.font != null ? _text.font.name : "<none>")}'.");
                 }
 
                 return true;
@@ -1151,6 +1172,29 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             root.gameObject.SetActive(true);
             return hidden.ToString();
+        }
+
+        /// <summary>Makes every CanvasGroup from the text up to the copy's root opaque and interactable,
+        /// and returns how many it changed. A ship-terminal session can leave a group on the text's way
+        /// transparent or locked, and the copy would keep it. The scrollbar's own group is left alone.</summary>
+        private static int ShowTextWay(Transform root, Transform text)
+        {
+            int changed = 0;
+            for (Transform node = text; node != null; node = node.parent)
+            {
+                foreach (CanvasGroup group in node.GetComponents<CanvasGroup>())
+                {
+                    if (group.alpha != 1f || !group.interactable)
+                        changed++;
+                    group.alpha = 1f;
+                    group.interactable = true;
+                }
+
+                if (node == root)
+                    break;
+            }
+
+            return changed;
         }
 
         private static string RelativePath(Transform root, Transform target)

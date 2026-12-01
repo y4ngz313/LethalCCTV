@@ -25,6 +25,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         public ConfigEntry<bool> ReconLoggingEnabled { get; private set; }
         public ConfigEntry<bool> PlacementDebugLoggingEnabled { get; private set; }
         public ConfigEntry<bool> PerformanceTimingLogging { get; private set; }
+        public ConfigEntry<bool> CameraTraceEnabled { get; private set; }
 
         // === Camera Exclusion ===
         [SyncedEntryField] public SyncedEntry<bool> ExcludeEntranceTiles;

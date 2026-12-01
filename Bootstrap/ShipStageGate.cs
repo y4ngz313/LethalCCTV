@@ -28,6 +28,7 @@ namespace Y4NGZCompany.Bootstrap
         internal const string NoteSafetyScan = "SurveillanceBootstrap.ShipStage.NoteSafetyScan";
         internal const string ShaderProbe = "SurveillanceBootstrap.ShipStage.ShaderProbe";
         internal const string NightVisionLoad = "SurveillanceBootstrap.ShipStage.NightVisionLoad";
+        internal const string CameraVisualWarm = "SurveillanceBootstrap.ShipStage.CameraVisualWarm";
         internal const string FocusHudPrewarm = "SurveillanceBootstrap.ShipStage.FocusHudPrewarm";
         internal const string DriverRegistry = "SurveillanceBootstrap.ShipStage.DriverRegistry";
         internal const string FocusChromeFontWarm = "SurveillanceBootstrap.ShipStage.FocusChromeFontWarm";

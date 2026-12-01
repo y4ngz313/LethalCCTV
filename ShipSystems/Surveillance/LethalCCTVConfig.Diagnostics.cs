@@ -29,6 +29,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 "Performance Timing Logging",
                 false,
                 "When on, the mod reports even small delays in its own per-frame work as log warnings, which helps when looking into stutter. Off by default: then only work that takes longer than a whole frame is noted quietly, though extremely slow work is always reported. Your own setting.");
+
+            CameraTraceEnabled = cfg.Bind(
+                DiagnosticsSection,
+                "Camera Trace",
+                false,
+                "When on, writes a bounded per-frame CSV trace of local camera, camera container, arms metarig and First Person View body state to BepInEx/config/Y4NGZCompany/cctv-camera-trace.csv while moving, crouching, using CCTV or the mainframe, or when camera-local position shifts by more than 5 mm. Off by default (zero per-frame cost). Your own setting.");
         }
     }
 }

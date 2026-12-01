@@ -1,13 +1,15 @@
+using System;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using Y4NGZCore.Bindings;
 
 namespace Y4NGZCompany.Facility.Stash
 {
     /// <summary>
     /// Lightweight in-world interaction hook for the placeholder mini-vault. It detects the
-    /// local player by overlap and listens for the E key to open the keypad.
+    /// local player by overlap and opens the keypad on the player's Interact action.
     /// </summary>
     public sealed class VaultInteractor : MonoBehaviour
     {
@@ -20,6 +22,10 @@ namespace Y4NGZCompany.Facility.Stash
         private bool _isPlayerInRange;
         private bool _promptApplied;
         private string _capturedControlTip = string.Empty;
+        // The vanilla Interact action, kept once found, and the prompt composed from its last token.
+        private InputAction _interactAction;
+        private string _promptToken;
+        private string _prompt;
 
         private void Update()
         {
@@ -49,7 +55,7 @@ namespace Y4NGZCompany.Facility.Stash
                 SetControlPromptVisible(!Vault.IsUnlocked);
             }
 
-            if (_isPlayerInRange && Keyboard.current != null && Keyboard.current.eKey.wasPressedThisFrame)
+            if (_isPlayerInRange && Interact() is InputAction interact && interact.WasPressedThisFrame())
             {
                 OpenKeypadForLocalPlayer();
             }
@@ -75,12 +81,18 @@ namespace Y4NGZCompany.Facility.Stash
                     _promptApplied = true;
                 }
 
-                // The fixture is called the Company Stash everywhere a player can see
-                // it (scan node, terminal codes, config), so the prompt names it too rather than
-                // naming its keypad. The "[E]" is literal and correct: this is a HUD control tip,
-                // which the game does not key-substitute, and the interaction below polls the E
-                // key directly rather than riding an InteractTrigger.
-                hud.controlTipLines[0].text = "Open Company Stash : [E]";
+                // The fixture is called the Company Stash everywhere a player can see it (scan node,
+                // terminal codes, config), so the prompt names it too rather than naming its keypad.
+                // The game does not key-substitute a HUD control tip, so the prompt carries the
+                // bound Interact key itself and is written straight to the line.
+                string token = BindingLabel.Token(Interact());
+                if (!ReferenceEquals(token, _promptToken))
+                {
+                    _promptToken = token;
+                    _prompt = "Open Company Stash : " + token;
+                }
+                if (!string.Equals(hud.controlTipLines[0].text, _prompt, StringComparison.Ordinal))
+                    hud.controlTipLines[0].text = _prompt;
                 return;
             }
 
@@ -90,6 +102,12 @@ namespace Y4NGZCompany.Facility.Stash
             hud.controlTipLines[0].text = _capturedControlTip;
             _capturedControlTip = string.Empty;
             _promptApplied = false;
+        }
+
+        // InputSystem.actions is the one asset for the whole session, so the action is kept once found.
+        private InputAction Interact()
+        {
+            return _interactAction ??= BindingLabel.Vanilla("Interact");
         }
 
         private void OpenKeypadForLocalPlayer()

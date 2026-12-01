@@ -105,13 +105,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!CCTVVanillaMonitorDisplay.ShouldSuppressVanillaMonitorRendererUpdate(__instance))
                 return true;
 
-            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla();
+            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla(isLateUpdate: false);
             return false;
         }
 
-        private static void Postfix()
+        private static void Postfix(ManualCameraRenderer __instance, bool __runOriginal)
         {
-            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla();
+            if (!__runOriginal)
+                return;
+            if (!CCTVVanillaMonitorDisplay.ShouldSuppressVanillaMonitorRendererUpdate(__instance))
+                return;
+
+            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla(isLateUpdate: false);
         }
     }
 
@@ -120,7 +125,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         private static void Postfix()
         {
-            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla();
+            CCTVVanillaMonitorDisplay.ReassertCctvScreenOwnershipAfterVanilla(isLateUpdate: true);
         }
     }
 }

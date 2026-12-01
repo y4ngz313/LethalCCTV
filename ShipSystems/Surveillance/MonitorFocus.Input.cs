@@ -25,61 +25,45 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <summary>
         /// Hold state of the rebindable push-to-talk action, for overlay hosts that live
         /// outside station focus and therefore never see the performed/canceled callbacks below.
-        /// This answers from the action alone whenever it exists, disabled included: a disabled
-        /// action reports not-pressed. The raw V fallback covers only the window where there is no
-        /// action at all — before MonitorFocus initializes, or after Shutdown. The mainframe
+        /// It answers from the action alone, disabled included: a disabled action reports
+        /// not-pressed. With no action (before MonitorFocus initializes, after Shutdown, or when
+        /// InputUtils cannot load the bindings) nothing is held and no key is read. The mainframe
         /// terminal's Intercom page also reads the bound keyboard controls through
         /// <see cref="IsWalkiePushToTalkKeyDown"/>, so its hold lasts through disabled-action frames.
         /// </summary>
         internal static bool IsWalkiePushToTalkHeld()
         {
-            // The action lookup is isolated behind InputBindingsUnavailable so an
-            // InputUtils too old to load LethalCCTVInputActions falls through to the raw-key
-            // path instead of throwing a TypeLoadException into this caller's frame.
-            if (!InputBindingsUnavailable)
-            {
-                InputAction action = TryGetWalkiePushToTalkAction();
-                if (action != null)
-                    return action.IsPressed();
-            }
-
-            Keyboard keyboard = Keyboard.current;
-            return keyboard != null && keyboard.vKey.isPressed;
+            InputAction action = GetFocusAction(FocusAction.WalkiePushToTalk);
+            return action != null && action.IsPressed();
         }
 
         /// <summary>Whether a keyboard key bound to the push-to-talk action is physically
         /// down, read from the device so it holds through frames where the action is disabled. A
-        /// rebound action never answers to V, and a composite's modifier part alone (Shift of
-        /// Shift+V) is not the talk key; raw V only when there is no action at all.</summary>
+        /// composite's modifier part alone (Shift of Shift+V) is not the talk key. With no action
+        /// (before initialization, after Shutdown, or without loadable bindings) no key is read.</summary>
         internal static bool IsWalkiePushToTalkKeyDown()
         {
-            if (!InputBindingsUnavailable)
-            {
-                InputAction action = TryGetWalkiePushToTalkAction();
-                if (action != null)
-                {
-                    var controls = action.controls;
-                    var bindings = action.bindings;
-                    for (int i = 0; i < controls.Count; i++)
-                    {
-                        if (!(controls[i] is ButtonControl key) || !(key.device is Keyboard) || !key.isPressed)
-                            continue;
-                        int index = action.GetBindingIndexForControl(key);
-                        if (index >= 0)
-                        {
-                            var binding = bindings[index];
-                            if (binding.isPartOfComposite && binding.name != null &&
-                                binding.name.StartsWith("modifier", StringComparison.OrdinalIgnoreCase))
-                                continue;
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-            }
+            InputAction action = GetFocusAction(FocusAction.WalkiePushToTalk);
+            if (action == null)
+                return false;
 
-            Keyboard keyboard = Keyboard.current;
-            return keyboard != null && keyboard.vKey.isPressed;
+            var controls = action.controls;
+            var bindings = action.bindings;
+            for (int i = 0; i < controls.Count; i++)
+            {
+                if (!(controls[i] is ButtonControl key) || !(key.device is Keyboard) || !key.isPressed)
+                    continue;
+                int index = action.GetBindingIndexForControl(key);
+                if (index >= 0)
+                {
+                    var binding = bindings[index];
+                    if (binding.isPartOfComposite && binding.name != null &&
+                        binding.name.StartsWith("modifier", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                return true;
+            }
+            return false;
         }
 
         private static void OnCycleActivePrevPerformed(InputAction.CallbackContext _)
@@ -155,8 +139,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// One entry for the four arrows and PageUp/PageDown. With the radar focused (Space
-        /// held by the seated local operator) an arrow selects the nearest camera marker in its
+        /// One entry for the four arrows and PageUp/PageDown. With the radar focused (the radar
+        /// view held by the seated local operator) an arrow selects the nearest camera marker in its
         /// direction and PageUp/PageDown step the floor tab; otherwise every key steps the camera
         /// list. The routing table lives in <see cref="OperatorRadarNavigation"/>.
         /// </summary>
@@ -484,31 +468,52 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SyncCameraAudioProxy();
         }
 
+        // The zoom rows' hold latches, and whether bound controls re-resolved since the rows were last read.
+        private static StationZoomState _stationZoom;
+        private static bool _zoomBindingsChanged;
+
+        // A rebind re-resolves bound controls: a zoom row held across it waits for one release.
+        private static void OnFocusBindingsChanged(object source, InputActionChange change)
+        {
+            if (change == InputActionChange.BoundControlsChanged && IsFocused)
+                _zoomBindingsChanged = true;
+        }
+
         private static void TickStationRadarZoomInput()
         {
             if (CctvDeviceCommandLine.ConsumesInput) return;
             if (!IsStationCameraControlActive)
                 return;
 
-            Mouse mouse = Mouse.current;
-            if (mouse == null)
+            bool inPressed = IsZoomRowPressed(GetFocusAction(FocusAction.ZoomIn), out bool inWheel);
+            bool outPressed = IsZoomRowPressed(GetFocusAction(FocusAction.ZoomOut), out bool outWheel);
+            float steps = StationZoomInput.Steps(
+                ref _stationZoom, inPressed, inWheel, outPressed, outWheel, _zoomBindingsChanged, Time.unscaledDeltaTime);
+            _zoomBindingsChanged = false;
+            if (steps == 0f)
                 return;
 
-            float scroll = mouse.scroll.ReadValue().y;
-            if (Mathf.Abs(scroll) < 0.01f)
-                return;
-
-            if (IsStationRadarLookHeld()) VanillaRadarFeed.AdjustZoom(scroll / 120f);
+            if (IsStationRadarLookHeld()) VanillaRadarFeed.AdjustZoom(steps);
             else if (IsFacilityFeedActive)
             {
                 CCTVCamera camera = GetActiveCamera();
                 if (camera?.Cam == null || camera.IsSecurityBroken) return;
-                _zoomByCamera[camera] = Mathf.Clamp01(GetZoom(camera) + scroll / 120f * 0.10f);
+                _zoomByCamera[camera] = Mathf.Clamp01(GetZoom(camera) + steps * StationZoomInput.CameraStep);
                 ApplyZoom(camera);
                 BoostStationCameraRenderCadence();
             }
         }
 
-
+        // Whether the row reads pressed, and whether the control pressing it is a wheel direction.
+        private static bool IsZoomRowPressed(InputAction action, out bool wheel)
+        {
+            wheel = false;
+            if (action == null || !action.IsPressed())
+                return false;
+            InputControl control = action.activeControl;
+            int index = control != null ? action.GetBindingIndexForControl(control) : -1;
+            wheel = index >= 0 && StationZoomInput.IsWheelPath(action.bindings[index].effectivePath);
+            return true;
+        }
     }
 }

@@ -4,6 +4,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
 using Y4NGZCore.Modules;
 using Y4NGZCore.Modules.Hud;
 
@@ -33,6 +34,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private readonly MainframeScreenController _screen;
 
         private MainframeTypingArms _arms;
+        private bool _armsEnabledAtBegin;
 
         private Transform _playerRootAnchor;
         private Transform _focusAnchor;
@@ -43,8 +45,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private Camera _camera;
         private Transform _cameraTransform;
         private Transform _savedCameraParent;
-        private Vector3 _savedCameraLocalPosition;
-        private Quaternion _savedCameraLocalRotation;
+        private float _savedCameraUp;
         private float _savedCameraFieldOfView;
         private float _savedCameraNearClipPlane;
         private bool _cameraStateCaptured;
@@ -60,6 +61,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private bool _savedDisableInteract;
         private bool _savedControllerEnabled;
         private bool _controllerStateCaptured;
+        private bool _enteredCrouching;
+        private bool _armoryBodyClaimed;
 
         private GrabbableObject _hiddenHeldItem;
         private Renderer[] _visorRenderers;
@@ -77,6 +80,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private bool _hudHeld;
 
         private static MainframeInteractionSession _activeLocalSession;
+        // The session that owns the local body for FirstPersonViewCompat: armed before entering
+        // special animation or starting typing arms, and cleared in Stop so a fault never strands it.
+        private static MainframeInteractionSession _seatedLocalSession;
         private static int _lastActiveFrame = -1;
 
         internal bool IsActive => _active;
@@ -95,6 +101,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             session._arms?.PlaySemanticKeystroke(fingerIndex, strength);
+        }
+
+        /// <summary>True while a local mainframe session owns <paramref name="player"/>'s body.
+        /// <paramref name="armsVisible"/> is true while typing arms are presented (or the arms
+        /// renderer's state at Begin); <paramref name="enteredCrouching"/> is the pre-seat crouch
+        /// posture recorded before standing the player up. Read every frame by FirstPersonViewCompat.</summary>
+        internal static bool TryGetLocalSeatArms(PlayerControllerB player, out bool armsVisible, out bool enteredCrouching)
+        {
+            MainframeInteractionSession session = _seatedLocalSession;
+            bool seated = player != null && session != null && ReferenceEquals(session._player, player);
+            armsVisible = seated && (session._arms != null || session._armsEnabledAtBegin);
+            enteredCrouching = seated && session._enteredCrouching;
+            return seated;
         }
 
         /// <summary>The terminal's LOGOUT: ends the active local session as Escape would.</summary>
@@ -172,34 +191,53 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastHealth = _startingHealth;
             _enterTrigger = null;
             _stopTrigger = CCTVOperatorAnimSync.MainframeDefaultStopTrigger;
+            _enteredCrouching = player.isCrouching;
+            _armsEnabledAtBegin = player.thisPlayerModelArms != null && player.thisPlayerModelArms.enabled;
             _active = true;
             _activeLocalSession = this;
             MarkActiveThisFrame();
 
-            CaptureCameraState();
-            if (_cameraTransform != null)
+            try
             {
-                _introStartPosition = _cameraTransform.position;
-                _introStartRotation = _cameraTransform.rotation;
+                // Claim body ownership and arm FPV stand-down before entering special animation,
+                // triggering SA_typeOnTerminal, capturing camera state, or starting typing arms
+                // so Better Armory weapons and FPV yield before any pose writes happen.
+                _armoryBodyClaimed = MainframeArmoryBodyClaim.TryClaim(player);
+                _seatedLocalSession = this;
+
+                CaptureCameraState();
+                if (_cameraTransform != null)
+                {
+                    _introStartPosition = _cameraTransform.position;
+                    _introStartRotation = _cameraTransform.rotation;
+                }
+                CapturePlayerControlState();
+                HideLocalViewObstructions();
+                HoldHudForSession();
+                CCTVOperatorAnimSync.ResolveVanillaTerminalAnimation(out _enterTrigger, out _stopTrigger);
+                EnterSpecialAnimation();
+                CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
+                _arms = new MainframeTypingArms(_root);
+                if (!_arms.Begin(player))
+                    _arms = null;
+
+                _screen.BeginTerminalSession(_camera);
+
+                SurveillanceBootstrap.Log?.LogInfo(
+                    "[LethalCCTV][MainframeInteract] session_started " +
+                    $"player=#{player.playerClientId} yaw={_sessionYaw} hacked={_mainframe.IsHacked} " +
+                    $"health={_startingHealth} enteredCrouching={_enteredCrouching} " +
+                    $"armoryClaim={_armoryBodyClaimed} root='{(_root != null ? _root.name : "<null>")}'.");
+
+                return true;
             }
-            CapturePlayerControlState();
-            HideLocalViewObstructions();
-            HoldHudForSession();
-            CCTVOperatorAnimSync.ResolveVanillaTerminalAnimation(out _enterTrigger, out _stopTrigger);
-            EnterSpecialAnimation();
-            CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
-            _arms = new MainframeTypingArms(_root);
-            if (!_arms.Begin(player))
-                _arms = null;
-
-            _screen.BeginTerminalSession(_camera);
-
-            SurveillanceBootstrap.Log?.LogInfo(
-                "[LethalCCTV][MainframeInteract] session_started " +
-                $"player=#{player.playerClientId} yaw={_sessionYaw} hacked={_mainframe.IsHacked} " +
-                $"health={_startingHealth} root='{(_root != null ? _root.name : "<null>")}'.");
-
-            return true;
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][MainframeInteract] Begin failed; aborting mainframe session: {ex.Message}");
+                Stop("begin-failed");
+                return false;
+            }
         }
 
         internal void Tick()
@@ -244,50 +282,67 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void Stop(string reason)
         {
-            if (!_active && _player == null)
+            if (!_active && _player == null && !_armoryBodyClaimed && !ReferenceEquals(_seatedLocalSession, this))
                 return;
 
             MarkActiveThisFrame();
 
             PlayerControllerB player = _player;
-            if (player != null)
+            try
             {
-                TryTriggerPlayerAnimator(player, _stopTrigger);
-                RestoreSpecialAnimation(player);
-                RestorePlayerControl(player);
-                CCTVOperatorAnimSync.SendMainframeExit(player);
+                if (player != null)
+                {
+                    TryTriggerPlayerAnimator(player, _stopTrigger);
+                    RestoreSpecialAnimation(player);
+                    RestorePlayerControl(player);
+                    CCTVOperatorAnimSync.SendMainframeExit(player);
+                }
+
+                _arms?.Stop(reason);
+                _arms = null;
+                RestoreLocalViewObstructions(player);
+                ReleaseHudForSession();
+                RestoreCameraState(player);
+
+                if (_screen != null)
+                    _screen.EndTerminalSession(reason ?? "session-ended");
+
+                SurveillanceBootstrap.Log?.LogInfo(
+                    "[LethalCCTV][MainframeInteract] session_stopped " +
+                    $"reason='{reason ?? "unspecified"}' player=#{(player != null ? player.playerClientId.ToString() : "<none>")}.");
             }
+            finally
+            {
+                if (_armoryBodyClaimed)
+                {
+                    MainframeArmoryBodyClaim.Release(player);
+                    _armoryBodyClaimed = false;
+                }
 
-            _arms?.Stop(reason);
-            _arms = null;
-            RestoreLocalViewObstructions(player);
-            ReleaseHudForSession();
-            RestoreCameraState();
+                if (ReferenceEquals(_seatedLocalSession, this))
+                    _seatedLocalSession = null;
 
-            _screen?.EndTerminalSession(reason ?? "session-ended");
+                if (ReferenceEquals(_activeLocalSession, this))
+                    _activeLocalSession = null;
 
-            SurveillanceBootstrap.Log?.LogInfo(
-                "[LethalCCTV][MainframeInteract] session_stopped " +
-                $"reason='{reason ?? "unspecified"}' player=#{(player != null ? player.playerClientId.ToString() : "<none>")}.");
-
-            if (ReferenceEquals(_activeLocalSession, this))
-                _activeLocalSession = null;
-
-            _player = null;
-            _camera = null;
-            _cameraTransform = null;
-            _savedCameraParent = null;
-            _cameraStateCaptured = false;
-            _introStartPosition = Vector3.zero;
-            _introStartRotation = Quaternion.identity;
-            _controllerStateCaptured = false;
-            _enterTrigger = null;
-            _stopTrigger = null;
-            _startingHealth = -1;
-            _lastHealth = -1;
-            _sessionYaw = 0;
-            _active = false;
-            _playerBlendComplete = false;
+                _player = null;
+                _camera = null;
+                _cameraTransform = null;
+                _savedCameraParent = null;
+                _savedCameraUp = 0f;
+                _cameraStateCaptured = false;
+                _introStartPosition = Vector3.zero;
+                _introStartRotation = Quaternion.identity;
+                _controllerStateCaptured = false;
+                _enteredCrouching = false;
+                _enterTrigger = null;
+                _stopTrigger = null;
+                _startingHealth = -1;
+                _lastHealth = -1;
+                _sessionYaw = 0;
+                _active = false;
+                _playerBlendComplete = false;
+            }
         }
 
         private bool EnsureAnchors()
@@ -314,27 +369,43 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_camera == null || _cameraTransform == null)
                 return;
 
+            // Capture container-rest camera parameters rather than gameplayCamera.localPosition,
+            // which may hold a transient FPV forward shift at the moment interaction begins.
             _savedCameraParent = _cameraTransform.parent;
-            _savedCameraLocalPosition = _cameraTransform.localPosition;
-            _savedCameraLocalRotation = _cameraTransform.localRotation;
+            _savedCameraUp = _player != null ? _player.cameraUp : 0f;
             _savedCameraFieldOfView = _camera.fieldOfView;
             _savedCameraNearClipPlane = _camera.nearClipPlane;
             _cameraStateCaptured = true;
         }
 
-        private void RestoreCameraState()
+        private void RestoreCameraState(PlayerControllerB player)
         {
             if (!_cameraStateCaptured || _camera == null || _cameraTransform == null)
                 return;
 
             if (_cameraTransform.parent == _savedCameraParent)
             {
-                _cameraTransform.localPosition = _savedCameraLocalPosition;
-                _cameraTransform.localRotation = _savedCameraLocalRotation;
+                _cameraTransform.localPosition = Vector3.zero;
+                _cameraTransform.localEulerAngles = CctvExitCameraPose.HandbackLocalEuler(
+                    Vector3.zero,
+                    _savedCameraUp,
+                    out _);
             }
 
             _camera.fieldOfView = _savedCameraFieldOfView;
             _camera.nearClipPlane = _savedCameraNearClipPlane;
+
+            if (player != null)
+            {
+                player.cameraUp = _savedCameraUp;
+                if (!player.isPlayerDead && player.isPlayerControlled)
+                {
+                    MonitorFocus.EnforceExitCameraLocalYawInvariant(
+                        player,
+                        "mainframe-session-stopped",
+                        reassertNextFrame: false);
+                }
+            }
         }
 
         /// <summary>The held item (parented to the right hand the typing

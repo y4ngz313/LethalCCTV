@@ -2,8 +2,10 @@ using System;
 using GameNetcodeStuff;
 using UnityEngine;
 using UnityEngine.Events;
+using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCore.Bindings;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -24,12 +26,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// </summary>
     internal static class CCTVVanillaMonitorButtons
     {
-        // "[LMB]" is the vanilla interact placeholder the game rewrites to the
-        // player's bound interact key when it renders a hover tip, so a rebound
-        // player sees the right key.
-        private const string EntryHoverTip = "View cameras : [LMB]";
-        private const string RedHoverTip = "Switch feed : [LMB]";
-        private const string GreyHoverTip = "Switch radar target : [LMB]";
+        // Vanilla rewrites a hover tip's "[LMB]" to a fixed "[E]" on keyboard, so the tips carry the
+        // player's bound Interact key instead; they are recomposed when that label changes.
+        private const string EntryHoverAction = "View cameras : ";
+        private const string RedHoverAction = "Switch feed : ";
+        private const string GreyHoverAction = "Switch radar target : ";
         // The probe is scoped to the ship subtree and backs off geometrically on
         // failure, resetting when the ship/mapScreen changes.
         private static readonly float[] ProbeBackoffSeconds = { 1.0f, 5.0f, 15.0f };
@@ -55,6 +56,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _loggedProbeExhausted;
         private static float _nextTipRefreshAt;
         private static bool _loggedTakeover;
+        private static InputAction _interactAction;
+        private static string _hoverToken;
+        private static string _entryHoverTip;
+        private static string _redHoverTip;
+        private static string _greyHoverTip;
+
+        /// <summary>The entry hover tip, shared with the access button, naming the bound Interact key.</summary>
+        internal static string EntryHoverTip
+        {
+            get
+            {
+                RefreshHoverTips();
+                return _entryHoverTip;
+            }
+        }
 
         internal static Transform RedButtonTransform =>
             _redButton != null && _redButton.Trigger != null ? _redButton.Trigger.transform : null;
@@ -77,6 +93,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 _nextTipRefreshAt = Time.unscaledTime + TipRefreshIntervalSeconds;
                 BezelButtonActions actions = ResolveActions();
+                RefreshHoverTips();
                 RefreshRedButtonState(actions.Red);
                 RefreshGreyButtonState(actions.Grey);
             }
@@ -91,6 +108,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _probeScopeOwner = null;
             _probeScopeMapScreen = null;
             ResetProbeBackoff();
+        }
+
+        // InputSystem.actions is the one asset for the whole session, so the action is kept once found.
+        private static void RefreshHoverTips()
+        {
+            _interactAction ??= BindingLabel.Vanilla("Interact");
+            string token = BindingLabel.Token(_interactAction);
+            if (ReferenceEquals(token, _hoverToken))
+                return;
+
+            _hoverToken = token;
+            _entryHoverTip = EntryHoverAction + token;
+            _redHoverTip = RedHoverAction + token;
+            _greyHoverTip = GreyHoverAction + token;
         }
 
         private static bool EnsureButtons()
@@ -317,12 +348,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     break;
                 case BezelButtonAction.ToggleFeed:
                     trigger.interactable = true;
-                    trigger.hoverTip = RedHoverTip;
+                    trigger.hoverTip = _redHoverTip;
                     trigger.disabledHoverTip = string.Empty;
                     break;
                 case BezelButtonAction.EnterCctv:
                     trigger.interactable = true;
-                    trigger.hoverTip = EntryHoverTip;
+                    trigger.hoverTip = _entryHoverTip;
                     trigger.disabledHoverTip = string.Empty;
                     break;
                 default:
@@ -339,7 +370,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             InteractTrigger trigger = _greyButton.Trigger;
             trigger.interactable = action == BezelButtonAction.CycleRadar;
-            trigger.hoverTip = GreyHoverTip;
+            trigger.hoverTip = _greyHoverTip;
             trigger.disabledHoverTip = string.Empty;
         }
 

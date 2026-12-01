@@ -8,7 +8,7 @@
     <AssemblyName>LethalCCTV</AssemblyName>
     <RootNamespace>LethalCCTV</RootNamespace>
     <Description>Y4NGZ surveillance and CCTV systems</Description>
-    <Version>1.3.4</Version>
+    <Version>1.3.8</Version>
     <!-- Same NoWarn as Y4NGZCompany for the publicized-type-vs-reference-assembly CS0436
          duplicate. -->
     <NoWarn>$(NoWarn);CS0436</NoWarn>

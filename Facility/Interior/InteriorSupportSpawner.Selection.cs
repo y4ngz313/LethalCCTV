@@ -127,6 +127,7 @@ namespace Y4NGZCompany.Facility.Interior
             string source,
             float score,
             out PlacementPose pose,
+            out PlayerRouteResult route,
             AuthoredInteriorPlacementRecord reportRecord = null)
         {
             pose = default;
@@ -136,7 +137,8 @@ namespace Y4NGZCompany.Facility.Interior
                     position,
                     rotation,
                     out Vector3 snappedPosition,
-                    out PlacementValidationResult validation))
+                    out PlacementValidationResult validation,
+                    out route))
             {
                 IReadOnlyList<string> reasons = validation.Reasons;
                 AuthoredPlacementRoundReport.RecordValidationFailed(reportRecord, reasons);

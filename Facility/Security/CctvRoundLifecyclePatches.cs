@@ -92,6 +92,7 @@ namespace Y4NGZCompany.Facility.Security
         private static void OnDisconnect()
         {
             ResetRound();
+            Y4NGZCompany.ShipSystems.Surveillance.CctvCameraTrace.FlushAndEndSession();
             // Not host-gated: the netcode role may already be gone here, and only the host ever
             // sets the force.
             SecurityTripDirector.ForcedSecurity.Clear();
@@ -153,6 +154,8 @@ namespace Y4NGZCompany.Facility.Security
                 // #1741 X4: a live mainframe PA ends with the round (or the lobby): the operator here
                 // releases it for everyone and the voice forced 2D here goes back to vanilla.
                 Y4NGZCompany.Facility.Cameras.CctvIntercomPa.ResetRound();
+                Y4NGZCompany.Core.Compat.FirstPersonViewCompat.ResetRound();
+                Y4NGZCompany.ShipSystems.Surveillance.CctvCameraTrace.FlushAndResetRound();
             }
             catch (System.Exception ex)
             {

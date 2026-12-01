@@ -239,10 +239,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// Folds a residual gameplay-camera local yaw into the player root so
-        /// movement and view forward agree, then leaves vanilla's cameraUp pitch
-        /// untouched while hard-zeroing local yaw and roll. The deferred rig
-        /// rebuild calls this immediately after Animator.Update(0f) and requests
-        /// one final assertion on the following frame.
+        /// movement and view forward agree, and writes the camera's local
+        /// rotation as vanilla look does: pitch from cameraUp, yaw and roll zero.
+        /// Callers run it once vanilla owns the camera again, after the focus
+        /// handback wrote cameraUp; reassertNextFrame repeats it on the
+        /// following frame.
         /// </summary>
         internal static void EnforceExitCameraLocalYawInvariant(
             PlayerControllerB player,
@@ -261,7 +262,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Transform playerRoot = player.transform;
             Transform gameplayCamera = player.gameplayCamera.transform;
             Vector3 beforeLocalEuler = gameplayCamera.localEulerAngles;
-            float residualYaw = Mathf.DeltaAngle(0f, beforeLocalEuler.y);
+            Vector3 exitLocalEuler = CctvExitCameraPose.HandbackLocalEuler(
+                beforeLocalEuler,
+                player.cameraUp,
+                out float residualYaw);
             float beforeBodyYaw = playerRoot.eulerAngles.y;
             float beforeViewYaw = GetPlanarYaw(gameplayCamera.forward);
 
@@ -271,7 +275,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     Quaternion.AngleAxis(residualYaw, Vector3.up) * playerRoot.rotation;
             }
 
-            gameplayCamera.localEulerAngles = new Vector3(beforeLocalEuler.x, 0f, 0f);
+            gameplayCamera.localEulerAngles = exitLocalEuler;
 
             // Euler decomposition and a non-identity intermediate camera
             // parent can leave a tiny world-yaw error. Correct it on the body,
@@ -283,7 +287,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 playerRoot.rotation =
                     Quaternion.AngleAxis(viewYawCorrection, Vector3.up) * playerRoot.rotation;
-                gameplayCamera.localEulerAngles = new Vector3(beforeLocalEuler.x, 0f, 0f);
+                gameplayCamera.localEulerAngles = exitLocalEuler;
             }
 
             // LogMessage, not LogInfo: the test profile's BepInEx.cfg drops Info.

@@ -557,6 +557,8 @@ namespace Y4NGZCompany.Bootstrap
             finally
             {
                 ReportSlowPass(TicksToMilliseconds(System.Diagnostics.Stopwatch.GetTimestamp() - passStart));
+                if (Config != null && Config.CameraTraceEnabled != null && Config.CameraTraceEnabled.Value)
+                    CctvCameraTrace.Tick();
             }
         }
 
@@ -907,8 +909,8 @@ namespace Y4NGZCompany.Bootstrap
         /// <summary>The lobby monitor spawn runs as a short chain of heavy stages, never more than one per
         /// frame (<see cref="ShipStageGate"/> also keeps it off the frames the station, the note
         /// bind and the HUD scan use): the vanilla screen shader probe, the night-vision
-        /// shader bundle load, then the eleven <see cref="QuadMonitor.SpawnStep"/> stages that build
-        /// the monitor privately and publish it atomically. The first two are latched
+        /// shader bundle load, the camera props' shared-asset warm-up, then the <see cref="QuadMonitor.SpawnStep"/> stages that build
+        /// the monitor privately and publish it atomically. The first three are latched
         /// process-wide, so they cost a frame only the first time.</summary>
         private bool _persistentMonitorStaging;
         private int _persistentMonitorStageCount;
@@ -977,6 +979,14 @@ namespace Y4NGZCompany.Bootstrap
                 // NightVisionBaker.TryStart, which the PublishPrepare stage still calls itself).
                 NightVisionShader.TryLoad();
                 timerName = ShipStageGate.NightVisionLoad;
+                didWork = true;
+            }
+            else if (CCTVCameraVisual.SharedWarmPending)
+            {
+                // The camera props' shared materials and first particle system, built here so the
+                // landing frame's first prop slice does not pay for them. Latched after one run.
+                CCTVCameraVisual.WarmSharedAssets();
+                timerName = ShipStageGate.CameraVisualWarm;
                 didWork = true;
             }
             else
@@ -1118,6 +1128,7 @@ namespace Y4NGZCompany.Bootstrap
             MonitorFocus.Shutdown();
             // The mainframe session's HUD hold is not MonitorFocus's; let it go with the plugin.
             MainframeInteractionSession.Shutdown();
+            CctvCameraTrace.Shutdown();
             // Belt-and-braces: MonitorFocus.Shutdown already routes through
             // ForceExit -> RestoreLocalPlayerObstructors, which restores the
             // phone. This also clears the compat's once-per-reason log gate so a

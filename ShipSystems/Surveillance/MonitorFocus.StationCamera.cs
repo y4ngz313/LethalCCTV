@@ -149,24 +149,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ArmStationPlayerCameraStabilizer(PlayerControllerB player)
         {
-            _stationPlayerCameraPositionStabilizer = null;
-            if (!_stationPlayerCameraBaselineCaptured || player == null || player.gameplayCamera == null)
+            StopStationCameraPositionStabilizer();
+            Transform cameraContainer = ResolveCameraContainerTransform(player);
+            if (!_stationPlayerCameraBaselineCaptured || player == null || cameraContainer == null)
                 return;
 
             try
             {
-                GameObject cameraObject = player.gameplayCamera.gameObject;
-                _stationPlayerCameraPositionStabilizer =
-                    cameraObject.GetComponent<CCTVLocalCameraPositionStabilizer>();
-                if (_stationPlayerCameraPositionStabilizer == null)
-                {
-                    _stationPlayerCameraPositionStabilizer =
-                        cameraObject.AddComponent<CCTVLocalCameraPositionStabilizer>();
-                }
+                GameObject containerObject = cameraContainer.gameObject;
+                // Destroy() is deferred until end-of-frame; never reuse a stopped/pending-destroy component.
+                CCTVLocalCameraPositionStabilizer existing =
+                    containerObject.GetComponent<CCTVLocalCameraPositionStabilizer>();
+                _stationPlayerCameraPositionStabilizer = existing != null && !existing.IsStopped
+                    ? existing
+                    : containerObject.AddComponent<CCTVLocalCameraPositionStabilizer>();
                 _stationPlayerCameraPositionStabilizer.Initialize(
                     player,
                     player.transform,
-                    player.gameplayCamera.transform,
+                    cameraContainer,
                     _stationPlayerCameraPlayerLocalPosition);
             }
             catch (Exception ex)
@@ -174,6 +174,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _stationPlayerCameraPositionStabilizer = null;
                 SurveillanceBootstrap.Log?.LogWarning(
                     $"[LethalCCTV] Station camera baseline guard failed to arm: {ex.Message}");
+            }
+        }
+
+        private static void StopStationCameraPositionStabilizer()
+        {
+            CCTVLocalCameraPositionStabilizer stabilizer = _stationPlayerCameraPositionStabilizer;
+            _stationPlayerCameraPositionStabilizer = null;
+            if (stabilizer != null)
+            {
+                try
+                {
+                    stabilizer.StopNow();
+                }
+                catch (Exception ex)
+                {
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        $"[LethalCCTV] Station camera baseline guard stop failed: {ex.Message}");
+                }
             }
         }
 
@@ -250,10 +268,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (!_stationPlayerPoseSavedInSpecialInteractAnimation)
                         player.UpdateSpecialAnimationValue(false, 0);
                     player.ResetFallGravity();
-                    if (_stationPlayerCameraBaselineCaptured && player.gameplayCamera != null)
+                    Transform cameraContainer = ResolveCameraContainerTransform(player);
+                    if (_stationPlayerCameraBaselineCaptured && cameraContainer != null)
                     {
-                        player.gameplayCamera.transform.position =
-                            player.transform.TransformPoint(_stationPlayerCameraPlayerLocalPosition);
+                        Vector3 targetWorld = player.transform.TransformPoint(_stationPlayerCameraPlayerLocalPosition);
+                        cameraContainer.position += CctvCameraStabilizerMath.ComputeContainerWorldDelta(
+                            cameraContainer.position,
+                            targetWorld);
                     }
                     SurveillanceBootstrap.Log?.LogInfo(
                         $"[LethalCCTV] Station player pose restored ({reason}) " +
@@ -268,20 +289,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             CCTVLocalCameraPositionStabilizer cameraStabilizer =
                 _stationPlayerCameraPositionStabilizer;
-            _stationPlayerCameraPositionStabilizer = null;
             if (cameraStabilizer != null)
             {
                 try
                 {
                     cameraStabilizer.ApplyNow();
-                    cameraStabilizer.ReleaseAfterLateUpdates(2);
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        "[LethalCCTV] Station camera baseline guard activated after pose restore; " +
-                        "it will hold through controller restore, then release across 2 final LateUpdates " +
-                        "before the deferred vanilla rig rebuild.");
+                    if (Y4NGZPlayerAnimationBridge.IsLocalInteractionsApiSessionActive)
+                    {
+                        cameraStabilizer.HoldWhileSessionActive();
+                        SurveillanceBootstrap.Log?.LogInfo(
+                            "[LethalCCTV] Station camera baseline guard holding camera container until Interactions API restore completes.");
+                    }
+                    else
+                    {
+                        StopStationCameraPositionStabilizer();
+                    }
                 }
                 catch (Exception ex)
                 {
+                    StopStationCameraPositionStabilizer();
                     SurveillanceBootstrap.Log?.LogWarning(
                         $"[LethalCCTV] Station camera baseline guard release failed ({reason}): {ex.Message}");
                 }
@@ -319,7 +345,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationPlayerPoseSavedWasCrouching = false;
             _stationPlayerCameraBaselineCaptured = false;
             _stationPlayerCameraPlayerLocalPosition = Vector3.zero;
-            _stationPlayerCameraPositionStabilizer = null;
             _stationPoseTrackingLogged = false;
         }
 
@@ -911,17 +936,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayerControllerB handbackPlayer = _stationPlayerPosePlayer ?? _focusedPlayer;
             float handbackCameraPitch = _stationPlayerPoseHandbackCameraPitch;
             Quaternion handbackWorldRotation = _priorFocusCameraWorldRotation;
+            Transform cameraContainer = ResolveCameraContainerTransform(handbackPlayer);
+            // Only apply _focusViewAnimationTargetPosition when an exit glide actually ran;
+            // on ForceExit it still holds the enter anchor while EndStationPlayerPoseTracking
+            // has already restored the player's container baseline.
+            bool hasExitGlideTarget = _focusViewExitPending || _exitHandbackAnimationCompletePoseCaptured;
             EndStationPlayerPoseTracking();
 
             if (_physicalFocusCamera != null && _physicalFocusCameraTransform != null)
             {
-                // The glide target is built from the saved standing root
-                // and camera-player-local baseline. Reapply that exact
-                // world pose after root restore so both seam deltas are
-                // zero before the invariant guard runs.
-                _physicalFocusCameraTransform.SetPositionAndRotation(
-                    _focusViewAnimationTargetPosition,
-                    handbackWorldRotation);
+                // Keep gameplayCamera.localPosition pristine at container rest and position
+                // cameraContainerTransform at the glide target when exiting via the glide so
+                // crouched entry never bakes a vertical offset into gameplayCamera.localPosition.
+                if (cameraContainer != null && _physicalFocusCameraTransform.parent == cameraContainer)
+                {
+                    _physicalFocusCameraTransform.localPosition = Vector3.zero;
+                    if (hasExitGlideTarget)
+                    {
+                        cameraContainer.position += CctvCameraStabilizerMath.ComputeContainerWorldDelta(
+                            cameraContainer.position,
+                            _focusViewAnimationTargetPosition);
+                    }
+                    _physicalFocusCameraTransform.rotation = handbackWorldRotation;
+                }
+                else if (hasExitGlideTarget)
+                {
+                    _physicalFocusCameraTransform.SetPositionAndRotation(
+                        _focusViewAnimationTargetPosition,
+                        handbackWorldRotation);
+                }
+                else
+                {
+                    _physicalFocusCameraTransform.rotation = handbackWorldRotation;
+                }
                 if (handbackPlayer != null)
                     handbackPlayer.cameraUp = handbackCameraPitch;
                 // Establish the invariant once at the initial pose restore;

@@ -158,23 +158,30 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _forceFastMaterialVerify = true;
             }
 
-            if (now >= _nextReassertAt)
-            {
-                _nextReassertAt = now + ReassertIntervalSeconds;
-                ReassertCctvScreenOwnership();
-            }
-
-            // First frame after the monitor wall comes back into view must repaint:
-            // while it is hidden, ShouldRequestCompositor skips renders.
-            if (monitorVisible && !_wasMonitorVisible)
+            // First frame after the monitor wall comes back into view must repaint
+            // and immediately reassert ownership (since unobserved frames skip the
+            // per-frame post-vanilla hooks and 1 s full reassert; #2166).
+            bool becameVisible = monitorVisible && !_wasMonitorVisible;
+            if (becameVisible)
             {
                 _compositorDirty = true;
+                _forceFastMaterialVerify = true;
+                _nextFastReassertAt = 0f;
+                _nextReassertAt = 0f;
+                ReassertCctvScreenOwnershipFast(now, force: true);
                 // The facility cameras were disabled while the wall was
                 // out of view, so the compositor would repaint a stale frame.
                 // RequestWakeAllSlots defers the wake to the throttle's Update,
                 // which lets HDRP render the feed on its own pass instead of
                 // spending the frame's one scheduled manual render.
                 QuadCameraAssignment.RequestWakeAllSlots();
+            }
+
+            if (CctvUnmannedPerfPolicy.ShouldRunPeriodicReassert(
+                monitorVisible, MonitorFocus.IsFocused, now, _nextReassertAt))
+            {
+                _nextReassertAt = now + ReassertIntervalSeconds;
+                ReassertCctvScreenOwnership();
             }
             _wasMonitorVisible = monitorVisible;
 

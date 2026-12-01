@@ -1,7 +1,10 @@
+using System.Text;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Bindings;
+using FocusAction = Y4NGZCompany.ShipSystems.Surveillance.MonitorFocus.FocusAction;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -21,22 +24,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float PanelMaxWidth = 620f;
         private const float PanelMinHeight = 56f;
 
-        // Left click owns station interactions and squad outlines. The wheel drives camera zoom
-        // (or radar zoom while SPACE is held). Arrows and PGUP/PGDN browse the camera list; with
-        // SPACE held the arrows pick the nearest radar camera that way and PGUP/PGDN change floor.
-        private const string PlayerControlsText =
-            "CCTV CONTROLS\n" +
-            "MOUSE   AIM CAMERA\n" +
-            "ARROWS  CAMERA LIST\n" +
-            "PGUP/DN CAMERA LIST\n" +
-            "SPACE   RADAR VIEW\n" +
-            "SPC+ARW RADAR CAMERA\n" +
-            "SPC+PG  RADAR FLOOR\n" +
-            "WHEEL   CAMERA ZOOM\n" +
-            "SPC+WHL RADAR ZOOM\n" +
-            "LMB     HACK / SQUAD PING\n" +
-            "V HOLD  WALKIE\n" +
-            "E/ESC   EXIT";
+        // Each bound key is upper-cased and cut to this length, so a long key name keeps the panel narrow.
+        private const int KeyLabelLength = 10;
+
+        // One row per key cell, in the order BuildText writes the cells. The ping key owns station
+        // interactions and squad outlines; the radar rows are the radar-view key held with another key.
+        private static readonly string[] RowNames =
+        {
+            "AIM CAMERA", "CAMERA LIST", "CAMERA LIST", "RADAR VIEW", "RADAR CAMERA", "RADAR FLOOR",
+            "CAMERA ZOOM", "RADAR ZOOM", "HACK / SQUAD PING", "WALKIE", "EXIT",
+        };
+
+        private static readonly FocusAction[] LabelActions =
+            (FocusAction[])System.Enum.GetValues(typeof(FocusAction));
+
+        // The label references the text was built from, indexed by FocusAction.
+        private static readonly string[] _labels = new string[LabelActions.Length];
 
         internal static Transform RootTransform => _root != null ? _root.transform : null;
 
@@ -92,6 +95,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _textRect = null;
             _text = null;
             _lastText = null;
+            System.Array.Clear(_labels, 0, _labels.Length);
         }
 
         private static void Ensure()
@@ -147,12 +151,69 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             TryAssignHudFont(_text);
         }
 
+        // Per frame this is one cached label lookup per action; the text is built only when a label changes.
         private static void RefreshText()
         {
             if (_text == null)
                 return;
 
-            SetText(PlayerControlsText);
+            bool changed = false;
+            for (int i = 0; i < LabelActions.Length; i++)
+            {
+                string label = BindingLabel.Of(MonitorFocus.GetFocusAction(LabelActions[i]));
+                if (!ReferenceEquals(label, _labels[i]))
+                {
+                    _labels[i] = label;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+                SetText(BuildText());
+        }
+
+        // Default bindings read as ARROWS, PGUP/DN and WHEEL; any other binding prints its keys. The key column is
+        // padded to its longest cell, and each cell sits in noparse so a key name never reads as rich text.
+        private static string BuildText()
+        {
+            string navigate = Is(FocusAction.NavigateLeft, "Left Arrow") && Is(FocusAction.NavigateRight, "Right Arrow") &&
+                              Is(FocusAction.NavigateUp, "Up Arrow") && Is(FocusAction.NavigateDown, "Down Arrow")
+                ? "ARROWS"
+                : Key(FocusAction.NavigateLeft) + "/" + Key(FocusAction.NavigateRight) + "/" +
+                  Key(FocusAction.NavigateUp) + "/" + Key(FocusAction.NavigateDown);
+            string page = Is(FocusAction.PageUp, "Page Up") && Is(FocusAction.PageDown, "Page Down")
+                ? "PGUP/DN"
+                : Key(FocusAction.PageUp) + "/" + Key(FocusAction.PageDown);
+            string zoom = Is(FocusAction.ZoomIn, "Wheel Up") && Is(FocusAction.ZoomOut, "Wheel Down")
+                ? "WHEEL"
+                : Key(FocusAction.ZoomIn) + "/" + Key(FocusAction.ZoomOut);
+            string radar = Key(FocusAction.RadarHold);
+
+            string[] cells =
+            {
+                "MOUSE", navigate, page, radar, radar + "+" + navigate, radar + "+" + page,
+                zoom, radar + "+" + zoom, Key(FocusAction.Ping), Key(FocusAction.WalkiePushToTalk) + " HOLD",
+                Key(FocusAction.ExitFocus) + "/" + Key(FocusAction.ExitFocusAlternate),
+            };
+            int width = 0;
+            for (int i = 0; i < cells.Length; i++)
+                width = Mathf.Max(width, cells[i].Length);
+
+            var text = new StringBuilder("CCTV CONTROLS");
+            for (int i = 0; i < cells.Length; i++)
+            {
+                text.Append("\n<noparse>").Append(cells[i]).Append("</noparse>")
+                    .Append(' ', width - cells[i].Length + 1).Append(RowNames[i]);
+            }
+            return text.ToString();
+        }
+
+        private static bool Is(FocusAction action, string label) => _labels[(int)action] == label;
+
+        private static string Key(FocusAction action)
+        {
+            string label = _labels[(int)action].ToUpperInvariant();
+            return label.Length > KeyLabelLength ? label.Substring(0, KeyLabelLength) : label;
         }
 
         private static void SetText(string value)

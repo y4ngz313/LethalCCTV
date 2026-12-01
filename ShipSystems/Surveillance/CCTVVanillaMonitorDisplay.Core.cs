@@ -458,15 +458,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             // Safety diff scan: a driver created or activated after the build is in no
-            // cache, so the registry rescans on a 30 s cadence, on a gate frame that is not
-            // the first observable one, and the scan's diff makes the bindings match any newcomer.
-            if (!_driverScanPending && Time.unscaledTime >= _driverSafetyScanAt)
+            // cache, so the registry rescans on a 30 s cadence while the monitor wall is
+            // observable, on a gate frame that is not the first observable one, and the
+            // scan's diff makes the bindings match any newcomer. While unobserved (player
+            // outdoors or inside the facility) both scheduling and execution wait so the
+            // ~20 ms FindObjectsByType query never hitches movement away from the ship (#2166).
+            if (CctvUnmannedPerfPolicy.ShouldScheduleDriverSafetyScan(
+                _driverScanPending, observable, Time.unscaledTime, _driverSafetyScanAt))
+            {
                 ScheduleDriverScan(fallback: false);
+            }
 
-            if (!_driverScanPending ||
-                firstObservable ||
-                Time.frameCount < _driverScanNotBeforeFrame)
+            if (!CctvUnmannedPerfPolicy.ShouldRunPendingDriverScan(
+                _driverScanPending, observable, firstObservable, Time.frameCount, _driverScanNotBeforeFrame))
+            {
                 return true;
+            }
 
             if (_driverScanIsFallback &&
                 _driverSnapshotLastQueryAt >= 0f &&

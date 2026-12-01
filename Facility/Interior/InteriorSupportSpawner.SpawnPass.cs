@@ -174,6 +174,7 @@ namespace Y4NGZCompany.Facility.Interior
                             source,
                             20000f,
                             out PlacementPose supportPose,
+                            out _,
                             vaultPose.Record))
                     {
                         if (ShouldYieldFrame(perf))
@@ -251,6 +252,7 @@ namespace Y4NGZCompany.Facility.Interior
                 RequireFloorContact = true,
                 RequireBodyClearance = true,
                 RequireReachableInteractionPoint = true,
+                RequirePlayerRoute = true,
                 DebugLabel = "Mainframe"
             } : null;
 

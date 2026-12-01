@@ -264,7 +264,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             else
             {
-                sb.Append(" PRESS [").Append(KeyName(snapshot.InteractKey)).Append("] TO LOG IN");
+                sb.Append(" PRESS <noparse>[").Append(KeyName(snapshot.InteractKey)).Append("]</noparse> TO LOG IN");
             }
         }
 
@@ -292,7 +292,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             sb.Append(' ').Append(Rule, 0, Width - 2).Append('\n');
             sb.Append(' ').Append(Footer(snapshot)).Append('\n');
             if (!flow.SessionActive)
-                sb.Append("\n PRESS [").Append(KeyName(snapshot.InteractKey)).Append("] TO USE");
+                sb.Append("\n PRESS <noparse>[").Append(KeyName(snapshot.InteractKey)).Append("]</noparse> TO USE");
             else if (MainframeTerminalMenu.TryGetAction(flow.MenuRow, out MainframeAction selectedAction))
             {
                 MainframeActionState state = ActionState(snapshot, selectedAction);
@@ -565,7 +565,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 : MainframeActionDifficulty.Hard;
         }
 
-        private static string KeyName(string key) => string.IsNullOrEmpty(key) ? "E" : key.ToUpperInvariant();
+        // The bound Interact key as the page prints it; the key cell sits in noparse so a key name never reads as rich text.
+        private static string KeyName(string key) => key?.ToUpperInvariant();
 
         private static string Seconds(float seconds) =>
             Math.Max(0, (int)Math.Ceiling(seconds)).ToString(CultureInfo.InvariantCulture);

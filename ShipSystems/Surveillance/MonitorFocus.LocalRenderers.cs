@@ -41,20 +41,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #2012: true while the obstructor mask holds <paramref name="player"/>'s body renderer
-        /// hidden. <paramref name="armsVisible"/> is true once the vanilla first-person arms were
-        /// promoted to forced-visible (focus-view-begin) and false through the begin-window hold.
-        /// Read every frame by <see cref="FirstPersonViewCompat"/>.
+        /// True while the obstructor mask holds <paramref name="player"/>'s body renderer hidden.
+        /// <paramref name="armsVisible"/> is true once the vanilla first-person arms were promoted
+        /// to forced-visible (focus-view-begin) and false through the begin-window hold.
+        /// <paramref name="enteredCrouching"/> is the pre-seat crouch posture captured before the
+        /// station stood the player up. Read every frame by <see cref="FirstPersonViewCompat"/>.
         /// </summary>
-        internal static bool TryGetLocalObstructorMaskArms(PlayerControllerB player, out bool armsVisible)
+        internal static bool TryGetLocalObstructorMaskArms(
+            PlayerControllerB player,
+            out bool armsVisible,
+            out bool enteredCrouching)
         {
             armsVisible = false;
+            enteredCrouching = false;
             if (player == null || _focusHiddenLocalRenderers.Count == 0)
                 return false;
             if (FindRendererState(_focusHiddenLocalRenderers, player.thisPlayerModel) == null)
                 return false;
 
             armsVisible = FindRendererState(_focusForcedLocalRenderers, player.thisPlayerModelArms) != null;
+            enteredCrouching = _obstructorMaskEntryCrouching;
             return true;
         }
 
@@ -74,12 +80,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            RestoreLocalPlayerObstructors("suppress-preclear:" + reason);
+            RestoreLocalPlayerObstructors("suppress-preclear:" + reason, stopCameraStabilizer: false);
             if (player == null)
             {
                 LogLocalObstructorCallOnce("suppress", reason);
                 return;
             }
+
+            _obstructorMaskEntryCrouching =
+                (_stationPoseSettleActive && _stationPoseSettleSnapshot.Valid && ReferenceEquals(_stationPoseSettleSnapshot.Player, player))
+                    ? _stationPoseSettleSnapshot.WasCrouching
+                    : (_stationPlayerPoseLockActive && ReferenceEquals(_stationPlayerPosePlayer, player)
+                        ? _stationPlayerPoseSavedWasCrouching
+                        : player.isCrouching);
 
             // Visibility suppression is deliberately independent from arming the
             // camera-relative first-person presentation. Pose settle starts before
@@ -96,11 +109,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // session pin and left-hand ramp-in take the bones).
             bool holdRealArmsHiddenForBeginWindow =
                 showRealFirstPersonArms && !_physicalFocusViewActive;
-            AddLocalObstructorRenderer(player.thisPlayerModel);
-            AddLocalObstructorRenderer(player.thisPlayerModelLOD1);
-            AddLocalObstructorRenderer(player.thisPlayerModelLOD2);
+            AddLocalObstructorRenderer(player, player.thisPlayerModel);
+            AddLocalObstructorRenderer(player, player.thisPlayerModelLOD1);
+            AddLocalObstructorRenderer(player, player.thisPlayerModelLOD2);
             if (!showRealFirstPersonArms || holdRealArmsHiddenForBeginWindow)
-                AddLocalObstructorRenderer(player.thisPlayerModelArms);
+                AddLocalObstructorRenderer(player, player.thisPlayerModelArms);
 
             if (player.playerBodyAnimator != null)
             {
@@ -111,7 +124,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         holdRealArmsHiddenForBeginWindow ||
                         !IsRealLocalFirstPersonArmRenderer(player, renderers[i]))
                     {
-                        AddLocalObstructorRenderer(renderers[i]);
+                        AddLocalObstructorRenderer(player, renderers[i]);
                     }
                 }
             }
@@ -375,9 +388,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return materials != null ? materials.Length : 0;
         }
 
-        private static void AddLocalObstructorRenderer(Renderer renderer)
+        private static void AddLocalObstructorRenderer(PlayerControllerB player, Renderer renderer)
         {
             if (renderer == null) return;
+            // First Person View parents player.localVisor under the gameplay camera, which is
+            // below playerBodyAnimator, so the body sweep picks the visor glass up. The visor is
+            // never an obstructor: hiding it was captured with FPV's glass copies.
+            if (IsLocalVisorRenderer(player, renderer)) return;
             // Dedicated interaction viewmodels are parented below the gameplay camera, which is
             // itself below playerBodyAnimator. The broad player-body renderer sweep above therefore
             // sees them as player obstructors unless they are explicitly excluded. The generic
@@ -390,6 +407,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _focusHiddenLocalRenderers.Add(CaptureRendererState(renderer));
 
             renderer.enabled = false;
+        }
+
+        private static bool IsLocalVisorRenderer(PlayerControllerB player, Renderer renderer)
+        {
+            Transform visor = player != null ? player.localVisor : null;
+            return visor != null && renderer.transform.IsChildOf(visor);
         }
 
         private static bool IsDedicatedLocalViewmodelRenderer(Renderer renderer)
@@ -469,7 +492,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 Renderer = renderer,
                 WasEnabled = renderer != null && renderer.enabled,
-                SharedMaterials = renderer != null ? renderer.sharedMaterials : null,
                 ShadowCastingMode = renderer != null ? renderer.shadowCastingMode : ShadowCastingMode.Off,
                 Transform = renderer != null ? renderer.transform : null,
             };
@@ -507,8 +529,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             renderer.receiveShadows = state.ReceiveShadows;
             renderer.forceRenderingOff = state.ForceRenderingOff;
             renderer.allowOcclusionWhenDynamic = state.AllowOcclusionWhenDynamic;
-            if (state.SharedMaterials != null)
-                renderer.sharedMaterials = state.SharedMaterials;
+            // Materials are never captured or written back: First Person View
+            // parents the visor under the gameplay camera and destroys its glass
+            // copies on restore, so a replayed material array held destroyed
+            // materials and drew the whole view magenta.
 
             if (state.HasUpdateWhenOffscreen && renderer is SkinnedMeshRenderer skinned)
             {
@@ -647,8 +671,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             LethalPhonesCompat.ReassertLocalPhoneSuppression();
         }
 
-        private static void RestoreLocalPlayerObstructors(string reason)
+        private static void RestoreLocalPlayerObstructors(string reason, bool stopCameraStabilizer = true)
         {
+            // Stop the camera-container stabilizer before clearing the obstructor mask so
+            // First Person View resumes with no competing LateUpdate position writes.
+            if (stopCameraStabilizer)
+                StopStationCameraPositionStabilizer();
             LogLocalObstructorCallOnce("restore", reason);
             LethalPhonesCompat.RestoreLocalPhone(reason);
 
@@ -667,12 +695,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _focusForcedLocalRenderers.Clear();
 
             _holdLocalObstructorsForInteractionsApiRestore = false;
+            _obstructorMaskEntryCrouching = false;
         }
 
         internal static void ReleaseLocalPlayerObstructorsAfterInteractionsApiRestore(
             PlayerControllerB player,
             string reason)
         {
+            StopStationCameraPositionStabilizer();
             bool hadSuppression = _holdLocalObstructorsForInteractionsApiRestore ||
                 HasActiveLocalPlayerObstructors();
             RestoreLocalPlayerObstructors("interactions-api-restored:" + reason);
