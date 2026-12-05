@@ -20,11 +20,25 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _failureLogged;
         private static Action<PlayerControllerB, string> _claim;
         private static Action<PlayerControllerB, string> _release;
+        private static readonly System.Collections.Generic.Dictionary<PlayerControllerB, object>
+            InteractionsClaims = new System.Collections.Generic.Dictionary<PlayerControllerB, object>();
 
         internal static bool TryClaim(PlayerControllerB player)
         {
-            if (player == null || !Resolve())
+            if (player == null)
                 return false;
+
+            bool claimed = false;
+            if (!InteractionsClaims.ContainsKey(player) &&
+                Y4NGZCore.Interop.InteractionsBridge.TryClaimPlayerBody(
+                    player, OwnerId, "StationOrMovement", out object apiClaim, out _))
+            {
+                InteractionsClaims[player] = apiClaim;
+                claimed = true;
+            }
+
+            if (!Resolve())
+                return claimed;
 
             try
             {
@@ -34,13 +48,22 @@ namespace Y4NGZCompany.Core.Compat
             catch (Exception error)
             {
                 WarnOnce("ClaimPlayerBody", error);
-                return false;
+                return claimed;
             }
         }
 
         internal static void Release(PlayerControllerB player)
         {
-            if (ReferenceEquals(player, null) || _release == null)
+            if (ReferenceEquals(player, null))
+                return;
+
+            if (InteractionsClaims.TryGetValue(player, out object apiClaim))
+            {
+                InteractionsClaims.Remove(player);
+                Y4NGZCore.Interop.InteractionsBridge.TryReleasePlayerBody(apiClaim);
+            }
+
+            if (_release == null)
                 return;
 
             try

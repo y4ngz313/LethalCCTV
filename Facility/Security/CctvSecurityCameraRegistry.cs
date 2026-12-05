@@ -200,6 +200,7 @@ namespace Y4NGZCompany.Facility.Security
             target.SightingWindowSeconds = source.SightingWindowSeconds;
             target.SightingLockUntil = source.SightingLockUntil;
             target.SightingDroneAlert = source.SightingDroneAlert;
+            target.TripCooldownUntil = source.TripCooldownUntil;
         }
 
         private static int ReadIntProperty(Component component, string name, int fallback)

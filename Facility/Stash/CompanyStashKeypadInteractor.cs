@@ -39,6 +39,7 @@ namespace Y4NGZCompany.Facility.Stash
 
         private TMP_Text _displayText;
         private Renderer _displayRenderer;
+        private Material _ownedDisplayMaterial;
         private AudioSource _audioSource;
         private AudioClip _clickClip;
         private AudioClip _deniedClip;
@@ -148,7 +149,9 @@ namespace Y4NGZCompany.Facility.Stash
 
             if (_displayRenderer != null)
             {
-                Material material = _displayRenderer.material;
+                if (_ownedDisplayMaterial == null)
+                    _ownedDisplayMaterial = _displayRenderer.material;
+                Material material = _ownedDisplayMaterial;
                 if (material != null)
                 {
                     if (material.HasProperty("_EmissionColor"))
@@ -166,6 +169,15 @@ namespace Y4NGZCompany.Facility.Stash
                 PlayDenied();
             else if (state == CompanyStashKeypadDisplayState.Granted)
                 PlayGranted();
+        }
+
+        private void OnDestroy()
+        {
+            if (_ownedDisplayMaterial != null)
+            {
+                Destroy(_ownedDisplayMaterial);
+                _ownedDisplayMaterial = null;
+            }
         }
 
         private void ResolveOwner()

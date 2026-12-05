@@ -1,7 +1,9 @@
+using GameNetcodeStuff;
 using Y4NGZCompany.Facility.Security;
 using UnityEngine;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.ShipSystems.Surveillance;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
@@ -59,11 +61,22 @@ namespace Y4NGZCompany.Facility.Cameras
             indicator._camera = camera;
         }
 
+        private const float MaxPlayerConeDistanceSqr = 38f * 38f;
+
         private void LateUpdate()
         {
             if (_camera == null || _camera.IsSecurityBroken)
             {
                 Apply(0f, _currentColor, snap: false);
+                return;
+            }
+
+            // Disable volumetric cone spotlight when no local player is inside nearby and CCTV focus is off,
+            // preventing 6-15+ simultaneous HDRP volumetric cones from rendering while the player is outside/in ship.
+            if (!ShouldRenderConeNearLocalViewer())
+            {
+                if (_beamLight != null && _beamLight.enabled)
+                    _beamLight.enabled = false;
                 return;
             }
 
@@ -96,6 +109,19 @@ namespace Y4NGZCompany.Facility.Cameras
             Apply(IdleLumens * Multiplier(SurveillanceBootstrap.Config?.SecurityIdleConeIntensity?.Value),
                 CctvDetectionPalette.SecurityActiveColor,
                 snap: false);
+        }
+
+        private bool ShouldRenderConeNearLocalViewer()
+        {
+            if (MonitorFocus.IsFocused)
+                return true;
+
+            PlayerControllerB localPlayer = GameNetworkManager.Instance?.localPlayerController
+                                            ?? StartOfRound.Instance?.localPlayerController;
+            if (localPlayer == null || !localPlayer.isInsideFactory)
+                return false;
+
+            return (transform.position - localPlayer.transform.position).sqrMagnitude <= MaxPlayerConeDistanceSqr;
         }
 
         private static float Multiplier(float? configured)

@@ -11,11 +11,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
     /// Takes over the two vanilla map-monitor bezel buttons only after purchase:
-    /// - RED toggles vanilla/CCTV feed while unoccupied and landed. If the access
-    ///   clone is missing it remains the entry fallback; GI retains its power
-    ///   listener while CCTV does not own GI's map screen.
-    /// - GREY cycles vanilla radar targets while unoccupied on the vanilla feed,
-    ///   including in orbit. It is silent on CCTV or during an operator claim.
+    /// - RED cycles Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla while unoccupied and landed,
+    ///   and toggles Vanilla &lt;-&gt; Off in orbit. If the access clone is missing while
+    ///   landed it remains the entry fallback; GI retains its power listener while
+    ///   CCTV does not target GI's map screen.
+    /// - GREY cycles vanilla radar targets while unoccupied on Vanilla or Off (vanilla
+    ///   wakes the screen on switch), including in orbit. It is silent on CCTV or
+    ///   during an operator claim.
     /// The terminal "switch" command keeps its vanilla behaviour untouched.
     ///
     /// The buttons are anonymous "Cube (2)" objects on the ship's MonitorWall,
@@ -29,7 +31,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // Vanilla rewrites a hover tip's "[LMB]" to a fixed "[E]" on keyboard, so the tips carry the
         // player's bound Interact key instead; they are recomposed when that label changes.
         private const string EntryHoverAction = "View cameras : ";
-        private const string RedHoverAction = "Switch feed : ";
+        private const string SwitchFeedHoverAction = "Switch feed : ";
+        private const string SwitchOffHoverAction = "Switch off : ";
+        private const string SwitchOnHoverAction = "Switch on : ";
         private const string GreyHoverAction = "Switch radar target : ";
         // The probe is scoped to the ship subtree and backs off geometrically on
         // failure, resetting when the ship/mapScreen changes.
@@ -59,7 +63,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static InputAction _interactAction;
         private static string _hoverToken;
         private static string _entryHoverTip;
-        private static string _redHoverTip;
+        private static string _switchFeedHoverTip;
+        private static string _switchOffHoverTip;
+        private static string _switchOnHoverTip;
         private static string _greyHoverTip;
 
         /// <summary>The entry hover tip, shared with the access button, naming the bound Interact key.</summary>
@@ -110,6 +116,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ResetProbeBackoff();
         }
 
+        internal static void InvalidateButtonState()
+        {
+            _nextTipRefreshAt = 0f;
+        }
+
         // InputSystem.actions is the one asset for the whole session, so the action is kept once found.
         private static void RefreshHoverTips()
         {
@@ -120,7 +131,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             _hoverToken = token;
             _entryHoverTip = EntryHoverAction + token;
-            _redHoverTip = RedHoverAction + token;
+            _switchFeedHoverTip = SwitchFeedHoverAction + token;
+            _switchOffHoverTip = SwitchOffHoverAction + token;
+            _switchOnHoverTip = SwitchOnHoverAction + token;
             _greyHoverTip = GreyHoverAction + token;
         }
 
@@ -325,11 +338,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 purchased: CCTVTerminalUnlockable.IsPurchased(),
                 operatorSeated: CCTVMonitorFeedSync.HasOperator || MonitorFocus.IsFocused,
                 claimInFlight: CCTVMonitorFeedSync.IsClaimPending || MonitorFocus.IsEntryPoseSettleActive,
-                feedIsCctv: CCTVMonitorFeedSync.IsFeedCctv,
+                monitorMode: CCTVMonitorFeedSync.MonitorMode,
                 landed: CCTVMonitorFeedSync.IsShipLandedForCctv(),
                 accessButtonLive: CCTVAccessButton.IsAvailable,
                 giOwnsForeignScreen: CCTVVanillaMonitorDisplay.IsGeneralImprovementsMonitorWallActive() &&
-                    !CCTVVanillaMonitorDisplay.OwnsGeneralImprovementsMapScreen());
+                    !CCTVVanillaMonitorDisplay.TargetsGeneralImprovementsMapScreen());
             return CctvBezelButtonPolicy.Resolve(in state);
         }
 
@@ -346,9 +359,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     trigger.hoverTip = _redButton.OriginalHoverTip;
                     trigger.disabledHoverTip = _redButton.OriginalDisabledHoverTip;
                     break;
-                case BezelButtonAction.ToggleFeed:
+                case BezelButtonAction.SwitchToCctv:
                     trigger.interactable = true;
-                    trigger.hoverTip = _redHoverTip;
+                    trigger.hoverTip = _switchFeedHoverTip;
+                    trigger.disabledHoverTip = string.Empty;
+                    break;
+                case BezelButtonAction.PowerOff:
+                    trigger.interactable = true;
+                    trigger.hoverTip = _switchOffHoverTip;
+                    trigger.disabledHoverTip = string.Empty;
+                    break;
+                case BezelButtonAction.PowerOn:
+                    trigger.interactable = true;
+                    trigger.hoverTip = _switchOnHoverTip;
                     trigger.disabledHoverTip = string.Empty;
                     break;
                 case BezelButtonAction.EnterCctv:
@@ -395,9 +418,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case BezelButtonAction.GiPower:
                     _redButton?.OriginalOnInteract?.Invoke(local);
                     break;
-                case BezelButtonAction.ToggleFeed:
+                case BezelButtonAction.SwitchToCctv:
+                case BezelButtonAction.PowerOff:
+                case BezelButtonAction.PowerOn:
                     PlayPressSfx(_redButton);
-                    CCTVMonitorFeedSync.RequestFeedToggle(local);
+                    CCTVMonitorFeedSync.RequestMonitorCycle(local);
                     break;
             }
         }

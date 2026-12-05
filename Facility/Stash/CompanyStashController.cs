@@ -169,12 +169,18 @@ namespace Y4NGZCompany.Facility.Stash
                 SubmitLocalInput();
         }
 
+        private static readonly string[] KeypadDigitTips =
+        {
+            "Press [0]", "Press [1]", "Press [2]", "Press [3]", "Press [4]",
+            "Press [5]", "Press [6]", "Press [7]", "Press [8]", "Press [9]",
+        };
+
         internal string GetKeypadButtonTip(int button)
         {
             if (button == CompanyStashKeypadInteractor.EnterButton)
                 return "Press [Enter]";
 
-            return $"Press [{Mathf.Clamp(button, 0, 9)}]";
+            return KeypadDigitTips[Mathf.Clamp(button, 0, 9)];
         }
 
         internal string GetKeypadDisabledTip()

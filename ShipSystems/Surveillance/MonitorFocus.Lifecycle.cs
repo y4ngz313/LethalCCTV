@@ -102,6 +102,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             FocusMouselook.Shutdown();
             RestoreFocusHudDimming();
             ShutdownFocusHudHold();
+            // Shutdown station overlay bundle cache cleanly.
+            StationOverlayBridge.Shutdown();
             CctvOutlineManager.Shutdown();
             CctvScreenOutlineOverlay.Shutdown();
             _audioListenerPlayer = null;
@@ -469,6 +471,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Cursor.visible = false;
 
             IsFocused = true;
+            _focusEnteredFrame = Time.frameCount;
+            _focusEnteredAt = Time.unscaledTime;
             OpenBodyCamsCompat.SetFocusRenderingActive(IsBodycamFeedActive);
             CctvTargetCache.Invalidate();
             // Replicate the fresh slot (reset to 0 above) so observers pick up
@@ -562,6 +566,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_stationFeedFlipPending) return;
             _stationFeedFlipPending = false;
             _stationFeedFlipAt = 0f;
+            if (!CCTVMonitorFeedSync.IsFeedCctv)
+                return;
+            CCTVMonitorFeedSync.EnsureMapScreenPoweredOnForCctv();
             CCTVVanillaMonitorDisplay.SetCctvModeActive(true, announce: false);
             CCTVVanillaMonitorDisplay.PrimeMonitorOwnershipNow(renderNow: true);
             if (playFeedback)
@@ -711,6 +718,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (IsFocused)
             {
                 bool isEscape = context.action == _inputActions?.ExitFocusKeyEscape;
+                // Pressing [E] on the access button sets IsFocused=true during Interact_performed;
+                // ignore the same key-down reaching ExitFocusKey ([E]) on the entry frame/debounce window.
+                if (!isEscape &&
+                    (Time.frameCount <= _focusEnteredFrame + 1 ||
+                     Time.unscaledTime < _focusEnteredAt + 0.25f))
+                {
+                    return;
+                }
                 if (CctvDeviceCommandLine.ConsumesInput)
                 {
                     WasActiveThisFrame = true;

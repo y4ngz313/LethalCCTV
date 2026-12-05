@@ -18,8 +18,9 @@ namespace LethalCCTV
     // Core 1.0.13 supplies the outline module (OutlineEffect, Outline, OutlineRuntimeAssets) the CCTV feed draws through;
     // Core 1.0.14 supplies Outline.opacity, which carries the halo's pop-in and fade (docs/CCTV_OPERATIONS.md "Outline effect");
     // Core 1.0.16 supplies BindingLabel, which names the player's bound keys in every CCTV prompt;
-    // Core 1.0.17 supplies HudRoundEndCard.Encloses, which keeps the station focus off the round-end card.
-    [BepInDependency(CorePlugin.PluginGuid, "1.0.17")]
+    // Core 1.0.17 supplies HudRoundEndCard.Encloses, which keeps the station focus off the round-end card;
+    // Core 1.0.19 supplies FacilityMeltdownCompat.TryStartMeltdown, which the meltdown trip response calls.
+    [BepInDependency(CorePlugin.PluginGuid, "1.0.19")]
     [BepInDependency("com.y4ngz.interactions", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.rune580.LethalCompanyInputUtils", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.sigurd.csync", BepInDependency.DependencyFlags.HardDependency)]
@@ -58,18 +59,20 @@ namespace LethalCCTV
     {
         public const string PluginGuid = "com.y4ngz.company.lethalcctv";
         public const string PluginName = "LethalCCTV";
-        public const string PluginVersion = "1.3.8";
+        public const string PluginVersion = "1.3.9";
 
         /// <summary>
         /// This build's wire-protocol revision for the module handshake. Covers
         /// camera shutdown, coded facility-device commands, the six CCTV named-message channels and
         /// the MainframeSupport spawn payload. Bump on a payload or authority change independently
-        /// of <see cref="PluginVersion"/>. 8: MainframeSupport no longer has the scrap scan total
+        /// of <see cref="PluginVersion"/>. 9: <c>y4ngz_cctv_feed_v1</c> carries the 3-state monitor
+        /// mode (Vanilla/Cctv/Off) so all peers stay synchronized on bezel monitor power cycles.
+        /// 8: MainframeSupport no longer has the scrap scan total
         /// network variable, so its later variables sit one place earlier. 7: each entry of
         /// MainframeSupport's camera sighting list carries the drone alert flag, and the Security
         /// Drone's shock is the five charge, cancel, zap, spotted and launch ClientRpcs.
         /// </summary>
-        public const int CctvProtocolRevision = 8;
+        public const int CctvProtocolRevision = 9;
 
         public static LethalCCTVPlugin Instance { get; private set; }
 

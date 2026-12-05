@@ -199,6 +199,14 @@ namespace Y4NGZCompany.Facility.Interior
                     stats.SkippedEntrance++;
                     return;
                 }
+                // Keep security drone bays in real rooms whenever the interior has rooms,
+                // rather than mounting them in hallways and narrow corridor junctions.
+                Dungeon surveyDungeon = RoundManager.Instance?.dungeonGenerator?.Generator?.CurrentDungeon;
+                if (InteriorSurvey.HasAnyRoom(surveyDungeon) && !TileRoomClassifierRuntime.IsRoom(tile, strictShape: true))
+                {
+                    stats.SkippedExcluded++;
+                    return;
+                }
                 if (!InteriorAnchorService.IsTileReachableFromEntrance(tile, entrances))
                 {
                     stats.SkippedUnreachable++;
@@ -295,6 +303,11 @@ namespace Y4NGZCompany.Facility.Interior
             if (hit.distance < DroneBayMinWallDistance)
             {
                 stats.WallTooNear++;
+                return false;
+            }
+            if (!InteriorSurvey.IsRenderedWallCollider(hit.collider))
+            {
+                stats.RejectedStructural++;
                 return false;
             }
 

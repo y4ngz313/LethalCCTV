@@ -147,8 +147,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RestoreStationPlayerPoseTracking("end");
         }
 
+        private static bool UseVanillaStationCamera => StationOverlayBridge.IsAvailable;
+
         private static void ArmStationPlayerCameraStabilizer(PlayerControllerB player)
         {
+            if (UseVanillaStationCamera)
+                return;
             StopStationCameraPositionStabilizer();
             Transform cameraContainer = ResolveCameraContainerTransform(player);
             if (!_stationPlayerCameraBaselineCaptured || player == null || cameraContainer == null)
@@ -206,13 +210,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                player.transform.SetPositionAndRotation(
-                    _stationPlayerPoseTargetPosition,
-                    _stationPlayerPoseTargetRotation);
+                if (!UseVanillaStationCamera)
+                {
+                    player.transform.SetPositionAndRotation(
+                        _stationPlayerPoseTargetPosition,
+                        _stationPlayerPoseTargetRotation);
+                }
                 player.serverPlayerPosition = player.transform.localPosition;
                 player.snapToServerPosition = false;
                 player.disableSyncInAnimation = true;
-                player.freeRotationInInteractAnimation = true;
+                player.freeRotationInInteractAnimation = !UseVanillaStationCamera;
                 player.inSpecialInteractAnimation = true;
                 player.enteringSpecialAnimation = false;
                 if (player.isCrouching)
@@ -254,9 +261,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         player.thisController.enabled = _stationPlayerPoseSavedControllerEnabled;
                     }
 
-                    player.transform.SetPositionAndRotation(
-                        _stationPlayerPoseSavedPosition,
-                        _stationPlayerPoseHandbackRotation);
+                    if (!UseVanillaStationCamera)
+                    {
+                        player.transform.SetPositionAndRotation(
+                            _stationPlayerPoseSavedPosition,
+                            _stationPlayerPoseHandbackRotation);
+                    }
                     player.serverPlayerPosition = _stationPlayerPoseSavedServerPosition;
                     player.snapToServerPosition = _stationPlayerPoseSavedSnapToServerPosition;
                     player.disableSyncInAnimation = _stationPlayerPoseSavedDisableSyncInAnimation;
@@ -386,6 +396,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _exitCameraInvariantPlayer = null;
             _exitCameraInvariantScheduledFrame = -1;
 
+            if (UseVanillaStationCamera)
+            {
+                // Keep helmet visor and first-person arms completely vanilla; suppress head cosmetics
+                // and LethalPhones immediately so FirstPersonView stands down on frame 0 with zero flash.
+                SuppressLocalPlayerObstructors(player, "focus-view-begin");
+                StartFocusViewAnimation(
+                    enterStartPosition,
+                    enterStartRotation,
+                    camera.fieldOfView,
+                    enterStartPosition,
+                    enterStartRotation,
+                    camera.fieldOfView,
+                    STATION_FOCUS_ENTER_TOTAL_SECONDS,
+                    exiting: false,
+                    delaySeconds: 0f);
+                return;
+            }
+
             CaptureFirstPersonArmsCameraPose(player);
             EntryPerfMark("BPFV.capture-arms-pose");
             if (!HasActiveLocalPlayerObstructors())
@@ -514,11 +542,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void ApplyPhysicalFocusView()
         {
             ApplyPhysicalFocusViewCore();
-            // Runs after every scripted camera write this method performs
-            // (enter path, waypoint, plain glide, steady-state hold, exit
-            // glide, control phase) — the visor must re-glue on the same
-            // frame the camera moved.
-            SnapLocalVisorToCameraTarget("focus-view");
+            // In vanilla station mode, PlayerControllerB.LateUpdate glues localVisor naturally
+            // at 53*dt behind CameraContainer; never snap or detach it manually.
+            if (!UseVanillaStationCamera)
+                SnapLocalVisorToCameraTarget("focus-view");
         }
 
         private static void ApplyPhysicalFocusViewCore()
@@ -526,6 +553,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_physicalFocusViewActive) return;
             if (_physicalFocusCamera == null || _physicalFocusCameraTransform == null)
                 return;
+
+            if (UseVanillaStationCamera)
+            {
+                // Pass B: CameraContainer inside the unified CCTV_Station_* PlayableOverlay owns
+                // all eye translation, pitch, lean, and radar-glance motion. Here we only advance
+                // the enter/exit presentation timer and dispatch radar-look state to the overlay.
+                if (_focusViewAnimating)
+                {
+                    float duration = Mathf.Max(0.0001f, _focusViewAnimationDuration);
+                    if (Time.frameCount != _focusViewAnimationLastAdvanceFrame)
+                    {
+                        _focusViewAnimationLastAdvanceFrame = Time.frameCount;
+                        _focusViewAnimationElapsedSeconds += Mathf.Min(
+                            Mathf.Max(0f, Time.unscaledDeltaTime),
+                            FOCUS_ANIMATION_MAX_FRAME_STEP_SECONDS);
+                    }
+                    float rawT = Mathf.Clamp01(_focusViewAnimationElapsedSeconds / duration);
+                    if (rawT >= 1f)
+                    {
+                        _focusViewAnimating = false;
+                        if (_focusViewExitPending)
+                            CompleteExitFocusCleanup();
+                    }
+                    return;
+                }
+
+                bool forceFocusAnchor = Time.unscaledTime < _stationFocusAnchorForcedUntil;
+                bool radarLookAllowed = !forceFocusAnchor && Time.unscaledTime >= _stationRadarLookSuppressedUntil;
+                bool wantRadarLook = radarLookAllowed && !forceFocusAnchor && IsStationRadarLookHeld();
+                if (wantRadarLook != _radarLookEventState)
+                {
+                    _radarLookEventState = wantRadarLook;
+                    CCTVStationEvents.RaiseRadarViewChanged(wantRadarLook);
+                }
+                return;
+            }
 
             if (_focusViewAnimating)
             {
@@ -942,6 +1005,32 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // has already restored the player's container baseline.
             bool hasExitGlideTarget = _focusViewExitPending || _exitHandbackAnimationCompletePoseCaptured;
             EndStationPlayerPoseTracking();
+
+            if (UseVanillaStationCamera)
+            {
+                // Pass B: CameraContainer blended back to vanilla idle natively via CCTV_Station_Exit;
+                // never snap cameraContainer.position, gameplayCamera.rotation, or cameraUp on exit,
+                // but ALWAYS restore the gameplay camera farClip budget and any suppressed head cosmetics!
+                RestoreStationFocusRenderBudget();
+                if (Y4NGZPlayerAnimationBridge.IsLocalInteractionsApiSessionActive)
+                {
+                    _holdLocalObstructorsForInteractionsApiRestore = true;
+                    ReassertLocalPlayerObstructors();
+                    LogLocalObstructorCallOnce("hold", "interactions-api-restore");
+                }
+                else
+                {
+                    RestoreLocalPlayerObstructors("focus-view-end");
+                }
+                LethalPhonesCompat.RestoreLocalPhone("focus-view-end");
+                _physicalFocusViewActive = false;
+                _focusViewAnimating = false;
+                _focusViewExitPending = false;
+                _focusViewEnterPath = null;
+                _physicalFocusCamera = null;
+                _physicalFocusCameraTransform = null;
+                return;
+            }
 
             if (_physicalFocusCamera != null && _physicalFocusCameraTransform != null)
             {

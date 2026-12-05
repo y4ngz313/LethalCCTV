@@ -15,8 +15,85 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         internal void Tick()
         {
+            if (_stationOverlayMode)
+            {
+                TickStationOverlaySession();
+                return;
+            }
             if (_interactionsApiMode)
                 TickInteractionsApiSession();
+        }
+
+        private void TickStationOverlaySession()
+        {
+            if (!_active && !_windingDown)
+                return;
+
+            if (Player == null || Player.isPlayerDead || !Player.isPlayerControlled)
+            {
+                EndImmediate("player-invalid");
+                return;
+            }
+
+            float elapsed = Mathf.Max(0f, Time.unscaledTime - _interactionsApiStartedAt);
+            if (_isLocal && !_interactionsApiFeedFlipFired &&
+                elapsed >= StationOverlayBridge.CctvPressContactSeconds)
+            {
+                _interactionsApiFeedFlipFired = true;
+                MonitorFocus.CompleteStationFeedFlipAtPressContact();
+            }
+
+            if (!StationOverlayBridge.IsActive(_interactionsApiHandle))
+            {
+                bool exitFocus = !_windingDown && _isLocal &&
+                    MonitorFocus.IsFocused && !MonitorFocus.IsFocusExitInProgress;
+                PlayerControllerB sessionPlayer = Player;
+                CompleteStationOverlaySession(
+                    _windingDown ? "graceful-exit-complete" : "overlay-session-inactive",
+                    requestStop: false,
+                    stopReasonName: null);
+                if (exitFocus)
+                {
+                    CCTVOperatorAnimSync.SendExit(sessionPlayer);
+                    MonitorFocus.ExitFocus();
+                }
+                return;
+            }
+
+            if (_windingDown)
+                return;
+
+            // Crossfade Layer 0 (Enter, 1.25s) -> Layer 1 (Idle) cleanly over 1.14..1.25s after joystick grip settles
+            const float fadeStart = 1.14f;
+            float idleBlend = elapsed <= fadeStart
+                ? 0f
+                : Mathf.Clamp01((elapsed - fadeStart) / Mathf.Max(0.01f, StationOverlayBridge.CctvEnterDurationSeconds - fadeStart));
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerEnter, 1f - idleBlend);
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerIdle, idleBlend);
+
+            // Smooth joystick steering -> 4 cardinal overlay layers + physical console lever
+            float dt = Mathf.Max(Time.unscaledDeltaTime, 1f / 240f);
+            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > CCTVOperatorStation.JoystickIdleAfterSeconds)
+                _joystickPhase.SetRequested(Vector2.zero);
+            _joystickSmoothed = _joystickPhase.Tick(dt);
+            CCTVOperatorStation.ApplySessionJoystick(Player, _joystickSmoothed);
+
+            float joyEnable = idleBlend;
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyXPos, joyEnable * Mathf.Clamp01(_joystickSmoothed.x));
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyXNeg, joyEnable * Mathf.Clamp01(-_joystickSmoothed.x));
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyYPos, joyEnable * Mathf.Clamp01(_joystickSmoothed.y));
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyYNeg, joyEnable * Mathf.Clamp01(-_joystickSmoothed.y));
+
+            // Right-hand button tap one-shot overlay (Layer 6)
+            float tapWeight = Time.unscaledTime < _stationButtonTapUntil ? 1f : 0f;
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerButtonTap, tapWeight);
+
+            // Radar glance head-turn overlay (Layer 7)
+            float radarTarget = _radarLookRequested ? 1f : 0f;
+            float radarStep = Mathf.Clamp01(dt / 0.28f);
+            _radarLookWeight = Mathf.MoveTowards(_radarLookWeight, radarTarget, radarStep);
+            float radarEased = _radarLookWeight * _radarLookWeight * (3f - 2f * _radarLookWeight);
+            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerRadarGlance, joyEnable * radarEased);
         }
 
         private void TickInteractionsApiSession()
@@ -209,6 +286,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float thickness = Mathf.Max(0f, Y4NGZPlayerAnimationBridge.ApiShoulderCapPlugThickness);
             EnsureApiShoulderCapPlug(
                 ref _leftShoulderCapPlug,
+                ref _leftShoulderCapPlugRenderer,
                 "L",
                 leftBone,
                 ResolveApiShoulderCapLowerBone(_manualLeftArmIk, leftBone, "arm.L_lower"),
@@ -218,6 +296,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 thickness);
             EnsureApiShoulderCapPlug(
                 ref _rightShoulderCapPlug,
+                ref _rightShoulderCapPlugRenderer,
                 "R",
                 rightBone,
                 ResolveApiShoulderCapLowerBone(_manualRightArmIk, rightBone, "arm.R_lower"),
@@ -266,16 +345,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private SkinnedMeshRenderer ResolveApiShoulderCapArmsRenderer()
         {
+            if (_cachedApiShoulderCapArmsRenderer != null &&
+                ReferenceEquals(_cachedApiShoulderCapArmsRoot, _firstPersonArmsRoot))
+            {
+                return _cachedApiShoulderCapArmsRenderer;
+            }
+
             SkinnedMeshRenderer renderer = _firstPersonArmsRoot != null
                 ? _firstPersonArmsRoot.GetComponentInChildren<SkinnedMeshRenderer>(true)
                 : null;
             if (renderer == null)
                 renderer = _firstPersonArmsRenderer as SkinnedMeshRenderer;
+            _cachedApiShoulderCapArmsRoot = _firstPersonArmsRoot;
+            _cachedApiShoulderCapArmsRenderer = renderer;
             return renderer;
         }
 
         private static void EnsureApiShoulderCapPlug(
             ref GameObject plug,
+            ref Renderer plugRenderer,
             string side,
             Transform upperBone,
             Transform lowerBone,
@@ -288,6 +376,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 UnityEngine.Object.Destroy(plug);
                 plug = null;
+                plugRenderer = null;
             }
 
             bool spawned = false;
@@ -321,13 +410,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     collider.enabled = false;
                     UnityEngine.Object.Destroy(collider);
                 }
+                plugRenderer = plug.GetComponent<Renderer>();
                 spawned = true;
             }
 
             plug.layer = armsRenderer.gameObject.layer;
             plug.transform.localPosition = Vector3.zero;
             plug.transform.localScale = new Vector3(diameter, diameter, thickness);
-            Renderer plugRenderer = plug.GetComponent<Renderer>();
+            if (plugRenderer == null)
+                plugRenderer = plug.GetComponent<Renderer>();
             if (plugRenderer != null)
             {
                 plugRenderer.sharedMaterial = armsMaterial;
@@ -347,16 +438,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void DestroyApiShoulderCapPlugs()
         {
-            DestroyApiShoulderCapPlug(ref _leftShoulderCapPlug);
-            DestroyApiShoulderCapPlug(ref _rightShoulderCapPlug);
+            DestroyApiShoulderCapPlug(ref _leftShoulderCapPlug, ref _leftShoulderCapPlugRenderer);
+            DestroyApiShoulderCapPlug(ref _rightShoulderCapPlug, ref _rightShoulderCapPlugRenderer);
+            _cachedApiShoulderCapArmsRenderer = null;
+            _cachedApiShoulderCapArmsRoot = null;
             _shoulderCapPlugUnavailableLogged = false;
         }
 
-        private static void DestroyApiShoulderCapPlug(ref GameObject plug)
+        private static void DestroyApiShoulderCapPlug(ref GameObject plug, ref Renderer plugRenderer)
         {
             if (plug != null)
                 UnityEngine.Object.Destroy(plug);
             plug = null;
+            plugRenderer = null;
         }
 
         private ManualArmIkChain CaptureManualArmIkChain(
@@ -836,6 +930,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void TickFirstPersonHandsAfterCamera()
         {
+            if (_stationOverlayMode)
+                return;
             if (!_isLocal || (!_active && !_windingDown) ||
                 (_interactionsApiMode && _interactionsApiUsesDedicatedViewmodel)) return;
             // One writer per frame. The pin and manual IK below are this

@@ -103,6 +103,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void EvaluateApiEnterAnimatorFromCameraClock(float presentationSeconds, bool complete)
         {
+            if (_stationOverlayMode)
+                return;
             if (!_interactionsApiMode || !_isLocal || !_apiEnterSpeedOwned || _animator == null || _windingDown) return;
             float seconds = Mathf.Min(CCTVOperatorInteractionsBridge.EnterClipLengthSeconds,
                 CctvIntroTiming.ClipSeconds(presentationSeconds, CCTVOperatorInteractionsBridge.EnterClipLengthSeconds));

@@ -28,6 +28,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
+            if (_stationOverlayMode)
+            {
+                _active = false;
+                _windingDown = true;
+                _cameraControlActive = false;
+                _radarLookRequested = false;
+                _joystickPhase.SetRequested(Vector2.zero);
+                _interactionsApiExitStartedAt = Time.unscaledTime;
+                if (StationOverlayBridge.TryBeginExit(_interactionsApiHandle, out string overlayExitReason))
+                {
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        $"[LethalCCTV][StationOverlay] exit_begun handle={CCTVOperatorInteractionsBridge.FormatHandle(_interactionsApiHandle)} " +
+                        $"exitSeconds={StationOverlayBridge.CctvExitDurationSeconds:0.00} reason='{reason}'.");
+                    return;
+                }
+                CompleteStationOverlaySession(reason + "-overlay-exit-failed", requestStop: true, stopReasonName: "Interrupted");
+                return;
+            }
+
             if (_interactionsApiMode)
             {
                 RestoreApiEnterAnimatorSpeed();
@@ -66,6 +85,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal void EndImmediate(string reason)
         {
             CCTVOperatorStation.ReleaseJoystickSession(Player);
+            if (_stationOverlayMode)
+            {
+                CompleteStationOverlaySession(
+                    reason,
+                    requestStop: true,
+                    stopReasonName: string.Equals(reason, "shutdown", StringComparison.Ordinal)
+                        ? "Shutdown"
+                        : "Interrupted");
+                return;
+            }
+
             if (_interactionsApiMode)
             {
                 CompleteInteractionsApiSession(
@@ -86,6 +116,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_apiEnterSpeedOwned && _animator != null)
                 _animator.speed = _apiSavedAnimatorSpeed;
             _apiEnterSpeedOwned = false;
+        }
+
+        private void CompleteStationOverlaySession(
+            string reason,
+            bool requestStop,
+            string stopReasonName)
+        {
+            CCTVOperatorStation.ReleaseJoystickSession(Player);
+            object handle = _interactionsApiHandle;
+            if (requestStop && handle != null)
+                StationOverlayBridge.TryStop(handle, stopReasonName);
+
+            Player = null;
+            _interactionsApiMode = false;
+            _stationOverlayMode = false;
+            _interactionsApiUsesDedicatedViewmodel = false;
+            _interactionsApiHandle = null;
+            _interactionsApiStartedAt = 0f;
+            _interactionsApiExitStartedAt = 0f;
+            _interactionsApiFeedFlipFired = false;
+            _active = false;
+            _windingDown = false;
+            _cameraControlActive = false;
+            _radarLookRequested = false;
+            _radarLookWeight = 0f;
+            _stationButtonTapUntil = 0f;
+            _joystickSmoothed = Vector2.zero;
+            _joystickPhase.Reset();
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][StationOverlay] restored handle={CCTVOperatorInteractionsBridge.FormatHandle(handle)} reason='{reason}'.");
         }
 
         private void CompleteInteractionsApiSession(

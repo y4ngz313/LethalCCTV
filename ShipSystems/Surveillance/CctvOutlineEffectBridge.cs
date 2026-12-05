@@ -491,6 +491,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             private bool _visible;
             private float _shownAt;
             private float _holdUntil;
+            private float _nextRendererRefreshAt;
+            private Camera _lastRendererRefreshCamera;
+            private const float RendererRefreshIntervalSeconds = 0.2f;
 
             private void Awake() => _selector.Bind(gameObject);
 
@@ -533,7 +536,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     _holdUntil = LatestRequestEnd();
                 }
 
-                EnsureRenderers(camera);
+                EnsureRenderers(camera, now);
                 ResolveActiveChannel();
                 return ApplyChannel(now) > 0;
             }
@@ -601,7 +604,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
 
                 Camera activeCamera = _requests.ContainsKey(CctvOutlineSource.SquadPing) ? _camera : ActiveCamera != null ? ActiveCamera : _camera;
-                EnsureRenderers(activeCamera);
+                if (now >= _nextRendererRefreshAt || activeCamera != _lastRendererRefreshCamera)
+                    EnsureRenderers(activeCamera, now);
                 if (_expired.Count > 0)
                     ResolveActiveChannel();
                 ApplyChannel(now);
@@ -622,14 +626,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             /// <summary>
             /// Tracks every renderer the shared selector admits under this root. A squad-ping request
-            /// also admits disabled renderers.
+            /// also admits disabled renderers. Throttled to 5 Hz on steady-state frames so LOD/renderer
+            /// scans and BelongsToTarget checks do not run every frame on every outlined target.
             /// </summary>
-            private void EnsureRenderers(Camera camera)
+            private void EnsureRenderers(Camera camera, float now)
             {
+                _nextRendererRefreshAt = now + RendererRefreshIntervalSeconds;
+                _lastRendererRefreshCamera = camera;
                 _selector.Collect(camera, _requests.ContainsKey(CctvOutlineSource.SquadPing), _candidates);
                 for (int i = 0; i < _candidates.Count; i++)
                     TrackRenderer(_candidates[i]);
                 _candidates.Clear();
+                for (int i = 0; i < _records.Count; i++)
+                {
+                    OutlineRecord rec = _records[i];
+                    rec.Admissible = rec.Renderer != null && _selector.BelongsToTarget(rec.Renderer);
+                    _records[i] = rec;
+                }
             }
 
             private void TrackRenderer(Renderer renderer)
@@ -664,6 +677,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     Renderer = renderer,
                     Outline = outline,
                     Created = created,
+                    Admissible = true,
                     PreviousEnabled = previousEnabled,
                     PreviousColor = previousColor,
                     PreviousOpacity = previousOpacity,
@@ -712,7 +726,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (outline == null)
                         continue;
 
-                    bool active = _selector.BelongsToTarget(_records[i].Renderer);
+                    bool active = _records[i].Admissible && _records[i].Renderer != null;
                     outline.color = _channel;
                     outline.Highlighted = _highlighted;
                     outline.opacity = opacity;
@@ -800,6 +814,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal Renderer Renderer;
             internal Outline Outline;
             internal bool Created;
+            internal bool Admissible;
             internal bool PreviousEnabled;
             internal int PreviousColor;
             internal float PreviousOpacity;

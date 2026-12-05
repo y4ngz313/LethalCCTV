@@ -177,6 +177,7 @@ namespace Y4NGZCompany.Facility.Security
         internal const string DefaultTripResponses = "drone,drone+mark,drone+siren,shutdown";
 
         internal static float HeatGraceSeconds => CctvModuleConfig.CctvSecurityHeatGraceSeconds?.Value ?? 10f;
+        internal static float CameraTripCooldownSeconds => CctvModuleConfig.CctvSecurityCameraTripCooldownSeconds?.Value ?? 30f;
         internal static float HeatDecayDelaySeconds => CctvModuleConfig.CctvSecurityHeatDecayDelaySeconds?.Value ?? 60f;
         internal static float HeatDecayPerSecond => CctvModuleConfig.CctvSecurityHeatDecayPerSecond?.Value ?? 0.5f;
         internal static bool ShutdownClosesSecurityDoors => CctvModuleConfig.CctvSecurityShutdownClosesSecurityDoors?.Value ?? true;

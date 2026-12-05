@@ -15,6 +15,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         internal static void CaptureInteractionBeginPresentation(PlayerControllerB player)
         {
+            // Pass B: Vanilla SpecialStation overlay tucks ScavengerModelArmsOnly naturally so
+            // right arm hangs out of frustum; never collapse shoulder.R scale to 0.
+            if (StationOverlayBridge.IsAvailable)
+                return;
             AbortInteractionBeginPresentation(null, "interaction-begin-replaced");
             if (player == null)
                 return;

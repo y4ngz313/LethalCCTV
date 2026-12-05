@@ -690,12 +690,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void CountLockers()
         {
-            CompanyStashController[] stashes = UnityEngine.Object.FindObjectsOfType<CompanyStashController>();
-            _lockersTotal = stashes.Length;
+            // Reuse CctvTargetRegistry.Stashes instead of scanning the entire scene every 2 s.
+            CctvTargetRegistry.Stashes.Prune();
+            int count = CctvTargetRegistry.Stashes.Count;
+            _lockersTotal = count;
             _lockersSealed = 0;
-            foreach (CompanyStashController stash in stashes)
+            for (int i = 0; i < count; i++)
             {
-                if (!stash.IsUnlocked)
+                CompanyStashController stash = CctvTargetRegistry.Stashes[i];
+                if (stash != null && !stash.IsUnlocked)
                     _lockersSealed++;
             }
         }

@@ -369,6 +369,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (MonitorFocus.IsFocused)
                 return true;
+
+            // Mirror VanillaMonitorRenderGate: Renderer.isVisible can be tripped by secondary
+            // cameras/probes, so require the local player to be near or inside the ship first.
+            var player = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            if (player == null || player.transform == null)
+                return false;
+            if (!player.isInHangarShipRoom && !player.isInElevator)
+            {
+                Transform shipTransform = StartOfRound.Instance != null
+                    ? StartOfRound.Instance.elevatorTransform
+                    : null;
+                if (shipTransform != null && (player.transform.position - shipTransform.position).sqrMagnitude > 400f)
+                    return false;
+            }
+
             if (IsRendererVisible(_lowerLeftBinding.Renderer) ||
                 IsRendererVisible(_lowerRightBinding.Renderer) ||
                 IsRendererVisible(_lowerRightAuxBinding.Renderer))
@@ -381,11 +398,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_lowerLeftBinding.IsBound || _lowerRightBinding.IsBound || _lowerRightAuxBinding.IsBound)
                 return false;
 
-            var player = GameNetworkManager.Instance != null
-                ? GameNetworkManager.Instance.localPlayerController
-                : null;
-            if (player == null || player.transform == null)
-                return false;
             if (!player.isInHangarShipRoom && !player.isInElevator)
                 return false;
 

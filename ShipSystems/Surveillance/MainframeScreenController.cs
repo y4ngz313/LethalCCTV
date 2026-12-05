@@ -149,6 +149,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PositionCanvasFromAnchors();
         }
 
+        private bool _canvasPositioned;
+        private Vector3 _lastCanvasLocalCenter;
+        private Vector2 _lastCanvasSizeDelta;
+
         private void PositionCanvasFromAnchors()
         {
             if (_canvasRect == null || _screenCenter == null || _screenTopLeft == null || _screenBottomRight == null)
@@ -183,10 +187,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
             }
 
+            Vector2 sizeDelta = new Vector2(width * PixelsPerMeter, height * PixelsPerMeter);
+            // Skip dirtying the WorldSpace Canvas transform/layout when anchors have not moved.
+            if (_canvasPositioned
+                && (localCenter - _lastCanvasLocalCenter).sqrMagnitude < 1e-8f
+                && (sizeDelta - _lastCanvasSizeDelta).sqrMagnitude < 1e-4f)
+            {
+                return;
+            }
+
+            _canvasPositioned = true;
+            _lastCanvasLocalCenter = localCenter;
+            _lastCanvasSizeDelta = sizeDelta;
             _canvasRect.localPosition = localCenter;
             _canvasRect.localRotation = Quaternion.identity;
             _canvasRect.localScale = Vector3.one / PixelsPerMeter;
-            _canvasRect.sizeDelta = new Vector2(width * PixelsPerMeter, height * PixelsPerMeter);
+            _canvasRect.sizeDelta = sizeDelta;
 
             _pages?.Fit(_canvasRect.sizeDelta);
         }

@@ -61,6 +61,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private readonly bool _isLocal;
         private Animator _animator;
         private bool _interactionsApiMode;
+        private bool _stationOverlayMode;
+        private bool _radarLookRequested;
+        private float _radarLookWeight;
+        private float _stationButtonTapUntil;
         private bool _interactionsApiUsesDedicatedViewmodel;
         private object _interactionsApiHandle;
         private float _interactionsApiStartedAt;
@@ -126,6 +130,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Array.Empty<ApiPoseTransformSnapshot>();
         private GameObject _leftShoulderCapPlug;
         private GameObject _rightShoulderCapPlug;
+        private Renderer _leftShoulderCapPlugRenderer;
+        private Renderer _rightShoulderCapPlugRenderer;
+        private SkinnedMeshRenderer _cachedApiShoulderCapArmsRenderer;
+        private Transform _cachedApiShoulderCapArmsRoot;
         private bool _shoulderCapPlugUnavailableLogged;
 
         private sealed class ManualArmIkChain

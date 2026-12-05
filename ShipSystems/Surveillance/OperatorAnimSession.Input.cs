@@ -33,6 +33,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal void SetCameraControl(bool controllingCamera)
         {
             _cameraControlActive = controllingCamera;
+            if (_stationOverlayMode)
+            {
+                if (!controllingCamera)
+                    _joystickPhase.SetRequested(Vector2.zero);
+                return;
+            }
             if (_interactionsApiMode)
             {
                 CCTVOperatorInteractionsBridge.TrySetBool(
@@ -51,6 +57,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void SetRadarLook(bool lookingAtRadar)
         {
+            _radarLookRequested = lookingAtRadar;
+            if (_stationOverlayMode)
+                return;
             if (_interactionsApiMode)
             {
                 CCTVOperatorInteractionsBridge.TrySetBool(
@@ -81,6 +90,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal void PressButton(int buttonId, bool isStandUp)
         {
+            if (_stationOverlayMode)
+            {
+                if (isStandUp)
+                {
+                    BeginGracefulEnd("stand-up");
+                    return;
+                }
+                _buttonPressActionId = buttonId;
+                _stationButtonTapUntil = Time.unscaledTime + StationOverlayBridge.CctvButtonTapDurationSeconds;
+                StationOverlayBridge.TryRestartLayer(_interactionsApiHandle, StationOverlayBridge.CctvLayerButtonTap);
+                StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerButtonTap, 1f);
+                return;
+            }
             if (!isStandUp)
             {
                 _buttonPressActionId = buttonId;

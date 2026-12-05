@@ -3,8 +3,10 @@ using UnityEngine;
 
 namespace Y4NGZCompany.Facility.Security
 {
-    /// <summary>Security response kinds selected by the host only.</summary>
-    public enum SecurityResponseKind { Drone, Mark, Siren, Shutdown }
+    /// <summary>Security response kinds selected by the host only. Meltdown stands in place of
+    /// Shutdown on its rung: it starts a FacilityMeltdown meltdown, or acts as Shutdown when none
+    /// can start.</summary>
+    public enum SecurityResponseKind { Drone, Mark, Siren, Shutdown, Meltdown }
 
     /// <summary>The source of a security trip.</summary>
     public enum SecurityTripOrigin { Camera, Mainframe }

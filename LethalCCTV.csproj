@@ -8,7 +8,7 @@
     <AssemblyName>LethalCCTV</AssemblyName>
     <RootNamespace>LethalCCTV</RootNamespace>
     <Description>Y4NGZ surveillance and CCTV systems</Description>
-    <Version>1.3.8</Version>
+    <Version>1.3.9</Version>
     <!-- Same NoWarn as Y4NGZCompany for the publicized-type-vs-reference-assembly CS0436
          duplicate. -->
     <NoWarn>$(NoWarn);CS0436</NoWarn>
@@ -26,6 +26,7 @@
     <CctvCameraBundleSourcePath Condition="Exists('..\..\runtime-assets\lethalcctv-camera.meshbundle')">..\..\runtime-assets\lethalcctv-camera.meshbundle</CctvCameraBundleSourcePath>
     <CctvPlayerAnimationBundleSourcePath Condition="Exists('..\..\runtime-assets\y4ngz-cctv-playeranimations.lethalbundle')">..\..\runtime-assets\y4ngz-cctv-playeranimations.lethalbundle</CctvPlayerAnimationBundleSourcePath>
     <CctvPlayerAnimationBundleSourcePath Condition="'$(CctvPlayerAnimationBundleSourcePath)' == ''">C:\Unity\Projects\LethalModAssets_v2\AssetBundles\StandaloneWindows\y4ngz-cctv-playeranimations.lethalbundle</CctvPlayerAnimationBundleSourcePath>
+    <StationAnimationBundleSourcePath Condition="Exists('..\..\runtime-assets\y4ngz-station-animations.animationbundle')">..\..\runtime-assets\y4ngz-station-animations.animationbundle</StationAnimationBundleSourcePath>
     <CctvViewmodelBundleSourcePath Condition="Exists('..\..\runtime-assets\y4ngz-cctv-viewmodel.animationbundle')">..\..\runtime-assets\y4ngz-cctv-viewmodel.animationbundle</CctvViewmodelBundleSourcePath>
     <CctvViewmodelBundleSourcePath Condition="'$(CctvViewmodelBundleSourcePath)' == ''">C:\Unity\Projects\LethalModAssets_v2\AssetBundles\StandaloneWindows\y4ngz-cctv-viewmodel.animationbundle</CctvViewmodelBundleSourcePath>
     <CctvStationPropsBundleSourcePath Condition="Exists('..\..\runtime-assets\y4ngz-cctv-stationprops.lethalbundle')">..\..\runtime-assets\y4ngz-cctv-stationprops.lethalbundle</CctvStationPropsBundleSourcePath>
@@ -130,6 +131,7 @@
     <Content Include="..\..\runtime-assets\lethalcctv-nightvision.shaderbundle" Link="lethalcctv-nightvision.shaderbundle" CopyToOutputDirectory="Always" />
     <Content Include="$(CctvCameraBundleSourcePath)" Link="lethalcctv-camera.meshbundle" CopyToOutputDirectory="Always" Condition="'$(CctvCameraBundleSourcePath)' != ''" />
     <Content Include="$(CctvPlayerAnimationBundleSourcePath)" Link="y4ngz-cctv-playeranimations.lethalbundle" CopyToOutputDirectory="Always" Condition="Exists('$(CctvPlayerAnimationBundleSourcePath)')" />
+    <Content Include="$(StationAnimationBundleSourcePath)" Link="y4ngz-station-animations.animationbundle" CopyToOutputDirectory="Always" Condition="Exists('$(StationAnimationBundleSourcePath)')" />
     <Content Include="$(CctvViewmodelBundleSourcePath)" Link="y4ngz-cctv-viewmodel.animationbundle" CopyToOutputDirectory="Always" Condition="Exists('$(CctvViewmodelBundleSourcePath)')" />
     <Content Include="..\..\runtime-assets\y4ngz-cctv-operator.manifest.json" Link="y4ngz-cctv-operator.manifest.json" CopyToOutputDirectory="Always" />
     <Content Include="..\..\runtime-assets\y4ngz-cctv-operator-viewmodel.manifest.json" Link="y4ngz-cctv-operator-viewmodel.manifest.json" CopyToOutputDirectory="Always" />

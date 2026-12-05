@@ -43,6 +43,9 @@ namespace Y4NGZCompany.Facility.Security
         private static int _heatTier;
         private static bool _sirenWasActive;
         private static float _sirenCooldownUntil;
+        // The meltdown response asks FacilityMeltdown at most once per round; the failure it got, if any.
+        private static bool _meltdownAsked;
+        private static string _meltdownFailure;
         // #1760 W14-B: set by the first host tick with the ship landed after this round's roll.
         private static bool _landingRechecked;
         // Host debug force for a later landing's roll (true = on). Outside the round state: the
@@ -148,7 +151,8 @@ namespace Y4NGZCompany.Facility.Security
 
         /// <summary>A camera's detection reached its threshold on <paramref name="player"/>. The
         /// siren, if the rung has one, sounds at that camera. A counted trip locks that camera until
-        /// the grace it opened ends, as a drone alert when its rung sent a drone.</summary>
+        /// the grace it opened or the camera's own trip cooldown ends, whichever is later, as a drone
+        /// alert when its rung sent a drone.</summary>
         internal static void ReportCameraDetectionServer(Component camera, PlayerControllerB player)
         {
             if (player == null)
@@ -158,7 +162,8 @@ namespace Y4NGZCompany.Facility.Security
                 return;
 
             float now = MainframeSupport.ServerTimeNow();
-            CctvSecurityDirector.LockCameraServer(camera, now + _heat.GraceRemaining(now), droneSent);
+            CctvSecurityDirector.LockCameraServer(camera, now + _heat.GraceRemaining(now),
+                now + CctvSecurityConfig.CameraTripCooldownSeconds, droneSent);
         }
 
         /// <summary>D-A2: breaking an active camera trips at the camera, charged to the nearest
@@ -292,6 +297,8 @@ namespace Y4NGZCompany.Facility.Security
             _heatTier = 0;
             _sirenWasActive = false;
             _sirenCooldownUntil = 0f;
+            _meltdownAsked = false;
+            _meltdownFailure = null;
             _landingRechecked = false;
             _forcedThisRound = null;
             CctvSecurityState.Reset();
@@ -394,6 +401,9 @@ namespace Y4NGZCompany.Facility.Security
                 case SecurityResponseKind.Shutdown:
                     BeginShutdown();
                     return false;
+                case SecurityResponseKind.Meltdown:
+                    StartMeltdownOrShutdown();
+                    return false;
             }
 
             return false;
@@ -451,6 +461,33 @@ namespace Y4NGZCompany.Facility.Security
 
             _sirenCooldownUntil = now + cooldown;
             Log($"SECURITY_SIREN_COOLDOWN seconds={cooldown:0.#} (siren responses skip until it ends).");
+        }
+
+        // The meltdown response, in place of the shutdown on its rung and run after the rung's other
+        // kinds. A running meltdown takes nothing more. Otherwise FacilityMeltdown is asked once per
+        // round; when it is not installed, its start throws or no meltdown runs after it, the response
+        // acts as shutdown. A started meltdown disables CCTV security through
+        // CctvSecurityDirector.OnFacilityMeltdownStarted before the call returns.
+        private static void StartMeltdownOrShutdown()
+        {
+            if (FacilityMeltdownCompat.IsMeltdownRunning)
+            {
+                Log("SECURITY_MELTDOWN skipped: a meltdown is already running.");
+                return;
+            }
+
+            if (!_meltdownAsked)
+            {
+                _meltdownAsked = true;
+                if (FacilityMeltdownCompat.TryStartMeltdown(SurveillancePluginInfo.PLUGIN_GUID, out _meltdownFailure))
+                {
+                    Log("SECURITY_MELTDOWN started");
+                    return;
+                }
+            }
+
+            Log($"SECURITY_MELTDOWN fallback=shutdown reason={_meltdownFailure ?? "not-running"}");
+            BeginShutdown();
         }
 
         private static void BeginShutdown()
@@ -522,7 +559,7 @@ namespace Y4NGZCompany.Facility.Security
                     continue;
 
                 CctvModuleConfig.Log?.LogWarning(
-                    $"{LogPrefix}SECURITY_LADDER unknown response '{unknown[i]}' in Trip Responses (tier {tierLetter}) is skipped; valid kinds are drone, mark, siren, shutdown.");
+                    $"{LogPrefix}SECURITY_LADDER unknown response '{unknown[i]}' in Trip Responses (tier {tierLetter}) is skipped; valid kinds are drone, mark, siren, shutdown, meltdown.");
             }
         }
 

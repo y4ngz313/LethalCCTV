@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
@@ -11,7 +12,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         public byte Kind;
         public int PlayerId;
-        public byte FeedCctv;
+        public byte FeedMode;
         public int OperatorId;
         public int ActiveSlot = -1;
 
@@ -19,7 +20,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             writer.WriteValueSafe(message.Kind);
             writer.WriteValueSafe(message.PlayerId);
-            writer.WriteValueSafe(message.FeedCctv);
+            writer.WriteValueSafe(message.FeedMode);
             writer.WriteValueSafe(message.OperatorId);
             writer.WriteValueSafe(message.ActiveSlot);
         }
@@ -29,7 +30,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             var message = new CCTVFeedStateMessage();
             reader.ReadValueSafe(out message.Kind);
             reader.ReadValueSafe(out message.PlayerId);
-            reader.ReadValueSafe(out message.FeedCctv);
+            reader.ReadValueSafe(out message.FeedMode);
             reader.ReadValueSafe(out message.OperatorId);
             reader.ReadValueSafe(out message.ActiveSlot);
             return message;
@@ -37,21 +38,30 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     }
 
     /// <summary>
-    /// Shared monitor feed state (vanilla map vs CCTV) plus the operator
+    /// Shared monitor feed/power state (Vanilla, CCTV, Off) plus the operator
     /// occupancy lock, synced over a CCTV named-message channel with the same
     /// server-rebroadcast pattern as CCTVOperatorAnimSync.
     ///
     /// Rules:
-    /// - The monitor shows the vanilla display until a player enters CCTV;
-    ///   entering switches the shared feed to CCTV.
-    /// - Exiting leaves the CCTV feed up; the red bezel button toggles
-    ///   vanilla&lt;-&gt;CCTV while nobody is operating.
+    /// - The monitor starts on the vanilla display; entering CCTV switches the
+    ///   shared mode to CCTV (waking mapScreen power first if it was Off).
+    /// - Exiting leaves the CCTV feed up; while unoccupied, the red bezel button
+    ///   cycles Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla when landed, and toggles
+    ///   Vanilla &lt;-&gt; Off in orbit.
+    /// - Transitioning to Off exits any active local focus session, releases
+    ///   CCTV monitor bindings first, and powers mapScreen off via SwitchScreenOn(false)
+    ///   on every peer so currentCameraDisabled == true everywhere without CCTV
+    ///   reasserting over offScreenMat.
     /// - Only one operator at a time: entry is claim-based, and both bezel
     ///   buttons are inert while the claim is held or pending.
-    /// - Ship leave / orbit resets the feed to vanilla and clears the claim.
-    ///
-    /// Late-join needs no special handling: players can only join in orbit,
-    /// where the state is always the default (vanilla feed, no operator).
+    /// - External SwitchScreenOn calls (radar target switch, terminal switch,
+    ///   orbit transition, power surge) reconcile local/server mode cleanly.
+    /// - Late joiners receive a targeted 3-attempt live-state replay from the
+    ///   host and also pull state once localPlayerController is bound (after
+    ///   StartOfRound.Start) and when CCTV ownership syncs, so an Off (or
+    ///   mid-round CCTV) monitor stays synchronized even on slow joins.
+    /// - Ship leave / orbit / disconnect resets the mode to Vanilla and clears
+    ///   the claim.
     /// </summary>
     internal static class CCTVMonitorFeedSync
     {
@@ -62,23 +72,53 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const byte KindRequestToggle = 3;
         private const byte KindState = 4;
         private const byte KindRequestActiveSlot = 5;
+        private const byte KindRequestState = 6;
 
         // If the state broadcast for our claim never arrives (host without the
         // channel, packet loss), fail open into the pre-lock behaviour instead
         // of leaving the button dead.
         private const float ClaimTimeoutSeconds = 1.5f;
 
+        // Late-join targeted replay schedule: covers slow client scene loads and
+        // StartOfRound.Start's SwitchMapMonitorPurpose(true) on the joiner.
+        private const int LateJoinReplayAttempts = 3;
+        private const float FirstLateJoinReplayDelaySeconds = 0.75f;
+        private const float LateJoinReplayIntervalSeconds = 1.5f;
+
+        private struct PendingLateJoinReplay
+        {
+            internal readonly ulong ClientId;
+            internal float NextAttemptAt;
+            internal int AttemptsRemaining;
+
+            internal PendingLateJoinReplay(ulong clientId)
+            {
+                ClientId = clientId;
+                NextAttemptAt = Time.realtimeSinceStartup + FirstLateJoinReplayDelaySeconds;
+                AttemptsRemaining = LateJoinReplayAttempts;
+            }
+        }
+
         private static CctvMessageChannel<CCTVFeedStateMessage> _message;
         private static bool _initialized;
 
         // Client-visible applied state.
-        private static bool _feedCctv;
+        private static CctvMonitorMode _monitorMode = CctvMonitorMode.Vanilla;
         private static int _operatorId = -1;
+        private static bool _applyingMonitorPower;
+        private static bool _suppressReleaseRequest;
 
         // Server-authoritative state; meaningful on the host only.
-        private static bool _serverFeedCctv;
+        private static CctvMonitorMode _serverMonitorMode = CctvMonitorMode.Vanilla;
         private static int _serverOperatorId = -1;
         private static int _serverActiveSlot = -1;
+
+        // Server late-join replay and client readiness/purchase latches.
+        private static NetworkManager _subscribedNetwork;
+        private static readonly List<PendingLateJoinReplay> _pendingLateJoinReplays =
+            new List<PendingLateJoinReplay>(4);
+        private static ManualCameraRenderer _pulledStateForMapScreen;
+        private static bool _lastObservedPurchased;
 
         // Pending local entry claim.
         private static PlayerControllerB _claimPlayer;
@@ -86,7 +126,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Action<string> _claimDenied;
         private static float _claimTimeoutAt;
 
-        internal static bool IsFeedCctv => _feedCctv;
+        internal static CctvMonitorMode MonitorMode => _monitorMode;
+        internal static bool IsFeedCctv => _monitorMode == CctvMonitorMode.Cctv;
+        internal static bool IsMonitorPoweredOff => _monitorMode == CctvMonitorMode.Off;
+        internal static bool IsApplyingMonitorPower => _applyingMonitorPower;
         internal static bool HasOperator => _operatorId >= 0;
         internal static int OperatorId => _operatorId;
         internal static bool IsClaimPending => _claimPlayer != null;
@@ -146,6 +189,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             CCTVStationEvents.ChairEntered -= OnLocalChairEntered;
             CCTVStationEvents.ChairExited -= OnLocalChairExited;
+            DetachServerCallbacks();
             _message?.Shutdown();
             _message = null;
             ResetLocal("shutdown");
@@ -153,6 +197,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void Tick()
         {
+            NetworkManager network = NetworkManager.Singleton;
+            SyncLateJoinReplays(network);
+            SyncClientStateAndPurchase(network);
+
             if (_claimPlayer == null) return;
             if (Time.unscaledTime < _claimTimeoutAt) return;
 
@@ -160,7 +208,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayerControllerB player = _claimPlayer;
             Action confirmed = _claimConfirmed;
             ClearPendingClaim();
-            ApplyState(feedCctv: true, operatorId: GetPlayerId(player), "claim-timeout-failopen");
+            ApplyState(CctvMonitorMode.Cctv, operatorId: GetPlayerId(player), "claim-timeout-failopen");
             confirmed?.Invoke();
         }
 
@@ -195,17 +243,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// True when the red bezel button may toggle the feed. Inert while
-        /// unpurchased, while an operator holds the claim, and in orbit (the
-        /// cameras despawn with the level, so there is nothing to toggle to).
+        /// True when the red bezel button may cycle the monitor mode (Vanilla -&gt; CCTV -&gt; Off
+        /// when landed, Vanilla &lt;-&gt; Off in orbit). Inert while unpurchased or while an
+        /// operator holds or is claiming the station.
         /// </summary>
-        internal static bool IsFeedToggleAvailable()
+        internal static bool IsMonitorCycleAvailable()
         {
             return CCTVTerminalUnlockable.IsPurchased() &&
                    !HasOperator &&
                    !IsClaimPending &&
                    !MonitorFocus.IsFocused &&
-                   IsShipLandedForCctv();
+                   !MonitorFocus.IsEntryPoseSettleActive;
         }
 
         internal static bool IsShipLandedForCctv()
@@ -240,7 +288,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_message == null)
             {
                 // No network channel: single source of truth is local.
-                ApplyState(feedCctv: true, operatorId: playerId, "offline-claim");
+                ApplyState(CctvMonitorMode.Cctv, operatorId: playerId, "offline-claim");
                 onConfirmed?.Invoke();
                 return;
             }
@@ -287,16 +335,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        /// <summary>Red bezel button: toggle vanilla&lt;-&gt;CCTV while unoccupied.</summary>
-        internal static void RequestFeedToggle(PlayerControllerB player)
+        /// <summary>
+        /// Red bezel button: cycle Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla when landed,
+        /// or Vanilla &lt;-&gt; Off in orbit, while unoccupied.
+        /// </summary>
+        internal static void RequestMonitorCycle(PlayerControllerB player)
         {
-            if (!IsFeedToggleAvailable())
+            if (!IsMonitorCycleAvailable())
                 return;
 
             int playerId = GetPlayerId(player);
             if (_message == null)
             {
-                ApplyState(!_feedCctv, _operatorId, "offline-toggle");
+                CctvMonitorMode next = CctvBezelButtonPolicy.NextMonitorMode(_monitorMode, IsShipLandedForCctv());
+                ApplyState(next, _operatorId, "offline-cycle");
                 return;
             }
 
@@ -310,12 +362,126 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         internal static void ResetForOrbit(string reason)
         {
+            bool isDisconnect = string.Equals(reason, "disconnect", StringComparison.Ordinal);
             CctvDeviceCommands.Reset();
-            _serverFeedCctv = false;
+            _serverMonitorMode = CctvMonitorMode.Vanilla;
             _serverOperatorId = -1;
             _serverActiveSlot = -1;
             ClearPendingClaim();
-            ApplyState(feedCctv: false, operatorId: -1, reason, activeSlot: -1);
+            if (isDisconnect)
+            {
+                DetachServerCallbacks();
+                _pulledStateForMapScreen = null;
+            }
+
+            bool allowPowerOn = !isDisconnect && CCTVShipSystemsBridge.IsShipPowerOnline();
+            ApplyState(CctvMonitorMode.Vanilla, operatorId: -1, reason, activeSlot: -1, allowPowerOn: allowPowerOn);
+        }
+
+        /// <summary>
+        /// Called before an external <c>ManualCameraRenderer.SwitchScreenOn(false)</c>
+        /// (such as a lightning power surge) runs while CCTV owns the map screen:
+        /// exits any active local focus session and releases CCTV screen bindings
+        /// before vanilla or GeneralImprovements writes offScreenMat.
+        /// </summary>
+        internal static void PrepareForExternalPowerOff()
+        {
+            bool previousApplying = _applyingMonitorPower;
+            _applyingMonitorPower = true;
+            try
+            {
+                bool changed = _monitorMode != CctvMonitorMode.Off || _operatorId >= 0;
+                _monitorMode = CctvMonitorMode.Off;
+                _operatorId = -1;
+                _lastSentActiveSlot = -1;
+                if (CctvNetworkRole.IsServer())
+                {
+                    _serverMonitorMode = CctvMonitorMode.Off;
+                    _serverOperatorId = -1;
+                }
+
+                ClearPendingClaim();
+                ForceExitLocalFocusSuppressed("external-power-off");
+
+                CCTVVanillaMonitorDisplay.SetCctvModeActive(false, announce: false);
+                if (changed)
+                {
+                    CCTVVanillaMonitorButtons.InvalidateButtonState();
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        "[LethalCCTV] Released CCTV monitor ownership before external SwitchScreenOn(false).");
+                }
+            }
+            finally
+            {
+                _applyingMonitorPower = previousApplying;
+            }
+        }
+
+        /// <summary>
+        /// Reconciles shared monitor mode after an external <c>ManualCameraRenderer.SwitchScreenOn</c>
+        /// call (radar target switch, terminal switch, orbit info transition, power surge,
+        /// or ship battery blackout/restore) so CCTV never fights vanilla power changes.
+        /// </summary>
+        internal static void NotifyExternalMapScreenPowerChanged(bool on)
+        {
+            if (_applyingMonitorPower)
+                return;
+
+            CctvMonitorMode reconciled = CctvBezelButtonPolicy.ReconcileExternalPower(_monitorMode, on);
+            if (CctvNetworkRole.IsServer())
+            {
+                CctvMonitorMode serverReconciled = CctvBezelButtonPolicy.ReconcileExternalPower(_serverMonitorMode, on);
+                if (serverReconciled != _serverMonitorMode)
+                {
+                    _serverMonitorMode = serverReconciled;
+                    if (_serverMonitorMode == CctvMonitorMode.Off)
+                        _serverOperatorId = -1;
+                }
+            }
+
+            if (reconciled == _monitorMode)
+                return;
+
+            _monitorMode = reconciled;
+            if (_monitorMode == CctvMonitorMode.Off)
+            {
+                _operatorId = -1;
+                _lastSentActiveSlot = -1;
+                ClearPendingClaim();
+                ForceExitLocalFocusSuppressed("external-power-off");
+                bool previousApplying = _applyingMonitorPower;
+                _applyingMonitorPower = true;
+                try
+                {
+                    CCTVVanillaMonitorDisplay.SetCctvModeActive(false, announce: false);
+                }
+                finally
+                {
+                    _applyingMonitorPower = previousApplying;
+                }
+            }
+
+            CCTVVanillaMonitorButtons.InvalidateButtonState();
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV] Reconciled monitor feed mode after external SwitchScreenOn({on}): mode={FormatMode(_monitorMode)}.");
+        }
+
+        /// <summary>
+        /// Ensures the vanilla/GI map screen is powered on before CCTV binds its slots
+        /// on the deferred press-contact flip path.
+        /// </summary>
+        internal static void EnsureMapScreenPoweredOnForCctv()
+        {
+            bool previousApplying = _applyingMonitorPower;
+            _applyingMonitorPower = true;
+            try
+            {
+                SetMapScreenPowerIfNeeded(on: true);
+            }
+            finally
+            {
+                _applyingMonitorPower = previousApplying;
+            }
         }
 
         private static void OnLocalChairEntered(PlayerControllerB player)
@@ -328,7 +494,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (_message == null)
             {
-                ApplyState(feedCctv: true, operatorId: playerId, "late-claim-offline");
+                ApplyState(CctvMonitorMode.Cctv, operatorId: playerId, "late-claim-offline");
                 return;
             }
             SendRequest(new CCTVFeedStateMessage { Kind = KindRequestClaim, PlayerId = playerId });
@@ -341,12 +507,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void ReleaseLocalEntryClaim(PlayerControllerB player, string reason)
         {
+            if (_suppressReleaseRequest)
+            {
+                ClearPendingClaim();
+                return;
+            }
+
             int playerId = GetPlayerId(player);
             if (playerId < 0 && IsLocalOperator)
                 playerId = _operatorId;
 
+            bool hadPendingClaim = _claimPlayer != null;
             ClearPendingClaim();
-            if (playerId < 0)
+            if (playerId < 0 || (_operatorId != playerId && !hadPendingClaim))
                 return;
 
             SurveillanceBootstrap.Log?.LogDebug(
@@ -354,7 +527,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_message == null)
             {
                 if (_operatorId == playerId)
-                    ApplyState(_feedCctv, operatorId: -1, "offline-release-" + (reason ?? "unspecified"));
+                    ApplyState(_monitorMode, operatorId: -1, "offline-release-" + (reason ?? "unspecified"));
                 return;
             }
             SendRequest(new CCTVFeedStateMessage { Kind = KindRequestRelease, PlayerId = playerId });
@@ -373,24 +546,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 switch (message.Kind)
                 {
                     case KindRequestClaim:
-                        PlayerControllerB player = _claimPlayer;
                         Action confirmed = _claimConfirmed;
                         ClearPendingClaim();
-                        ApplyState(feedCctv: true, operatorId: message.PlayerId, "send-failed-claim");
+                        ApplyState(CctvMonitorMode.Cctv, operatorId: message.PlayerId, "send-failed-claim");
                         confirmed?.Invoke();
                         break;
                     case KindRequestRelease:
                         if (_operatorId == message.PlayerId)
-                            ApplyState(_feedCctv, operatorId: -1, "send-failed-release");
+                            ApplyState(_monitorMode, operatorId: -1, "send-failed-release");
                         break;
                     case KindRequestToggle:
-                        ApplyState(!_feedCctv, _operatorId, "send-failed-toggle");
+                        ApplyState(
+                            CctvBezelButtonPolicy.NextMonitorMode(_monitorMode, IsShipLandedForCctv()),
+                            _operatorId,
+                            "send-failed-cycle");
                         break;
                 }
             }
         }
 
-        private static void OnServerReceived(CCTVFeedStateMessage data, ulong _)
+        private static void OnServerReceived(CCTVFeedStateMessage data, ulong sender)
         {
             if (data == null) return;
 
@@ -400,30 +575,35 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (_serverOperatorId < 0 || _serverOperatorId == data.PlayerId)
                     {
                         _serverOperatorId = data.PlayerId;
-                        _serverFeedCctv = true;
+                        _serverMonitorMode = CctvMonitorMode.Cctv;
                         // New operator: forget the previous one's slot until the
                         // fresh operator reports its own via KindRequestActiveSlot.
                         _serverActiveSlot = -1;
                     }
                     break;
                 case KindRequestRelease:
-                    if (_serverOperatorId == data.PlayerId)
-                    {
-                        // Feed AND slot stay as-is. The wall keeps
-                        // showing the camera the last operator left on it, and the
-                        // throttle keeps that one camera rendering at the unmanned
-                        // idle rate instead of freezing on its final frame.
-                        _serverOperatorId = -1;
-                    }
+                    if (_serverOperatorId != data.PlayerId)
+                        return;
+                    // Mode AND slot stay as-is. The wall keeps
+                    // showing the camera the last operator left on it, and the
+                    // throttle keeps that one camera rendering at the unmanned
+                    // idle rate instead of freezing on its final frame.
+                    _serverOperatorId = -1;
                     break;
                 case KindRequestToggle:
-                    if (_serverOperatorId < 0)
-                        _serverFeedCctv = !_serverFeedCctv;
+                    if (_serverOperatorId >= 0 || !CCTVTerminalUnlockable.IsPurchased())
+                        return;
+                    _serverMonitorMode = CctvBezelButtonPolicy.NextMonitorMode(
+                        _serverMonitorMode, IsShipLandedForCctv());
                     break;
                 case KindRequestActiveSlot:
-                    if (_serverOperatorId == data.PlayerId)
-                        _serverActiveSlot = data.ActiveSlot;
+                    if (_serverOperatorId != data.PlayerId || _serverActiveSlot == data.ActiveSlot)
+                        return;
+                    _serverActiveSlot = data.ActiveSlot;
                     break;
+                case KindRequestState:
+                    SendStateToClient(sender);
+                    return;
                 default:
                     return;
             }
@@ -431,18 +611,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BroadcastState();
         }
 
+        private static CCTVFeedStateMessage BuildServerStateMessage()
+        {
+            return new CCTVFeedStateMessage
+            {
+                Kind = KindState,
+                PlayerId = -1,
+                FeedMode = (byte)_serverMonitorMode,
+                OperatorId = _serverOperatorId,
+                ActiveSlot = _serverActiveSlot,
+            };
+        }
+
         private static void BroadcastState()
         {
             try
             {
-                _message?.SendClients(new CCTVFeedStateMessage
-                {
-                    Kind = KindState,
-                    PlayerId = -1,
-                    FeedCctv = _serverFeedCctv ? (byte)1 : (byte)0,
-                    OperatorId = _serverOperatorId,
-                    ActiveSlot = _serverActiveSlot,
-                });
+                _message?.SendClients(BuildServerStateMessage());
             }
             catch (Exception ex)
             {
@@ -453,14 +638,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnClientReceived(CCTVFeedStateMessage data)
         {
             if (data == null || data.Kind != KindState) return;
-            ApplyState(data.FeedCctv != 0, data.OperatorId, "network-state", activeSlot: data.ActiveSlot);
+            ApplyState(
+                CctvBezelButtonPolicy.DecodeWireMode(data.FeedMode),
+                data.OperatorId,
+                "network-state",
+                activeSlot: data.ActiveSlot);
         }
 
-        private static void ApplyState(bool feedCctv, int operatorId, string reason, int? activeSlot = null)
+        private static void ApplyState(
+            CctvMonitorMode mode,
+            int operatorId,
+            string reason,
+            int? activeSlot = null,
+            bool allowPowerOn = true)
         {
-            bool feedChanged = _feedCctv != feedCctv;
+            bool modeChanged = _monitorMode != mode;
             bool operatorChanged = _operatorId != operatorId;
-            _feedCctv = feedCctv;
+            _monitorMode = mode;
             _operatorId = operatorId;
 
             if (activeSlot.HasValue)
@@ -474,31 +668,292 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (operatorId < 0)
                 _lastSentActiveSlot = -1;
 
-            if (feedChanged || operatorChanged)
+            if (modeChanged || operatorChanged)
             {
+                CCTVVanillaMonitorButtons.InvalidateButtonState();
                 SurveillanceBootstrap.Log?.LogInfo(
-                    $"[LethalCCTV] Monitor feed state applied ({reason}): feed={(feedCctv ? "cctv" : "vanilla")} operator={(operatorId < 0 ? "none" : "#" + operatorId)}.");
+                    $"[LethalCCTV] Monitor feed state applied ({reason}): mode={FormatMode(mode)} operator={(operatorId < 0 ? "none" : "#" + operatorId)}.");
             }
 
-            ApplyFeedToDisplay();
+            if (mode == CctvMonitorMode.Off)
+            {
+                ClearPendingClaim();
+                ForceExitLocalFocusSuppressed("monitor-power-off");
+            }
+
+            ApplyFeedToDisplayInternal(allowPowerOn);
             ResolvePendingClaim();
         }
 
+        private static void ForceExitLocalFocusSuppressed(string reason)
+        {
+            if (!MonitorFocus.IsFocused && !MonitorFocus.IsEntryPoseSettleActive)
+                return;
+
+            bool previousSuppress = _suppressReleaseRequest;
+            _suppressReleaseRequest = true;
+            try
+            {
+                MonitorFocus.ForceExit(reason);
+            }
+            finally
+            {
+                _suppressReleaseRequest = previousSuppress;
+            }
+        }
+
         /// <summary>
-        /// Push the current feed state into the display hijack. Also the reapply
-        /// hook for round lifecycle events (cameras ready, monitor respawn).
+        /// Push the current feed/power state into the display hijack and vanilla map screen.
+        /// Also the reapply hook for round lifecycle events (cameras ready, monitor respawn).
         /// </summary>
         internal static void ApplyFeedToDisplay()
         {
-            bool wantCctv = _feedCctv && CCTVTerminalUnlockable.IsPurchased();
+            ApplyFeedToDisplayInternal(allowPowerOn: CCTVShipSystemsBridge.IsShipPowerOnline());
+        }
+
+        private static void ApplyFeedToDisplayInternal(bool allowPowerOn)
+        {
+            bool purchased = CCTVTerminalUnlockable.IsPurchased();
+            bool wantCctv = _monitorMode == CctvMonitorMode.Cctv && purchased;
+            bool wantOff = _monitorMode == CctvMonitorMode.Off;
+
             // While the local enter animation is mid-press, the claim broadcast
             // must not flip the display early — MonitorFocus completes the flip
             // at press contact (and flushes it on any early exit).
             if (wantCctv && MonitorFocus.IsStationFeedFlipPending)
                 return;
-            CCTVVanillaMonitorDisplay.SetCctvModeActive(wantCctv, announce: false);
-            if (wantCctv)
-                CCTVVanillaMonitorDisplay.PrimeMonitorOwnershipNow(renderNow: false);
+
+            bool previousApplying = _applyingMonitorPower;
+            _applyingMonitorPower = true;
+            try
+            {
+                if (wantCctv)
+                {
+                    // Wake an Off mapScreen BEFORE binding CCTV so ScreenBinding captures
+                    // onScreenMat, GI restores wall power, and currentCameraDisabled is false.
+                    if (allowPowerOn)
+                        SetMapScreenPowerIfNeeded(on: true);
+                    CCTVVanillaMonitorDisplay.SetCctvModeActive(true, announce: false);
+                    CCTVVanillaMonitorDisplay.PrimeMonitorOwnershipNow(renderNow: false);
+                }
+                else
+                {
+                    // Release CCTV bindings and disable reassertion FIRST so vanilla and GI
+                    // SwitchScreenOn(false) never see CCTV's runtime material or get overwritten.
+                    CCTVVanillaMonitorDisplay.SetCctvModeActive(false, announce: false);
+                    if (wantOff)
+                        SetMapScreenPowerIfNeeded(on: false);
+                    else if (purchased && allowPowerOn)
+                        SetMapScreenPowerIfNeeded(on: true);
+                }
+            }
+            finally
+            {
+                _applyingMonitorPower = previousApplying;
+            }
+        }
+
+        private static void SetMapScreenPowerIfNeeded(bool on)
+        {
+            StartOfRound sor = StartOfRound.Instance;
+            ManualCameraRenderer mapScreen = sor != null ? sor.mapScreen : null;
+            if (mapScreen == null)
+                return;
+
+            bool currentlyOn = !mapScreen.currentCameraDisabled;
+            if (currentlyOn == on)
+                return;
+
+            mapScreen.SwitchScreenOn(on);
+        }
+
+        private static void SyncClientStateAndPurchase(NetworkManager network)
+        {
+            bool purchased = CCTVTerminalUnlockable.IsPurchased();
+            bool purchaseBecameTrue = purchased && !_lastObservedPurchased;
+            _lastObservedPurchased = purchased;
+
+            bool isRemoteClient = network != null && network.IsListening && !network.IsServer && network.IsConnectedClient;
+            if (!isRemoteClient)
+            {
+                _pulledStateForMapScreen = null;
+                if (purchaseBecameTrue)
+                    ApplyFeedToDisplayInternal(allowPowerOn: CCTVShipSystemsBridge.IsShipPowerOnline());
+                return;
+            }
+
+            StartOfRound sor = StartOfRound.Instance;
+            ManualCameraRenderer mapScreen = sor != null ? sor.mapScreen : null;
+            PlayerControllerB localPlayer = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            // Wait until localPlayerController is bound (strictly after StartOfRound.Start's
+            // SwitchMapMonitorPurpose(true)) so the pull cannot be overwritten by scene init.
+            // Latch only once the send succeeds so a transient registration window retries.
+            if (mapScreen != null && localPlayer != null &&
+                (!ReferenceEquals(mapScreen, _pulledStateForMapScreen) || purchaseBecameTrue))
+            {
+                if (TryPullStateFromServer())
+                    _pulledStateForMapScreen = mapScreen;
+            }
+
+            if (purchaseBecameTrue)
+                ApplyFeedToDisplayInternal(allowPowerOn: CCTVShipSystemsBridge.IsShipPowerOnline());
+        }
+
+        private static bool TryPullStateFromServer()
+        {
+            if (_message == null)
+                return false;
+
+            try
+            {
+                _message.SendServer(new CCTVFeedStateMessage { Kind = KindRequestState, PlayerId = -1 });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Monitor state pull skipped: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void SendStateToClient(ulong clientId)
+        {
+            if (_message == null)
+                return;
+
+            try
+            {
+                _message.SendClient(clientId, BuildServerStateMessage());
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug(
+                    $"[LethalCCTV] Targeted monitor state send to client {clientId} failed: {ex.Message}");
+            }
+        }
+
+        private static void SyncLateJoinReplays(NetworkManager network)
+        {
+            bool wantAttached = network != null && network.IsListening && network.IsServer;
+            if (!wantAttached)
+            {
+                DetachServerCallbacks();
+                return;
+            }
+
+            if (!ReferenceEquals(_subscribedNetwork, network))
+            {
+                DetachServerCallbacks();
+                network.OnClientConnectedCallback += OnClientConnected;
+                network.OnClientDisconnectCallback += OnClientDisconnected;
+                _subscribedNetwork = network;
+            }
+
+            if (_pendingLateJoinReplays.Count == 0 || _message == null)
+                return;
+
+            float now = Time.realtimeSinceStartup;
+            for (int i = _pendingLateJoinReplays.Count - 1; i >= 0; i--)
+            {
+                PendingLateJoinReplay pending = _pendingLateJoinReplays[i];
+                if (!network.ConnectedClients.ContainsKey(pending.ClientId))
+                {
+                    _pendingLateJoinReplays.RemoveAt(i);
+                    continue;
+                }
+
+                if (now < pending.NextAttemptAt)
+                    continue;
+
+                SendStateToClient(pending.ClientId);
+
+                pending.AttemptsRemaining--;
+                if (pending.AttemptsRemaining <= 0)
+                {
+                    _pendingLateJoinReplays.RemoveAt(i);
+                    continue;
+                }
+
+                pending.NextAttemptAt = now + LateJoinReplayIntervalSeconds;
+                _pendingLateJoinReplays[i] = pending;
+            }
+        }
+
+        private static void DetachServerCallbacks()
+        {
+            NetworkManager previous = _subscribedNetwork;
+            _subscribedNetwork = null;
+            _pendingLateJoinReplays.Clear();
+
+            if (ReferenceEquals(previous, null) || previous == null)
+                return;
+
+            try
+            {
+                previous.OnClientConnectedCallback -= OnClientConnected;
+                previous.OnClientDisconnectCallback -= OnClientDisconnected;
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug(
+                    $"[LethalCCTV] Monitor feed sync callback detach skipped: {ex.Message}");
+            }
+        }
+
+        private static void OnClientConnected(ulong clientId)
+        {
+            if (clientId == NetworkManager.ServerClientId)
+                return;
+
+            for (int i = 0; i < _pendingLateJoinReplays.Count; i++)
+            {
+                if (_pendingLateJoinReplays[i].ClientId != clientId)
+                    continue;
+
+                _pendingLateJoinReplays[i] = new PendingLateJoinReplay(clientId);
+                return;
+            }
+
+            _pendingLateJoinReplays.Add(new PendingLateJoinReplay(clientId));
+        }
+
+        private static void OnClientDisconnected(ulong clientId)
+        {
+            for (int i = _pendingLateJoinReplays.Count - 1; i >= 0; i--)
+            {
+                if (_pendingLateJoinReplays[i].ClientId == clientId)
+                    _pendingLateJoinReplays.RemoveAt(i);
+            }
+
+            NetworkManager subscribed = _subscribedNetwork;
+            if (!ReferenceEquals(subscribed, null) && subscribed != null && clientId == subscribed.LocalClientId)
+            {
+                DetachServerCallbacks();
+                return;
+            }
+
+            if (_serverOperatorId < 0)
+                return;
+
+            StartOfRound sor = StartOfRound.Instance;
+            PlayerControllerB[] players = sor != null ? sor.allPlayerScripts : null;
+            if (players == null)
+                return;
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB candidate = players[i];
+                if (candidate != null &&
+                    candidate.actualClientId == clientId &&
+                    (int)candidate.playerClientId == _serverOperatorId)
+                {
+                    _serverOperatorId = -1;
+                    BroadcastState();
+                    break;
+                }
+            }
         }
 
         private static void ResolvePendingClaim()
@@ -532,15 +987,29 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ResetLocal(string reason)
         {
-            _serverFeedCctv = false;
+            _serverMonitorMode = CctvMonitorMode.Vanilla;
             _serverOperatorId = -1;
             _serverActiveSlot = -1;
             ClearPendingClaim();
-            _feedCctv = false;
+            _monitorMode = CctvMonitorMode.Vanilla;
             _operatorId = -1;
             _remoteActiveSlot = -1;
             _lastSentActiveSlot = -1;
+            _applyingMonitorPower = false;
+            _suppressReleaseRequest = false;
+            _pulledStateForMapScreen = null;
+            _lastObservedPurchased = false;
             SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Monitor feed state reset locally ({reason}).");
+        }
+
+        private static string FormatMode(CctvMonitorMode mode)
+        {
+            switch (mode)
+            {
+                case CctvMonitorMode.Cctv: return "cctv";
+                case CctvMonitorMode.Off: return "off";
+                default: return "vanilla";
+            }
         }
 
         private static int GetPlayerId(PlayerControllerB player)

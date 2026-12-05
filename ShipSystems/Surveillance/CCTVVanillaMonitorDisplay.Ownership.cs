@@ -494,6 +494,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _generalImprovementsWallSeen = false;
             _giWallProbeFrame = -1;
             _giWallProbeResult = false;
+            ResetGiTargetsMapCache();
             GeneralImprovementsMonitorCompat.ResetDiagnostics();
         }
 

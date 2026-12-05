@@ -197,16 +197,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// they live on the radar layer no gameplay camera renders, so forcing
         /// them on has no player-facing cost.
         /// </summary>
+        private static readonly List<GameObject> _radarLayerScratch = new List<GameObject>(128);
+
         private static void EnsureRadarSpritesUncullable()
         {
+            // Once settled for this interior, stop rescanning until ClearCameras() resets for the next round.
+            if (_cullingOverridesSettled) return;
             if (Time.unscaledTime < _nextCullingOverrideAt) return;
             _nextCullingOverrideAt = Time.unscaledTime + 5f;
             if (!InteriorHasRadarSprites()) return;
-            // Once a pass finds nothing to register or re-enable, everything is
-            // pinned; back off to a slow safety-net cadence (ClearCameras resets
-            // the cadence for the next interior).
-            if (_cullingOverridesSettled)
-                _nextCullingOverrideAt = Time.unscaledTime + 30f;
 
             GameObject root = GameObject.Find("Systems/LevelGeneration/LevelGenerationRoot");
             if (root == null) return;
@@ -214,8 +213,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             AdjacentRoomCullingModified[] cullers = UnityEngine.Object.FindObjectsOfType<AdjacentRoomCullingModified>(includeInactive: true);
             if (cullers == null || cullers.Length == 0) return;
 
-            List<GameObject> layerObjects = new List<GameObject>(128);
-            CollectChildrenOnLayer(root.transform, MAP_RADAR_LAYER, layerObjects);
+            _radarLayerScratch.Clear();
+            CollectChildrenOnLayer(root.transform, MAP_RADAR_LAYER, _radarLayerScratch);
+            List<GameObject> layerObjects = _radarLayerScratch;
             if (layerObjects.Count == 0) return;
 
             int registered = 0;

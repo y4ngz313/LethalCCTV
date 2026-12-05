@@ -54,7 +54,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             armsVisible = false;
             enteredCrouching = false;
-            if (player == null || _focusHiddenLocalRenderers.Count == 0)
+            if (player == null)
+                return false;
+            if (UseVanillaStationCamera && _focusedPlayer == player && (IsFocused || _focusViewExitPending))
+            {
+                armsVisible = true;
+                enteredCrouching = _stationPlayerPoseSavedWasCrouching;
+                return true;
+            }
+            if (_focusHiddenLocalRenderers.Count == 0)
                 return false;
             if (FindRendererState(_focusHiddenLocalRenderers, player.thisPlayerModel) == null)
                 return false;
@@ -66,6 +74,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void SuppressLocalPlayerObstructors(PlayerControllerB player, string reason)
         {
+            if (UseVanillaStationCamera)
+            {
+                // Vanilla station animations keep localVisor and vanilla FP arms completely untouched,
+                // while still suppressing non-arm head/body cosmetics attached under playerBodyAnimator
+                // (e.g. MoreCompany hats/goggles) so turning CameraContainer during Radar Glance never
+                // clips into a player-worn cosmetic on a camera-visible layer.
+                SuppressVanillaStationHeadCosmetics(player, reason);
+                LethalPhonesCompat.SuppressLocalPhone(player, reason);
+                return;
+            }
             if (string.Equals(reason, "focus-view-begin", StringComparison.Ordinal) &&
                 HasActiveLocalPlayerObstructors())
             {
@@ -144,8 +162,49 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             LogLocalObstructorCallOnce("suppress", reason);
         }
 
+        private static void SuppressVanillaStationHeadCosmetics(PlayerControllerB player, string reason)
+        {
+            if (player == null || player.playerBodyAnimator == null)
+                return;
+
+            if (HasActiveLocalPlayerObstructors())
+            {
+                ReassertLocalPlayerObstructors();
+                return;
+            }
+
+            // Keep the vanilla player body (thisPlayerModel / LOD1 / LOD2 and any layer-23
+            // renderers already excluded from gameplayCamera.cullingMask) completely intact so
+            // third-person, director, and spectator views still render the full seated body.
+            // Only suppress non-arm head cosmetics on camera-visible layers (e.g. MoreCompany
+            // hats/goggles) so turning CameraContainer during Radar Glance cannot clip into them.
+            int cameraMask = player.gameplayCamera != null ? player.gameplayCamera.cullingMask : 0;
+            Renderer[] renderers = player.playerBodyAnimator.GetComponentsInChildren<Renderer>(includeInactive: true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null || IsRealLocalFirstPersonArmRenderer(player, r))
+                    continue;
+                if (r == player.thisPlayerModel ||
+                    r == player.thisPlayerModelLOD1 ||
+                    r == player.thisPlayerModelLOD2)
+                    continue;
+                if (cameraMask != 0 && (cameraMask & (1 << r.gameObject.layer)) == 0)
+                    continue;
+                AddLocalObstructorRenderer(player, r);
+            }
+
+            LogLocalObstructorCallOnce("suppress-cosmetics", reason);
+        }
+
         private static void ArmLocalFirstPersonArmsPresentation(PlayerControllerB player)
         {
+            // Pass B PlayableOverlay clips animate ScavengerModelArmsOnly directly; registering it
+            // in _focusForcedLocalRenderers pins ScavengerModelArmsOnly.localPosition to (0,0,0)
+            // every frame via ReassertLocalPlayerObstructors -> ApplyFirstPersonArmsOffset and
+            // forces thisPlayerModelArms visible even in third-person/director cameras.
+            if (UseVanillaStationCamera)
+                return;
             if (!ShouldShowRealLocalFirstPersonArms(player, out _))
                 return;
 
@@ -171,7 +230,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             SuppressLocalPlayerObstructors(_focusedPlayer, "visibility-refresh");
-            ArmLocalFirstPersonArmsPresentation(_focusedPlayer);
+            if (!UseVanillaStationCamera)
+                ArmLocalFirstPersonArmsPresentation(_focusedPlayer);
         }
 
         private static bool ShouldShowRealLocalFirstPersonArms(PlayerControllerB player, out string details)
@@ -407,6 +467,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _focusHiddenLocalRenderers.Add(CaptureRendererState(renderer));
 
             renderer.enabled = false;
+            renderer.forceRenderingOff = true;
         }
 
         private static bool IsLocalVisorRenderer(PlayerControllerB player, Renderer renderer)
@@ -655,6 +716,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 LocalRendererState state = _focusHiddenLocalRenderers[i];
                 if (state?.Renderer == null) continue;
                 if (state.Renderer.enabled) state.Renderer.enabled = false;
+                if (!state.Renderer.forceRenderingOff) state.Renderer.forceRenderingOff = true;
             }
 
             for (int i = 0; i < _focusForcedLocalRenderers.Count; i++)

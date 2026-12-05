@@ -29,26 +29,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float OVERLAY_CONTEXT_DURATION = 8f;
         private const float ZOOM_MIN_FOV = 22f;
         private const float RADAR_INSET_REFRESH_INTERVAL = 0.20f;
-        // Terminal-like seat transition: long enough to read as a deliberate camera
-        // move, short enough not to feel sluggish.
-        private const float STATION_FOCUS_EXIT_SECONDS = 0.60f;
+        // Pass B: Matches CCTV_Station_Exit (0.42s crisp vanilla pull-back) with zero pre-delay.
+        private const float STATION_FOCUS_EXIT_SECONDS = 0.42f;
         private const float STATION_POSE_SETTLE_RATE = 20f;
         private const float STATION_POSE_SETTLE_TIMEOUT_SECONDS = 1.5f;
         private const float STATION_POSE_SETTLE_POSITION_TOLERANCE_M = 0.01f;
         private const float STATION_POSE_SETTLE_YAW_TOLERANCE_DEG = 0.5f;
         private const float STATION_POSE_SETTLE_CAMERA_TOLERANCE_DEG = 0.5f;
         private const float API_ROOT_WORLD_TELEMETRY_INTERVAL_SECONDS = 1f;
-        // One eased camera move, synchronized with the procedural entry contact.
         private const float STATION_FOCUS_ENTER_BUTTON_PRESS_DELAY = 0f;
         private const float STATION_FOCUS_ENTER_TOTAL_SECONDS = CctvIntroTiming.Duration;
-        // Fallback only: OperatorAnimSession fires the flip at actual finger contact
-        // (ApplyEntryButtonContact, TickInteractionsApiSession via
-        // CompleteStationFeedFlipAtPressContact). This timer catches configs where
-        // neither runs.
         private const float STATION_FOCUS_ENTER_FEED_FLIP_DELAY = CctvIntroTiming.PressContact;
-        private const float STATION_FOCUS_EXIT_HAND_RELEASE_DELAY = 0.15f;
-        // Keep a short input margin after the shared enter/camera path.
-        private const float STATION_CAMERA_CONTROL_ENABLE_DELAY = CctvIntroTiming.Duration + 0.10f;
+        private const float STATION_FOCUS_EXIT_HAND_RELEASE_DELAY = 0f;
+        private const float STATION_CAMERA_CONTROL_ENABLE_DELAY = CctvIntroTiming.GripArrival;
         private const int INTRO_CAMERA_FOCUS_RENDER_TELEMETRY_BUDGET = 16;
         // The vanilla operator station uses a locked monitor focus. Holding SPACE
         // eases the seated camera toward the right radar screen with a small
@@ -491,5 +484,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static float _stationFocusAnchorForcedUntil;
         private static bool _radarLookEventState;
         private static bool _chairEventActive;
+        private static int _focusEnteredFrame = -1;
+        private static float _focusEnteredAt;
     }
 }

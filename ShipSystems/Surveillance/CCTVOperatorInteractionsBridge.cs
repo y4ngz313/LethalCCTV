@@ -137,6 +137,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     request,
                     "InteractionId",
                     useDedicatedLocalViewmodel ? ViewmodelInteractionId : WorldInteractionId);
+                Y4NGZCore.Interop.InteractionsBridge.ApplyPriorityConflictPolicy(
+                    request, "StationOrMovement");
 
                 object[] args = { request, null, null };
                 CctvChairEventTimer.Stop("Bridge.TryStart.request-fill", startStepT);

@@ -314,7 +314,28 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
+        private static readonly Dictionary<int, Material> RuntimeAlarmMaterials = new Dictionary<int, Material>();
+        private static Material _runtimeAlarmFallbackMaterial;
+
         private static Material CreateRuntimeAlarmMaterial(Material source)
+        {
+            if (source != null)
+            {
+                int key = source.GetInstanceID();
+                if (RuntimeAlarmMaterials.TryGetValue(key, out Material cached) && cached != null)
+                    return cached;
+                Material built = BuildRuntimeAlarmMaterial(source);
+                RuntimeAlarmMaterials[key] = built;
+                return built;
+            }
+
+            if (_runtimeAlarmFallbackMaterial != null)
+                return _runtimeAlarmFallbackMaterial;
+            _runtimeAlarmFallbackMaterial = BuildRuntimeAlarmMaterial(null);
+            return _runtimeAlarmFallbackMaterial;
+        }
+
+        private static Material BuildRuntimeAlarmMaterial(Material source)
         {
             Color color = ReadMaterialColor(source, new Color(0.55f, 0.04f, 0.03f, 1f));
             Shader shader = FindFirstSupportedShader("HDRP/Lit", "Standard", "Unlit/Texture", "Sprites/Default");
@@ -470,7 +491,12 @@ namespace Y4NGZCompany.Facility.Security
             }
             else if (_redLight != null)
             {
-                _redLight.intensity = pulse * CctvSecurityConfig.Current.AlarmLightIntensity * AlarmRoomLightIntensityMultiplier;
+                float targetRed = pulse * CctvSecurityConfig.Current.AlarmLightIntensity * AlarmRoomLightIntensityMultiplier;
+                if (Mathf.Abs(targetRed - _lastAppliedRedLightIntensity) > 0.01f)
+                {
+                    _lastAppliedRedLightIntensity = targetRed;
+                    _redLight.intensity = targetRed;
+                }
             }
 
             bool alreadyAppliedIdleEmission = !active && _lastAppliedPulse == 0f;
@@ -679,8 +705,14 @@ namespace Y4NGZCompany.Facility.Security
             return true;
         }
 
+        private float _lastAppliedNativeLightIntensity = float.NaN;
+        private float _lastAppliedRedLightIntensity = float.NaN;
+
         private void SetNativeLightIntensity(float value)
         {
+            if (Mathf.Abs(value - _lastAppliedNativeLightIntensity) <= 0.01f)
+                return;
+            _lastAppliedNativeLightIntensity = value;
             if (_nativeLightHD != null)
                 _nativeLightHD.intensity = value;
             else if (_redLight != null)

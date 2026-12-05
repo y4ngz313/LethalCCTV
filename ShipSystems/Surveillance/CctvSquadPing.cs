@@ -105,13 +105,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return true;
         }
 
+        private static readonly RaycastHit[] RayHits = new RaycastHit[32];
+
         internal static bool TryRayHit(Vector3 origin, Vector3 direction, out RaycastHit hit)
         {
-            RaycastHit[] hits = Physics.RaycastAll(origin + direction * 0.08f, direction, 80f,
+            int count = Physics.RaycastNonAlloc(origin + direction * 0.08f, direction, RayHits, 80f,
                 Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide);
-            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
-            foreach (RaycastHit candidate in hits)
+            // In-place insertion sort on the small hit slice: zero array/delegate allocations at 10 Hz.
+            for (int i = 1; i < count; i++)
             {
+                RaycastHit current = RayHits[i];
+                int j = i - 1;
+                while (j >= 0 && RayHits[j].distance > current.distance)
+                {
+                    RayHits[j + 1] = RayHits[j];
+                    j--;
+                }
+                RayHits[j + 1] = current;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit candidate = RayHits[i];
                 Collider collider = candidate.collider;
                 if (collider == null) continue;
                 // Ignore broad room/hazard volumes, but retain actual target hitboxes.

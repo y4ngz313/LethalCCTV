@@ -197,15 +197,26 @@ namespace Y4NGZCompany.Facility.Cameras
             PlacementMasks placementMasks = PlacementMask.Resolve(placementDebugLogging);
             if (!placementMasks.Valid)
             {
-                MarkAuthoredCamerasUnused(authoredCameraPoses, "consumer=cctv-camera reason=invalid-placement-mask");
-                SurveillanceBootstrap.Log.LogWarning(
-                    "[LethalCCTV] SURFACE_PLACEMENT_ABORT reason=invalid-placement-mask — spawned no cameras.");
-                SurveillanceBootstrap.Log.LogInfo(
-                    $"[LethalCCTV] Spawned {_spawnedCameras.Count} cameras (interior picks={orderedPicks.Count}, skipped {orderedPicks.Count}: invalid placement mask) of {totalTiles} total tiles");
-                SurveillanceBootstrap.Log.LogInfo(
-                    $"[LethalCCTV] excluded {mineshaft} mineshaft tunnels, {tiny} tiny tiles, {name} name-matched tiles, {entrance} entrance tiles, {fireExit} fire-exit tiles, {corridor} corridors" +
-                    (other > 0 ? $", {other} other" : string.Empty));
-                return;
+                // Modded interiors whose walls live on Default/Terrain have 0 baseline-mount
+                // colliders; promote the expanded mount mask instead of spawning 0 cameras.
+                PlacementMasks promotedExpanded =
+                    PlacementMask.ResolveExpandedMountFallback(placementMasks, placementDebugLogging);
+                if (promotedExpanded.Valid)
+                {
+                    placementMasks = promotedExpanded;
+                }
+                else
+                {
+                    MarkAuthoredCamerasUnused(authoredCameraPoses, "consumer=cctv-camera reason=invalid-placement-mask");
+                    SurveillanceBootstrap.Log.LogWarning(
+                        "[LethalCCTV] SURFACE_PLACEMENT_ABORT reason=invalid-placement-mask — spawned no cameras.");
+                    SurveillanceBootstrap.Log.LogInfo(
+                        $"[LethalCCTV] Spawned {_spawnedCameras.Count} cameras (interior picks={orderedPicks.Count}, skipped {orderedPicks.Count}: invalid placement mask) of {totalTiles} total tiles");
+                    SurveillanceBootstrap.Log.LogInfo(
+                        $"[LethalCCTV] excluded {mineshaft} mineshaft tunnels, {tiny} tiny tiles, {name} name-matched tiles, {entrance} entrance tiles, {fireExit} fire-exit tiles, {corridor} corridors" +
+                        (other > 0 ? $", {other} other" : string.Empty));
+                    return;
+                }
             }
 
             CameraPlacementSafety.Prepare(allTiles);
@@ -397,48 +408,10 @@ namespace Y4NGZCompany.Facility.Cameras
                 // Promoted picks keep their focus aim; every accepted pose still counts as placed.
                 bool dedupActive = crossInstanceDedup && !promotedPick;
                 string normalizedTileName = AuthoredInteriorPlacementStore.NormalizeTileNameForMatch(tile?.name);
+                // Legacy camera-placement-reviews.json overrides are retired; cameras always run
+                // full procedural surface placement so every dungeon uses the same quality rules.
                 bool dedupAffected = false;
                 bool deferredReviewed = false;
-                if (CameraPlacementReviewStore.TryResolveReviewedPoses(
-                        tile, placementMasks, box, rankedReviewed, out string reviewedRejectReason))
-                {
-                    int reviewedIndex = 0;
-                    if (dedupActive && ReviewedPoseConflicts(tile, rankedReviewed[0], normalizedTileName, placedAims))
-                    {
-                        // Next valid, non-redundant reviewed view that does not repeat; with
-                        // none, the procedural tiers get the first try (deferredReviewed).
-                        dedupAffected = true;
-                        reviewedIndex = -1;
-                        for (int ri = 1; ri < rankedReviewed.Count; ri++)
-                        {
-                            ReviewedCameraPose alternate = rankedReviewed[ri];
-                            if (ReviewedPoseConflicts(tile, alternate, normalizedTileName, placedAims)) continue;
-                            if (IsRedundantPose(alternate.WorldPosition, alternate.WorldRotation * Vector3.forward,
-                                    acceptedPoses, pick, out _))
-                                continue;
-                            reviewedIndex = ri;
-                            break;
-                        }
-                        deferredReviewed = reviewedIndex < 0;
-                    }
-
-                    if (reviewedIndex >= 0 &&
-                        TryAcceptReviewedPose(
-                            rankedReviewed[reviewedIndex], pick, sortedIndex, promotedPick, normalizedTileName,
-                            dedupAffected, acceptedPoses, placedAims, occupiedCameraTiles,
-                            ref dedupAlternate, ref dedupKeptBest))
-                    {
-                        continue;
-                    }
-                }
-                else if (!string.IsNullOrEmpty(reviewedRejectReason))
-                {
-                    // Unconditional: fires at most once per tile, and gating it behind
-                    // placementDebugLogging/reconLogging left the surface-contact guards
-                    // unmeasurable in a normal run - the exact blind spot 3e exists to close.
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] REVIEWED_POSE_REJECT tile={sortedIndex} name={tile?.name} reason={reviewedRejectReason}");
-                }
 
                 patchRejects.Reset();
                 List<SurfaceMount.Candidate> candidates = null;

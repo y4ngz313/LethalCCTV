@@ -78,6 +78,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private bool _active;
         private bool _playerBlendComplete;
         private bool _hudHeld;
+        private bool _stationOverlayMode;
+        private object _stationOverlayHandle;
+        private bool _exitingOverlay;
+        private float _overlayExitStartedAt;
+        private float _typingPulseUntil;
+        private float _typingLayerWeight;
+        private string _pendingExitReason;
 
         private static MainframeInteractionSession _activeLocalSession;
         // The session that owns the local body for FirstPersonViewCompat: armed before entering
@@ -99,6 +106,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             MainframeInteractionSession session = _activeLocalSession;
             if (session == null || !session.IsActive)
                 return;
+
+            if (session._stationOverlayMode)
+            {
+                session._typingPulseUntil = Time.unscaledTime + 0.42f;
+                return;
+            }
 
             session._arms?.PlaySemanticKeystroke(fingerIndex, strength);
         }
@@ -199,9 +212,50 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
-                // Claim body ownership and arm FPV stand-down before entering special animation,
-                // triggering SA_typeOnTerminal, capturing camera state, or starting typing arms
-                // so Better Armory weapons and FPV yield before any pose writes happen.
+                _stationOverlayMode = false;
+                _stationOverlayHandle = null;
+                _exitingOverlay = false;
+                _typingPulseUntil = 0f;
+                _typingLayerWeight = 0f;
+                _pendingExitReason = null;
+
+                // Pass B: Prefer the vanilla-faithful PlayableOverlay + SpecialStation path
+                // (unified Mainframe_Station_Enter/Idle/Typing/Exit clips driving CameraContainer +
+                // ScavengerModelArmsOnly + full TP rig at native 1:1 FOV with helmet visor visible).
+                if (StationOverlayBridge.TryStartMainframeStation(
+                        player,
+                        _playerRootAnchor,
+                        out object overlayHandle,
+                        out string overlayReason))
+                {
+                    _stationOverlayMode = true;
+                    _stationOverlayHandle = overlayHandle;
+                    _seatedLocalSession = this;
+
+                    CapturePlayerControlState();
+                    HoldHudForSession();
+                    // Enter vanilla special-animation state WITHOUT firing raw SA_typeOnTerminal
+                    // (PlayableOverlay drives the full clip over PreviousInputs).
+                    _savedInSpecialInteractAnimation = player.inSpecialInteractAnimation;
+                    _savedEnteringSpecialAnimation = player.enteringSpecialAnimation;
+                    player.disableLookInput = true;
+                    player.disableMoveInput = true;
+                    player.disableInteract = true;
+                    player.UpdateSpecialAnimationValue(true, _sessionYaw);
+                    player.inSpecialInteractAnimation = true;
+                    player.enteringSpecialAnimation = false;
+
+                    CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
+                    _screen.BeginTerminalSession(_camera);
+
+                    SurveillanceBootstrap.Log?.LogInfo(
+                        "[LethalCCTV][MainframeInteract] session_started (StationOverlay) " +
+                        $"player=#{player.playerClientId} yaw={_sessionYaw} hacked={_mainframe.IsHacked} " +
+                        $"health={_startingHealth} root='{(_root != null ? _root.name : "<null>")}'.");
+                    return true;
+                }
+
+                // Fallback legacy path when SpecialStation overlay bundle/API is unavailable.
                 _armoryBodyClaimed = MainframeArmoryBodyClaim.TryClaim(player);
                 _seatedLocalSession = this;
 
@@ -250,7 +304,50 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             string interruptReason = GetInterruptReason();
             if (!string.IsNullOrEmpty(interruptReason))
             {
-                Stop(interruptReason);
+                StopImmediate(interruptReason);
+                return;
+            }
+
+            if (_stationOverlayMode)
+            {
+                if (_exitingOverlay)
+                {
+                    float exitElapsed = Time.unscaledTime - _overlayExitStartedAt;
+                    if (exitElapsed >= StationOverlayBridge.MainframeExitDurationSeconds ||
+                        !StationOverlayBridge.IsActive(_stationOverlayHandle))
+                    {
+                        StopImmediate(_pendingExitReason ?? "exit-complete");
+                    }
+                    return;
+                }
+
+                if (IsEscapePressed())
+                {
+                    Stop("escape");
+                    return;
+                }
+
+                if (!StationOverlayBridge.IsActive(_stationOverlayHandle))
+                {
+                    StopImmediate("overlay-ended");
+                    return;
+                }
+
+                // Crossfade Layer 0 (Enter, 1.15s) -> Layer 1 (Idle) cleanly over 1.02..1.15s
+                float elapsed = Mathf.Max(0f, Time.unscaledTime - _startedAt);
+                const float fadeStart = 1.02f;
+                float idleBlend = elapsed <= fadeStart
+                    ? 0f
+                    : Mathf.Clamp01((elapsed - fadeStart) / Mathf.Max(0.01f, StationOverlayBridge.MainframeEnterDurationSeconds - fadeStart));
+                StationOverlayBridge.TrySetLayerWeight(_stationOverlayHandle, StationOverlayBridge.MainframeLayerEnter, 1f - idleBlend);
+                StationOverlayBridge.TrySetLayerWeight(_stationOverlayHandle, StationOverlayBridge.MainframeLayerIdle, idleBlend);
+
+                // Smoothly blend Layer 2 (Typing) while user is actively typing
+                float dt = Mathf.Max(Time.unscaledDeltaTime, 1f / 240f);
+                float typingTarget = (idleBlend > 0.5f && Time.unscaledTime < _typingPulseUntil) ? 1f : 0f;
+                float typingRate = typingTarget > _typingLayerWeight ? 10f : 5f;
+                _typingLayerWeight = Mathf.MoveTowards(_typingLayerWeight, typingTarget, dt * typingRate);
+                StationOverlayBridge.TrySetLayerWeight(_stationOverlayHandle, StationOverlayBridge.MainframeLayerTyping, _typingLayerWeight);
                 return;
             }
 
@@ -270,6 +367,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
 
             MarkActiveThisFrame();
+            if (_stationOverlayMode)
+            {
+                if (!_exitingOverlay)
+                    HoldHudForSession();
+                return;
+            }
+
             // HUDManager's Update has lerped each held element group toward vanilla's target; hide them again.
             HoldHudForSession();
 
@@ -285,14 +389,56 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!_active && _player == null && !_armoryBodyClaimed && !ReferenceEquals(_seatedLocalSession, this))
                 return;
 
+            // Graceful crisp 0.40s Mainframe_Station_Exit pull-back for normal user exits
+            bool graceful = _stationOverlayMode && !_exitingOverlay && IsGracefulExitReason(reason);
+            if (graceful && _stationOverlayHandle != null &&
+                StationOverlayBridge.TryBeginExit(_stationOverlayHandle, out _))
+            {
+                _exitingOverlay = true;
+                _overlayExitStartedAt = Time.unscaledTime;
+                _pendingExitReason = reason;
+                ReleaseHudForSession();
+                if (_screen != null)
+                    _screen.EndTerminalSession(reason ?? "session-ended");
+                return;
+            }
+
+            StopImmediate(reason);
+        }
+
+        private static bool IsGracefulExitReason(string reason)
+        {
+            return string.Equals(reason, "escape", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reason, "logout", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reason, "completed", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(reason, "interact", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void StopImmediate(string reason)
+        {
+            if (!_active && _player == null && !_armoryBodyClaimed && !ReferenceEquals(_seatedLocalSession, this))
+                return;
+
             MarkActiveThisFrame();
 
             PlayerControllerB player = _player;
             try
             {
+                if (_stationOverlayHandle != null)
+                {
+                    if (!_exitingOverlay)
+                    {
+                        StationOverlayBridge.TryStop(
+                            _stationOverlayHandle,
+                            string.Equals(reason, "plugin-shutdown", StringComparison.Ordinal) ? "Shutdown" : "Interrupted");
+                    }
+                    _stationOverlayHandle = null;
+                }
+
                 if (player != null)
                 {
-                    TryTriggerPlayerAnimator(player, _stopTrigger);
+                    if (!_stationOverlayMode)
+                        TryTriggerPlayerAnimator(player, _stopTrigger);
                     RestoreSpecialAnimation(player);
                     RestorePlayerControl(player);
                     CCTVOperatorAnimSync.SendMainframeExit(player);
@@ -300,16 +446,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 _arms?.Stop(reason);
                 _arms = null;
-                RestoreLocalViewObstructions(player);
+                if (!_stationOverlayMode)
+                {
+                    RestoreLocalViewObstructions(player);
+                    RestoreCameraState(player);
+                }
                 ReleaseHudForSession();
-                RestoreCameraState(player);
 
-                if (_screen != null)
+                if (!_exitingOverlay && _screen != null)
                     _screen.EndTerminalSession(reason ?? "session-ended");
 
                 SurveillanceBootstrap.Log?.LogInfo(
                     "[LethalCCTV][MainframeInteract] session_stopped " +
-                    $"reason='{reason ?? "unspecified"}' player=#{(player != null ? player.playerClientId.ToString() : "<none>")}.");
+                    $"reason='{reason ?? "unspecified"}' overlay={_stationOverlayMode} player=#{(player != null ? player.playerClientId.ToString() : "<none>")}.");
             }
             finally
             {
@@ -342,6 +491,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _sessionYaw = 0;
                 _active = false;
                 _playerBlendComplete = false;
+                _stationOverlayMode = false;
+                _stationOverlayHandle = null;
+                _exitingOverlay = false;
+                _overlayExitStartedAt = 0f;
+                _typingPulseUntil = 0f;
+                _typingLayerWeight = 0f;
+                _pendingExitReason = null;
             }
         }
 

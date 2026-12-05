@@ -158,15 +158,76 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// True while one of CCTV's bindings currently owns GeneralImprovements' map
         /// screen (<c>BigMiddle/MScreen</c>). That surface is the one GI drives from
         /// <c>ManualCameraRendererPatch.SwitchScreenOn</c> via <c>Monitors.UpdateMapMaterial</c>,
-        /// so owning it changes two decisions: the red bezel button must be swallowed
-        /// (otherwise GI repaints our feed away on every press), and the vanilla map-screen
-        /// <c>ManualCameraRenderer.Update</c> must be suppressed (we are painting the
-        /// visible surface, so freezing vanilla's driver freezes nothing the player can see).
+        /// so owning it lets CCTV suppress vanilla's map-screen <c>ManualCameraRenderer.Update</c>
+        /// while CCTV is painting the visible surface.
         /// </summary>
         internal static bool OwnsGeneralImprovementsMapScreen()
         {
             return _lowerLeftBinding.IsGeneralImprovementsMapScreen ||
                    _lowerRightBinding.IsGeneralImprovementsMapScreen;
+        }
+
+        private const float GiTargetsMapCacheSeconds = 1.0f;
+        private static float _giTargetsMapCheckedAt = -1f;
+        private static bool _giTargetsMapCachedResult;
+        private static StartOfRound _giTargetsMapCachedRound;
+        private static int _giTargetsMapCachedFeedCfg = int.MinValue;
+        private static int _giTargetsMapCachedRadarCfg = int.MinValue;
+
+        /// <summary>
+        /// True when CCTV either currently owns GeneralImprovements' map screen
+        /// (<c>BigMiddle/MScreen</c>) or would resolve to it when CCTV mode activates.
+        /// Stays true while the monitor is in Vanilla or Off mode so the red bezel button
+        /// continues cycling Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla on default GI layouts
+        /// rather than handing power back to GI whenever CCTV releases its bindings.
+        /// Cached at 1 Hz (invalidated on round/config change and Shutdown) so idle
+        /// bezel-tip refreshes do not re-run GI reflection probes at 5 Hz.
+        /// </summary>
+        internal static bool TargetsGeneralImprovementsMapScreen()
+        {
+            if (OwnsGeneralImprovementsMapScreen())
+                return true;
+
+            if (!IsGeneralImprovementsMonitorWallActive())
+                return false;
+
+            LethalCCTVConfig config = SurveillanceBootstrap.Config;
+            int feedCfg = config?.GeneralImprovementsFeedScreenIndex != null
+                ? config.GeneralImprovementsFeedScreenIndex.Value
+                : GeneralImprovementsMonitorCompat.AutoScreenIndex;
+            int radarCfg = config?.GeneralImprovementsRadarScreenIndex != null
+                ? config.GeneralImprovementsRadarScreenIndex.Value
+                : GeneralImprovementsMonitorCompat.AutoScreenIndex;
+            StartOfRound round = StartOfRound.Instance;
+            float now = Time.unscaledTime;
+
+            if (_giTargetsMapCheckedAt >= 0f &&
+                now - _giTargetsMapCheckedAt < GiTargetsMapCacheSeconds &&
+                ReferenceEquals(_giTargetsMapCachedRound, round) &&
+                _giTargetsMapCachedFeedCfg == feedCfg &&
+                _giTargetsMapCachedRadarCfg == radarCfg)
+            {
+                return _giTargetsMapCachedResult;
+            }
+
+            _giTargetsMapCheckedAt = now;
+            _giTargetsMapCachedRound = round;
+            _giTargetsMapCachedFeedCfg = feedCfg;
+            _giTargetsMapCachedRadarCfg = radarCfg;
+            _giTargetsMapCachedResult =
+                TryResolveGeneralImprovementsScreensCore(out int feedIndex, out int radarIndex) &&
+                (GeneralImprovementsMonitorCompat.IsMapScreenIndex(feedIndex) ||
+                 GeneralImprovementsMonitorCompat.IsMapScreenIndex(radarIndex));
+            return _giTargetsMapCachedResult;
+        }
+
+        private static void ResetGiTargetsMapCache()
+        {
+            _giTargetsMapCheckedAt = -1f;
+            _giTargetsMapCachedResult = false;
+            _giTargetsMapCachedRound = null;
+            _giTargetsMapCachedFeedCfg = int.MinValue;
+            _giTargetsMapCachedRadarCfg = int.MinValue;
         }
 
         /// <summary>

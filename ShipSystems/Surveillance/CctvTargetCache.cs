@@ -33,6 +33,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Dictionary<int, int> _stagingRendererIndexById = new Dictionary<int, int>(320);
         private static Dictionary<int, int> _stagingScreenIndexByRoot = new Dictionary<int, int>(180);
         private static readonly List<Renderer> _scratchRenderers = new List<Renderer>(16);
+        private static readonly List<Renderer> _scratchEligibleRenderers = new List<Renderer>(16);
         private static readonly List<ObjectiveMarkerInfo> _objectiveMarkers = new List<ObjectiveMarkerInfo>(32);
         private static readonly List<PendingRootWork> _pendingRoots = new List<PendingRootWork>(256);
         private static readonly List<GrabbableObject> _pendingItems = new List<GrabbableObject>(256);
@@ -87,11 +88,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal readonly bool IsArea;
             internal readonly float AreaRadius;
 
-            internal ScreenTarget(Bounds bounds, Transform root, TargetKind kind, int sourceId, string label, bool isArea = false, float areaRadius = 1f)
+            internal ScreenTarget(Bounds bounds, Transform root, TargetKind kind, int sourceId, string label, bool isArea = false, float areaRadius = 1f, Renderer[] precollectedRenderers = null)
             {
                 IsArea = isArea;
                 AreaRadius = areaRadius;
-                _renderers = root != null && !isArea ? Array.FindAll(root.GetComponentsInChildren<Renderer>(true), IsEligibleRenderer) : null;
+                _renderers = precollectedRenderers != null
+                    ? precollectedRenderers
+                    : (root != null && !isArea ? Array.FindAll(root.GetComponentsInChildren<Renderer>(true), IsEligibleRenderer) : null);
                 Bounds = bounds;
                 Root = root;
                 Kind = kind;
@@ -649,7 +652,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Bounds screenBounds = rendererCount > 0
                 ? bounds
                 : new Bounds(fallbackPosition, Vector3.one * Mathf.Max(0.4f, fallbackRadius * 2f));
-            AddScreenRootTarget(screenRoot, screenBounds, kind, label, root.name);
+            Renderer[] collectedRenderers = rendererCount > 0 ? _scratchEligibleRenderers.ToArray() : Array.Empty<Renderer>();
+            AddScreenRootTarget(screenRoot, screenBounds, kind, label, root.name, collectedRenderers);
         }
 
         private static int AddRenderersAndResolveBounds(GameObject root, TargetKind kind, out Bounds bounds, out Transform boundsRoot)
@@ -658,6 +662,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             boundsRoot = root != null ? root.transform : null;
             bool hasBounds = false;
             int added = 0;
+            _scratchEligibleRenderers.Clear();
             if (root == null) return 0;
 
             _scratchRenderers.Clear();
@@ -666,6 +671,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 Renderer renderer = _scratchRenderers[i];
                 if (!IsEligibleRenderer(renderer)) continue;
+                _scratchEligibleRenderers.Add(renderer);
                 AddRendererTarget(renderer, kind);
                 if (!hasBounds)
                 {
@@ -699,7 +705,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             targets.Add(new RendererTarget(renderer, kind));
         }
 
-        private static void AddScreenRootTarget(Transform root, Bounds bounds, TargetKind kind, string label, string fallbackName)
+        private static void AddScreenRootTarget(Transform root, Bounds bounds, TargetKind kind, string label, string fallbackName, Renderer[] precollectedRenderers = null)
         {
             List<ScreenTarget> targets = BuildScreenTargets;
             Dictionary<int, int> indexByRoot = BuildScreenIndexByRoot;
@@ -710,12 +716,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ScreenTarget existing = targets[existingIndex];
                 // The highest-priority producer owns the label AND tight geometry.
                 if (Priority(kind) > Priority(existing.Kind))
-                    targets[existingIndex] = new ScreenTarget(bounds, root, kind, id, normalized);
+                    targets[existingIndex] = new ScreenTarget(bounds, root, kind, id, normalized, precollectedRenderers: precollectedRenderers);
                 return;
             }
 
             indexByRoot[id] = targets.Count;
-            targets.Add(new ScreenTarget(bounds, root, kind, id, normalized));
+            targets.Add(new ScreenTarget(bounds, root, kind, id, normalized, precollectedRenderers: precollectedRenderers));
         }
 
         private static void AddBoundsTarget(Bounds bounds, TargetKind kind, string label = null,

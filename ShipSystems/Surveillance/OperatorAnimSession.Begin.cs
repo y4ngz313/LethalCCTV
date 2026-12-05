@@ -18,6 +18,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (Player == null)
                 return false;
 
+            // Pass B: Prefer the vanilla-faithful PlayableOverlay + SpecialStation path
+            // (unified CameraContainer + ScavengerModelArmsOnly + full TP rig clips, zero
+            // controller swap, zero RigBuilder rebuild, zero shoulder collapse, zero procedural IK).
+            Transform stationAnchor = CCTVOperatorStation.PlayerRootAnchor;
+            if (StationOverlayBridge.TryStartCctvStation(
+                    Player,
+                    _isLocal ? stationAnchor : null,
+                    out object overlayHandle,
+                    out string overlayReason))
+            {
+                return BeginStationOverlaySession(overlayHandle);
+            }
+
             bool useViewmodel = _isLocal &&
                 !Y4NGZPlayerAnimationBridge.UseLiveArmsForLocalOperator;
             // The API's TryStart takes its scoped first-person
@@ -66,6 +79,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 FormatPlayerForLog(Player),
                 startFailureReason);
             return false;
+        }
+
+        private bool BeginStationOverlaySession(object handle)
+        {
+            _interactionsApiMode = true;
+            _stationOverlayMode = true;
+            _interactionsApiUsesDedicatedViewmodel = false;
+            _interactionsApiHandle = handle;
+            _interactionsApiStartedAt = Time.unscaledTime;
+            _interactionsApiExitStartedAt = 0f;
+            _interactionsApiFeedFlipFired = false;
+            _active = true;
+            _windingDown = false;
+            _cameraControlActive = false;
+            _radarLookRequested = false;
+            _radarLookWeight = 0f;
+            _stationButtonTapUntil = 0f;
+            _joystickSmoothed = Vector2.zero;
+            _joystickPhase.Reset();
+            _lastJoystickMoveAt = Time.unscaledTime;
+            _animator = Player != null ? Player.playerBodyAnimator : null;
+            _apiEnterSpeedOwned = false;
+            CCTVOperatorStation.BeginJoystickSession(Player);
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][StationOverlay] session_started scope={(_isLocal ? "local" : "remote")} " +
+                $"player={FormatPlayerForLog(Player)} handle={CCTVOperatorInteractionsBridge.FormatHandle(handle)} " +
+                $"enter={StationOverlayBridge.CctvEnterDurationSeconds:0.00}s exit={StationOverlayBridge.CctvExitDurationSeconds:0.00}s.");
+            return true;
         }
 
         private bool BeginInteractionsApiSession(

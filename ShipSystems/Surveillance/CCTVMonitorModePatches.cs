@@ -1,60 +1,96 @@
+using GameNetcodeStuff;
 using HarmonyLib;
-using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// After purchase, the red bezel button controls the CCTV feed or entry
-    /// fallback rather than map power. Unpurchased, unowned maps retain vanilla power.
-    /// The serialized onInteract event is retained by CCTVVanillaMonitorButtons;
-    /// this prefix is defense in depth for anything else that invokes
-    /// SwitchScreenButton on the map screen (other mods, the window before the
-    /// takeover probe runs).
-    /// SwitchScreenOn(true) is untouched, so vanilla code paths that force the
-    /// screen back on (radar target switch) keep working.
+    /// Coordinates vanilla/GeneralImprovements map-screen power calls with CCTV's
+    /// 3-state red bezel cycle (Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla when landed;
+    /// Vanilla &lt;-&gt; Off in orbit).
     ///
-    /// The cancellation applies only while CCTV owns the map screen. With
-    /// GeneralImprovements' UseBetterMonitors the map-screen power toggle is the power
-    /// switch for the entire replacement monitor group (SyncExtraMonitorsPower, on by
-    /// default): GI's SwitchScreenOn prefix repaints its BigMiddle map surface
-    /// (Monitors/BigMiddle/MScreen) through Monitors.UpdateMapMaterial. The CCTV feed
-    /// takes that surface by default, so letting the press through would blank the live
-    /// feed to GI's offScreenMat (and re-blank it on every subsequent press) until a
-    /// reassert pass restored it. So while CCTV owns the map screen the red bezel button
-    /// is the CCTV control and the vanilla/GI power toggle is swallowed; when it does not
-    /// (feed left on the vanilla wall, or a configured GI index that is not the map
-    /// screen), GI keeps full control of monitor power.
-    ///
-    /// Priority note: GI patches ManualCameraRenderer.SwitchScreenOn, not
-    /// SwitchScreenButton, so cancelling here already means SwitchScreenOn — and
-    /// therefore UpdateMapMaterial — is never reached from the button. High
-    /// priority is set anyway so that any other mod prefixing this same method at
-    /// default priority cannot run its own power handling ahead of the decision.
+    /// - <c>SwitchScreenButton</c>: Unpurchased, unowned maps retain vanilla power,
+    ///   and GeneralImprovements retains full monitor-group power whenever CCTV does
+    ///   not target or own GI's <c>BigMiddle/MScreen</c> map surface. When CCTV owns
+    ///   or targets the map screen after purchase, direct <c>SwitchScreenButton</c>
+    ///   calls route through <see cref="CCTVMonitorFeedSync.RequestMonitorCycle"/>
+    ///   rather than letting GI/vanilla blank a live CCTV binding mid-frame.
+    /// - <c>SwitchScreenOn</c>: External power-off calls (lightning power surge,
+    ///   ship-power blackout, other mods) release CCTV bindings at high priority
+    ///   before vanilla or GI writes <c>offScreenMat</c>, and the postfix reconciles
+    ///   <see cref="CCTVMonitorFeedSync"/> with any external power-on or power-off
+    ///   (radar target switch, terminal switch, orbit display restore, power surge)
+    ///   so CCTV never fights vanilla power state.
     /// </summary>
-    [HarmonyPatch(typeof(ManualCameraRenderer), nameof(ManualCameraRenderer.SwitchScreenButton))]
+    [HarmonyPatch]
     internal static class CCTVMonitorModeButtonPatch
     {
+        [HarmonyPatch(typeof(ManualCameraRenderer), nameof(ManualCameraRenderer.SwitchScreenButton))]
+        [HarmonyPrefix]
         [HarmonyPriority(Priority.High)]
-        private static bool Prefix(ManualCameraRenderer __instance)
+        private static bool SwitchScreenButtonPrefix(ManualCameraRenderer __instance)
         {
             StartOfRound sor = StartOfRound.Instance;
             if (sor == null || __instance != sor.mapScreen)
                 return true;
 
-            // Entitlement can clear before display teardown releases its bindings.
-            // Never let that short window power off a still-owned map surface.
-            if (!CCTVTerminalUnlockable.IsPurchased() &&
-                !CCTVVanillaMonitorDisplay.OwnsGeneralImprovementsMapScreen() &&
-                !CCTVVanillaMonitorDisplay.TryDescribeOwnedScreenSlot(__instance.mesh, __instance.materialIndex, out _))
-                return true;
+            bool purchased = CCTVTerminalUnlockable.IsPurchased();
+            bool ownsGiMap = CCTVVanillaMonitorDisplay.OwnsGeneralImprovementsMapScreen();
+            bool ownsMapSlot = ownsGiMap ||
+                CCTVVanillaMonitorDisplay.TryDescribeOwnedScreenSlot(__instance.mesh, __instance.materialIndex, out _);
+            bool giWallActive = CCTVVanillaMonitorDisplay.IsGeneralImprovementsMonitorWallActive();
+            bool targetsGiMap = giWallActive && CCTVVanillaMonitorDisplay.TargetsGeneralImprovementsMapScreen();
 
-            if (CCTVVanillaMonitorDisplay.IsGeneralImprovementsMonitorWallActive() &&
-                !CCTVVanillaMonitorDisplay.OwnsGeneralImprovementsMapScreen())
+            if (!CctvBezelButtonPolicy.ShouldInterceptSwitchScreenButton(
+                    purchased, ownsMapSlot, giWallActive, targetsGiMap))
             {
-                return true; // GI owns monitor power on its own wall
+                return true;
             }
 
-            return false; // power toggle removed
+            // Entitlement cleared before display teardown released its bindings: drop CCTV
+            // ownership first so vanilla's power toggle runs cleanly instead of blinking.
+            if (!purchased)
+            {
+                CCTVVanillaMonitorDisplay.SetCctvModeActive(false, announce: false);
+                return true;
+            }
+
+            PlayerControllerB local = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            CCTVMonitorFeedSync.RequestMonitorCycle(local);
+            return false;
+        }
+
+        [HarmonyPatch(typeof(ManualCameraRenderer), nameof(ManualCameraRenderer.SwitchScreenOn))]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.High)]
+        private static void SwitchScreenOnPrefix(ManualCameraRenderer __instance, bool on)
+        {
+            if (on || CCTVMonitorFeedSync.IsApplyingMonitorPower)
+                return;
+
+            StartOfRound sor = StartOfRound.Instance;
+            if (sor == null || __instance != sor.mapScreen)
+                return;
+
+            if (!CCTVVanillaMonitorDisplay.IsCctvModeActive)
+                return;
+
+            CCTVMonitorFeedSync.PrepareForExternalPowerOff();
+        }
+
+        [HarmonyPatch(typeof(ManualCameraRenderer), nameof(ManualCameraRenderer.SwitchScreenOn))]
+        [HarmonyPostfix]
+        private static void SwitchScreenOnPostfix(ManualCameraRenderer __instance, bool on)
+        {
+            if (CCTVMonitorFeedSync.IsApplyingMonitorPower)
+                return;
+
+            StartOfRound sor = StartOfRound.Instance;
+            if (sor == null || __instance != sor.mapScreen)
+                return;
+
+            CCTVMonitorFeedSync.NotifyExternalMapScreenPowerChanged(on);
         }
     }
 

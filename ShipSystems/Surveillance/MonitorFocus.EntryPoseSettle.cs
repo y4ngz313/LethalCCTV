@@ -86,6 +86,30 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return true;
         }
 
+        private static object _entryPoseSettleBodyClaim;
+
+        private static void ClaimEntryPoseSettleBody(PlayerControllerB player)
+        {
+            ReleaseEntryPoseSettleBody();
+            if (player != null)
+            {
+                Y4NGZCore.Interop.InteractionsBridge.TryClaimPlayerBody(
+                    player,
+                    "LethalCCTV.Operator.Settle",
+                    "StationOrMovement",
+                    out _entryPoseSettleBodyClaim,
+                    out _);
+            }
+        }
+
+        private static void ReleaseEntryPoseSettleBody()
+        {
+            object claim = _entryPoseSettleBodyClaim;
+            _entryPoseSettleBodyClaim = null;
+            if (claim != null)
+                Y4NGZCore.Interop.InteractionsBridge.TryReleasePlayerBody(claim);
+        }
+
         internal static bool BeginEntryPoseSettle(PlayerControllerB requestedPlayer)
         {
             // The start/startCost timers and lines are Performance Timing Logging
@@ -117,12 +141,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player.gameplayCamera == null)
                 return RejectEntryPoseSettle(player, "gameplay-camera-unavailable");
 
+            // Pass B: When the vanilla SpecialStation PlayableOverlay is available, enter
+            // immediately without a 1.5s pre-snap settle or 1-frame freeze. Y4NGZInteractions
+            // smoothly lerps the player root at vanilla 20*dt while CCTV_Station_Enter plays.
+            if (StationOverlayBridge.IsAvailable)
+            {
+                EnterFocus(player);
+                return IsFocused;
+            }
+
             _introCameraRenderedFramesLogged = 0;
             _introCameraLastRenderedFrame = -1;
             Transform gameplayCameraTransform = player.gameplayCamera.transform;
             _stationPoseSettleEntryCameraPoseCaptured = true;
             _stationPoseSettleEntryCameraWorldPosition = gameplayCameraTransform.position;
             _stationPoseSettleEntryCameraWorldRotation = gameplayCameraTransform.rotation;
+            // Yield any active held-item / lower-priority Interactions session synchronously
+            // BEFORE collapsing shoulder.R so RigBuilder.Build() during teardown never bakes a
+            // degenerate right-arm ChainIK under a collapsed shoulder.
+            ClaimEntryPoseSettleBody(player);
             // Before the presentation hide collapses shoulder.R and before
             // anything moves the root or the camera.
             CaptureEntryStandingShoulderRelation(player, gameplayCameraTransform);
@@ -143,6 +180,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Y4NGZPlayerAnimationBridge.AbortInteractionBeginPresentation(
                     player,
                     "pose-settle-pose-snapshot-failed");
+                ReleaseEntryPoseSettleBody();
                 ClearEntryStandingShoulderRelation();
                 return RejectEntryPoseSettle(player, "pose-snapshot-failed");
             }
@@ -348,6 +386,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 EntryPerfMark("PoseSettle.handoff-prep");
                 try
                 {
+                    // Hand off synchronously from the settle body claim to EnterFocus's
+                    // StationOrMovement operator session on the same frame.
+                    ReleaseEntryPoseSettleBody();
                     EnterFocus(player);
                 }
                 catch (Exception ex)
@@ -680,6 +721,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void ResetEntryPoseSettleState()
         {
+            ReleaseEntryPoseSettleBody();
             _stationPoseSettleActive = false;
             _stationPoseSettleTransferToFocus = false;
             _stationPoseSettlePlayer = null;

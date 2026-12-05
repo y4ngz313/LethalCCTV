@@ -85,6 +85,7 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<string> CctvSecurityTripResponsesRiskS;
         internal static ConfigEntry<string> CctvSecurityTripResponsesRiskUnknown;
         internal static ConfigEntry<float> CctvSecurityHeatGraceSeconds;
+        internal static ConfigEntry<float> CctvSecurityCameraTripCooldownSeconds;
         internal static ConfigEntry<float> CctvSecurityHeatDecayDelaySeconds;
         internal static ConfigEntry<float> CctvSecurityHeatDecayPerSecond;
         internal static ConfigEntry<float> CctvSecurityMarkDurationSeconds;
@@ -276,7 +277,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Unknown Risk",
                 1.5f,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm, on moons whose risk level is not recognised; the mod adds a quarter on top, so the default of 1.5 takes about 1.9 seconds. The five Detection Seconds - Risk settings start at this value when the file is first created. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security, on moons whose risk level is not recognised; the mod adds a quarter on top, so the default of 1.5 takes about 1.9 seconds. The five Detection Seconds - Risk settings start at this value when the file is first created. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 5f)));
 
             // Each tier's default is the Detection Seconds - Unknown Risk key *as it
@@ -291,7 +292,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk D",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm on moons rated D; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security on moons rated D; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskC = config.Bind(
@@ -299,7 +300,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk C",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm on moons rated C; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security on moons rated C; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskB = config.Bind(
@@ -307,7 +308,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk B",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm on moons rated B; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security on moons rated B; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskA = config.Bind(
@@ -315,7 +316,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk A",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm on moons rated A; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security on moons rated A; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskS = config.Bind(
@@ -323,7 +324,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk S",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it raises the alarm on moons rated S; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must see a player without a break before it trips security on moons rated S; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecuritySpottingAlertEnabled = config.Bind(
@@ -345,7 +346,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Duration Seconds",
                 10f,
                 new ConfigDescription(
-                    "How long an alarm keeps going after a camera last spotted a player. At the default of 10 the alarm ends 10 seconds after the last sighting. Host decides.",
+                    "How long the siren sounds when a trip's response includes siren; another siren response while it sounds starts the time again. At the default of 10 the siren stops 10 seconds after the last siren response. Host decides.",
                     new AcceptableValueRange<float>(3f, 120f)));
 
             CctvSecurityHeatGraceSeconds = config.Bind(
@@ -355,6 +356,14 @@ namespace Y4NGZCompany.Bootstrap
                 new ConfigDescription(
                     "Seconds after a counted trip during which cameras cannot trip security again. Host decides.",
                     new AcceptableValueRange<float>(0f, 60f)));
+
+            CctvSecurityCameraTripCooldownSeconds = config.Bind(
+                SecuritySystemsSection,
+                "Camera Trip Cooldown Seconds",
+                30f,
+                new ConfigDescription(
+                    "Seconds after a camera trips security before that same camera can trip it again; its lens stays solid red until then. Other cameras only wait for Heat Grace Seconds. At the default of 30 the camera that caught a player rests for half a minute; 0 turns the rest off. Host decides.",
+                    new AcceptableValueRange<float>(0f, 300f)));
 
             CctvSecurityHeatDecayDelaySeconds = config.Bind(
                 SecuritySystemsSection,
@@ -391,7 +400,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Blackout Seconds",
                 5f,
                 new ConfigDescription(
-                    "When an alarm goes off the facility lights stay out for the whole alarm, and for at least this many seconds. At the default of 5 even a very short alarm keeps the lights off for 5 seconds. Your own setting.",
+                    "While the siren sounds the facility lights stay out, for at least this many seconds. At the default of 5 even a very short siren keeps the lights off for 5 seconds. Your own setting.",
                     new AcceptableValueRange<float>(0f, 8f)));
 
             MainframeAudioVolume = config.Bind(
@@ -431,7 +440,7 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 "Spawn Wall Alarm Fixtures",
                 true,
-                "Places red wall alarm lights and sirens near the security cameras, and only cameras with a wall alarm in their room can watch for players. On by default; when off no wall alarms appear, but every camera can still spot players and raise alarms. Host decides.");
+                "Places red wall alarm lights and sirens near the security cameras, and only cameras with a wall alarm in their room can watch for players. On by default; when off no wall alarms appear, but every camera can still spot players and trip security. Host decides.");
 
             CctvSecurityAlarmLightIntensity = config.Bind(
                 SecuritySystemsSection,
@@ -461,7 +470,7 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 "Alarm Noise Enabled",
                 true,
-                "When an alarm starts, it makes one loud noise at the camera that raised it, which monsters within Alarm Noise Range can hear and may come to check out; each monster decides for itself and none is forced to go there. On by default. Host decides.");
+                "When the siren starts, it makes one loud noise where security was tripped (the camera, or the mainframe after a failed hack), which monsters within Alarm Noise Range can hear and may come to check out; each monster decides for itself and none is forced to go there. On by default. Host decides.");
 
             CctvSecurityAlarmAwarenessPingRange = config.Bind(
                 SecuritySystemsSection,
@@ -483,7 +492,7 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 "Alarm Second Noise Enabled",
                 false,
-                "Makes a second, smaller alarm noise a few seconds after the first, to nudge monsters that are already on their way. Off by default, so an alarm makes just one noise. Host decides.");
+                "Makes a second, smaller alarm noise a few seconds after the first, to nudge monsters that are already on their way. Off by default, so a siren makes just one noise. Host decides.");
 
             CctvSecurityAlarmAwarenessSecondPingDelaySeconds = config.Bind(
                 SecuritySystemsSection,
@@ -528,7 +537,7 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 key,
                 Y4NGZCompany.Facility.Security.CctvSecurityConfig.DefaultTripResponses,
-                $"What camera security does each time it is tripped on {moons}, written as comma-separated steps for heat tiers 1 to 4 where each step joins drone, mark, siren and shutdown with +. Host decides.");
+                $"What camera security does each time it is tripped on {moons}, written as comma-separated steps for heat tiers 1 to 4 where each step joins drone, mark, siren and shutdown with +. meltdown in place of shutdown starts a FacilityMeltdown meltdown, best on the fourth step, and acts as shutdown when FacilityMeltdown is not installed or cannot start one. Host decides.");
         }
 
         private static ConfigEntry<MainframeActionDifficulty> BindActionDifficulty(

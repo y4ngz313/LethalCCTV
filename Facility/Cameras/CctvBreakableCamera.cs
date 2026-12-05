@@ -13,7 +13,7 @@ namespace Y4NGZCompany.Facility.Cameras
     {
         private const string HitAudioFileName = "cctv_camera_hit.wav";
         private const string BreakAudioFileName = "cctv_camera_break.wav";
-        private const string StaticAudioFileName = "radio_static_mx_1_loop.wav";
+        private const string StaticAudioFileName = "radio_static_mx_1_loop.ogg";
         // Vanilla melee (Shovel/KnifeItem) resolves IHittable from the transform the
         // collider itself sits on, and its cast mask (1084754248 = bits 3/6/8/11/19/21/
         // 23/30) excludes Default while including Props (6). The hittable therefore

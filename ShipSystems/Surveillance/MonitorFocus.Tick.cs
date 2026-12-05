@@ -91,13 +91,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 RunFocusPerfStep("ApplyStationPlayerPoseLock", ApplyStationPlayerPoseLock);
                 RunFocusPerfStep("ReassertLocalPlayerObstructors", ReassertLocalPlayerObstructors);
                 RunFocusPerfStep("ApplyPhysicalFocusView", ApplyPhysicalFocusView);
-                // The vanilla arms-only mesh is a truncated first-person
-                // viewmodel. Keep its complete root in the same camera-space
-                // pose captured before focus, after the camera has reached its
-                // final world pose for this frame and before hand IK evaluates.
-                RunFocusPerfStep(
-                    "ApplyFirstPersonArmsCameraFollow",
-                    ApplyFirstPersonArmsOffsetToForcedRenderers);
+                if (!UseVanillaStationCamera)
+                {
+                    RunFocusPerfStep(
+                        "ApplyFirstPersonArmsCameraFollow",
+                        ApplyFirstPersonArmsOffsetToForcedRenderers);
+                }
                 if (!IsFocused) return;
                 TickStationCameraControlActivation();
                 EntryPerfMark("TickStationCameraControlActivation");

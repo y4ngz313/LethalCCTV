@@ -223,12 +223,17 @@ namespace Y4NGZCompany.Facility.Security
             ClearAllSightings();
         }
 
-        // #1741 Y1: every camera's sighting and lock, on each state and (host) on the wire. The
-        // carrier skips an empty list, so a clear held every tick writes nothing.
+        // #1741 Y1: every camera's sighting, lock and trip cooldown, on each state and (host) on the
+        // wire. The carrier skips an empty list, so a clear held every tick writes nothing.
         private static void ClearAllSightings()
         {
             for (int i = 0; i < Cameras.Count; i++)
-                Cameras[i]?.ClearSighting();
+            {
+                CctvSecurityCameraState state = Cameras[i];
+                if (state == null) continue;
+                state.ClearSighting();
+                state.TripCooldownUntil = 0f;
+            }
 
             if (!CctvNetworkRole.IsServer()) return;
             MainframeSupport carrier = MainframeSupport.Active;
@@ -501,13 +506,22 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             // #1741 Y1: a camera that left the set loses its sighting and lock. One the rotation
-            // kept keeps a running lock until its grace ends, and a scan restarted above.
+            // kept keeps a running lock until it ends, and a scan restarted above. One that rejoins
+            // inside its trip cooldown is locked again until the cooldown ends.
             for (int i = 0; i < Cameras.Count; i++)
             {
                 CctvSecurityCameraState state = Cameras[i];
                 if (state == null) continue;
                 if (!state.IsSecurityActive)
+                {
                     state.ClearSighting();
+                }
+                else if (state.TripCooldownUntil > Mathf.Max(now, state.SightingLockUntil))
+                {
+                    state.SightingOnsetAt = 0f;
+                    state.SightingLockUntil = state.TripCooldownUntil;
+                    state.SightingDroneAlert = false;
+                }
                 PublishSightingServer(state, now);
             }
 
@@ -600,16 +614,20 @@ namespace Y4NGZCompany.Facility.Security
 
         /// <summary>
         /// A counted camera-detection trip locks the camera that tripped until
-        /// <paramref name="lockUntil"/> (server time, the grace end): the scan stops and the lens
-        /// holds solid. <paramref name="droneAlert"/> is true when the trip sent a drone, so the
-        /// lock plays the drone alert instead of the lock tone on every peer.
-        /// <see cref="SecurityTripDirector"/> calls it only for a counted detection trip; sabotage
-        /// and mainframe trips never lock. Host only.
+        /// <paramref name="graceEndsAt"/> or <paramref name="cooldownEndsAt"/>, whichever is later
+        /// (server time): the scan stops and the lens holds solid. While a trip cooldown applies
+        /// (<paramref name="cooldownEndsAt"/> still ahead) the camera accrues no detection and trips
+        /// nothing until that same lock end; inside the grace no camera does anyway.
+        /// <paramref name="droneAlert"/> is true when the trip sent a drone, so the lock plays the
+        /// drone alert instead of the lock tone on every peer. A trip whose response disabled
+        /// security (a meltdown) locks nothing. <see cref="SecurityTripDirector"/> calls it only for
+        /// a counted detection trip; sabotage and mainframe trips never lock. Host only.
         /// </summary>
-        internal static void LockCameraServer(Component camera, float lockUntil, bool droneAlert)
+        internal static void LockCameraServer(Component camera, float graceEndsAt, float cooldownEndsAt, bool droneAlert)
         {
-            if (camera == null || !CctvNetworkRole.IsServer()) return;
+            if (camera == null || !CctvNetworkRole.IsServer() || IsSecurityDisabled) return;
             float serverNow = SecurityTimeSeconds();
+            float lockUntil = Mathf.Max(graceEndsAt, cooldownEndsAt);
             if (lockUntil <= serverNow) return;
 
             for (int i = 0; i < Cameras.Count; i++)
@@ -617,6 +635,7 @@ namespace Y4NGZCompany.Facility.Security
                 CctvSecurityCameraState state = Cameras[i];
                 if (state == null || state.CameraComponent != camera) continue;
 
+                state.TripCooldownUntil = cooldownEndsAt > serverNow ? lockUntil : 0f;
                 state.SightingOnsetAt = 0f;
                 state.SightingLockUntil = lockUntil;
                 state.SightingDroneAlert = droneAlert;
@@ -725,10 +744,10 @@ namespace Y4NGZCompany.Facility.Security
                 state.TrackedPlayer = player;
                 state.IsSuspicious = true;
                 state.LastDetectionAt = now;
-                if (inGrace)
+                if (inGrace || state.TripCooldownUntil > serverNow)
                 {
-                    // #1741 Y1: progress is held, but no camera scans in a grace, so the onset
-                    // ends; the camera that tripped keeps its lock.
+                    // #1741 Y1: progress is held, but no camera scans in a grace or its own trip
+                    // cooldown, so the onset ends; the camera that tripped keeps its lock.
                     state.SightingOnsetAt = 0f;
                     PublishSightingServer(state, serverNow);
                     continue;
@@ -751,6 +770,9 @@ namespace Y4NGZCompany.Facility.Security
                 if (state.DetectionProgressSeconds >= config.DetectionSeconds)
                 {
                     SecurityTripDirector.ReportCameraDetectionServer(state.CameraComponent, player);
+                    // A meltdown the trip's response started has already cleared every camera.
+                    if (IsSecurityDisabled)
+                        return;
                     state.DetectionProgressSeconds = 0f;
                     inGrace = SecurityTripDirector.IsInGraceServer;
                     // #1741 Y1: a counted trip has locked the camera. A trip that did not lock

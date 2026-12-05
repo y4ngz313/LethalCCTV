@@ -30,6 +30,12 @@ namespace Y4NGZCompany.Facility.Security
         public float SightingLockUntil;
         public bool SightingDroneAlert;
 
+        // Host only, server time, 0 for none: the lock end of this camera's last counted detection
+        // trip while a trip cooldown applies. Until then the camera accrues no detection and trips
+        // nothing. It outlives the lock when the camera leaves the active set, so a camera that
+        // rejoins before it ends gets that same lock back.
+        public float TripCooldownUntil;
+
         // Whether this client's sweep saw the *local* player in the cone, which is
         // not the same question as "is the local player the tracked player":
         // PresentationTrackedPlayer is only the nearest visible crew member, while

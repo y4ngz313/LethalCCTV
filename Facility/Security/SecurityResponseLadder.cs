@@ -6,7 +6,9 @@ namespace Y4NGZCompany.Facility.Security
     /// <summary>
     /// The parsed <c>Trip Responses</c> config (#1741): comma-separated rungs for heat tiers 1, 2, ...
     /// where each rung joins response kinds with '+'. A tier past the last rung repeats the last rung.
-    /// UnityEngine-free so the regression harness runs the production parser.
+    /// <c>meltdown</c> stands in place of <c>shutdown</c>: a rung that names it drops its shutdown and
+    /// runs the meltdown after its other kinds. UnityEngine-free so the regression harness runs the
+    /// production parser.
     /// </summary>
     public sealed class SecurityResponseLadder
     {
@@ -58,14 +60,21 @@ namespace Y4NGZCompany.Facility.Security
                     }
                 }
 
+                if (kinds.Remove(SecurityResponseKind.Meltdown))
+                {
+                    kinds.Remove(SecurityResponseKind.Shutdown);
+                    kinds.Add(SecurityResponseKind.Meltdown);
+                }
+
                 rungs[r] = kinds.Count == 0 ? NoKinds : kinds.ToArray();
             }
 
             return new SecurityResponseLadder(rungs, unknown.ToArray());
         }
 
-        /// <summary>The distinct kinds of the rung for 1-based <paramref name="tier"/>, in written order. A
-        /// tier past the last rung uses the last rung; no rungs or a tier below 1 gives no kinds.</summary>
+        /// <summary>The distinct kinds of the rung for 1-based <paramref name="tier"/>, in written order
+        /// with a meltdown last. A tier past the last rung uses the last rung; no rungs or a tier below 1
+        /// gives no kinds.</summary>
         public IReadOnlyList<SecurityResponseKind> RungKinds(int tier)
         {
             if (_rungs.Length == 0 || tier < 1)
@@ -84,6 +93,8 @@ namespace Y4NGZCompany.Facility.Security
                 kind = SecurityResponseKind.Siren;
             else if (string.Equals(name, "shutdown", StringComparison.OrdinalIgnoreCase))
                 kind = SecurityResponseKind.Shutdown;
+            else if (string.Equals(name, "meltdown", StringComparison.OrdinalIgnoreCase))
+                kind = SecurityResponseKind.Meltdown;
             else
             {
                 kind = default;
