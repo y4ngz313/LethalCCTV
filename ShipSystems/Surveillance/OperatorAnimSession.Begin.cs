@@ -18,13 +18,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (Player == null)
                 return false;
 
-            // Pass B: Prefer the vanilla-faithful PlayableOverlay + SpecialStation path
-            // (unified CameraContainer + ScavengerModelArmsOnly + full TP rig clips, zero
-            // controller swap, zero RigBuilder rebuild, zero shoulder collapse, zero procedural IK).
+            // Use the same station anchor for the operator and every remote copy.
+            if (CCTVOperatorStation.PlayerRootAnchor == null)
+                CCTVOperatorStation.Ensure();
             Transform stationAnchor = CCTVOperatorStation.PlayerRootAnchor;
             if (StationOverlayBridge.TryStartCctvStation(
                     Player,
-                    _isLocal ? stationAnchor : null,
+                    stationAnchor,
                     out object overlayHandle,
                     out string overlayReason))
             {
@@ -97,11 +97,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _radarLookWeight = 0f;
             _stationButtonTapUntil = 0f;
             _joystickSmoothed = Vector2.zero;
-            _joystickPhase.Reset();
-            _lastJoystickMoveAt = Time.unscaledTime;
+            _joystickSteering.Reset();
             _animator = Player != null ? Player.playerBodyAnimator : null;
             _apiEnterSpeedOwned = false;
             CCTVOperatorStation.BeginJoystickSession(Player);
+            StationOverlayBridge.BindHands(handle, Player, CCTVOperatorStation.PlayerRootAnchor, _isLocal, false,
+                () => new StationPose(false, Time.unscaledTime - _interactionsApiStartedAt,
+                    _windingDown ? Time.unscaledTime - _interactionsApiExitStartedAt : 0f,
+                    _stationButtonTapUntil - Time.unscaledTime));
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV][StationOverlay] session_started scope={(_isLocal ? "local" : "remote")} " +
                 $"player={FormatPlayerForLog(Player)} handle={CCTVOperatorInteractionsBridge.FormatHandle(handle)} " +
@@ -123,8 +126,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _windingDown = false;
             _cameraControlActive = false;
             _joystickSmoothed = Vector2.zero;
-            _joystickPhase.Reset();
-            _lastJoystickMoveAt = Time.unscaledTime;
+            _joystickSteering.Reset();
             _animator = useDedicatedLocalViewmodel || Player == null
                 ? null
                 : Player.playerBodyAnimator;

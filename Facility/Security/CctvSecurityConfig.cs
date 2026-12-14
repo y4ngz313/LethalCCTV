@@ -160,7 +160,7 @@ namespace Y4NGZCompany.Facility.Security
 
         private static float ResolveDetectionSecondsForTier(char tier)
         {
-            float fallback = CctvModuleConfig.CctvSecurityDetectionSeconds?.Value ?? 1.5f;
+            float fallback = CctvModuleConfig.CctvSecurityDetectionSeconds?.Value ?? 2.0f;
             switch (char.ToUpperInvariant(tier))
             {
                 case 'D': return CctvModuleConfig.CctvSecurityDetectionSecondsRiskD?.Value ?? fallback;
@@ -174,11 +174,11 @@ namespace Y4NGZCompany.Facility.Security
 
         // The per-landing lottery and trip ladder. Read by the host only, at the roll and on a trip;
         // unbound fallbacks track the bind defaults.
-        internal const string DefaultTripResponses = "drone,drone+mark,drone+siren,shutdown";
+        internal const string DefaultTripResponses = "warning, investigate, alert, burst";
 
         internal static float HeatGraceSeconds => CctvModuleConfig.CctvSecurityHeatGraceSeconds?.Value ?? 10f;
         internal static float CameraTripCooldownSeconds => CctvModuleConfig.CctvSecurityCameraTripCooldownSeconds?.Value ?? 30f;
-        internal static float HeatDecayDelaySeconds => CctvModuleConfig.CctvSecurityHeatDecayDelaySeconds?.Value ?? 60f;
+        internal static float HeatDecayDelaySeconds => CctvModuleConfig.CctvSecurityHeatDecayDelaySeconds?.Value ?? 30f;
         internal static float HeatDecayPerSecond => CctvModuleConfig.CctvSecurityHeatDecayPerSecond?.Value ?? 0.5f;
         internal static bool ShutdownClosesSecurityDoors => CctvModuleConfig.CctvSecurityShutdownClosesSecurityDoors?.Value ?? true;
 

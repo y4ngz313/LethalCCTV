@@ -34,8 +34,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _windingDown = true;
                 _cameraControlActive = false;
                 _radarLookRequested = false;
-                _joystickPhase.SetRequested(Vector2.zero);
+                _joystickSteering.Release();
                 _interactionsApiExitStartedAt = Time.unscaledTime;
+                StationOverlayBridge.TrySetPlaybackSpeed(
+                    _interactionsApiHandle,
+                    StationOverlayBridge.CctvExitClipLengthSeconds / StationOverlayBridge.CctvExitDurationSeconds);
                 if (StationOverlayBridge.TryBeginExit(_interactionsApiHandle, out string overlayExitReason))
                 {
                     SurveillanceBootstrap.Log?.LogInfo(
@@ -53,7 +56,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _active = false;
                 _windingDown = true;
                 _cameraControlActive = false;
-                _joystickPhase.SetRequested(Vector2.zero);
+                _joystickSteering.Release();
                 _interactionsApiExitStartedAt = Time.unscaledTime;
                 CCTVOperatorInteractionsBridge.TrySetBool(
                     _interactionsApiHandle,
@@ -109,6 +112,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             RestoreOperatorPoseTargets();
             RestoreRightArmPresentationScale("abort");
+            if (!_isLocal)
+                RestoreRemoteSpecialAnimationFlags(Player, reason);
         }
 
         private void RestoreApiEnterAnimatorSpeed()
@@ -123,7 +128,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             bool requestStop,
             string stopReasonName)
         {
-            CCTVOperatorStation.ReleaseJoystickSession(Player);
+            PlayerControllerB sessionPlayer = Player;
+            CCTVOperatorStation.ReleaseJoystickSession(sessionPlayer);
             object handle = _interactionsApiHandle;
             if (requestStop && handle != null)
                 StationOverlayBridge.TryStop(handle, stopReasonName);
@@ -143,7 +149,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _radarLookWeight = 0f;
             _stationButtonTapUntil = 0f;
             _joystickSmoothed = Vector2.zero;
-            _joystickPhase.Reset();
+            _joystickSteering.Reset();
+            if (!_isLocal)
+                RestoreRemoteSpecialAnimationFlags(sessionPlayer, reason);
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV][StationOverlay] restored handle={CCTVOperatorInteractionsBridge.FormatHandle(handle)} reason='{reason}'.");
         }
@@ -194,12 +202,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _windingDown = false;
             _cameraControlActive = false;
             _joystickSmoothed = Vector2.zero;
-            _joystickPhase.Reset();
+            _joystickSteering.Reset();
 
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV][ApiPort] restored " +
                 $"handle={CCTVOperatorInteractionsBridge.FormatHandle(handle)} " +
                 $"reason='{reason}' requestStop={requestStop} stopSucceeded={stopSucceeded}.");
+            if (!_isLocal)
+            {
+                RestoreRemoteSpecialAnimationFlags(sessionPlayer, reason);
+            }
             if (_isLocal)
             {
                 MonitorFocus.ReleaseLocalPlayerObstructorsAfterInteractionsApiRestore(
@@ -243,6 +255,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _apiManualArmIkChainsUnavailableLogged = false;
             _apiManualArmIkFirstSolvedLogged = false;
             _apiManualArmIkNextCaptureAttemptAt = 0f;
+        }
+
+        private static void RestoreRemoteSpecialAnimationFlags(PlayerControllerB player, string reason)
+        {
+            if (player == null || string.Equals(reason, "remote-reenter", StringComparison.Ordinal))
+                return;
+
+            try
+            {
+                player.inSpecialInteractAnimation = false;
+                player.enteringSpecialAnimation = false;
+                player.disableSyncInAnimation = false;
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug(
+                    $"[LethalCCTV] Remote operator special-animation flag restore skipped: {ex.Message}");
+            }
         }
 
         private static bool IsFinalSessionEndReason(string reason)

@@ -47,10 +47,9 @@ namespace Y4NGZCompany.Facility.Security.Drone
         /// <see cref="OnBayFreed"/>); else launch from the vanilla vent with the shortest NavMesh path while a slot is free;
         /// else retarget the nearest live drone. <paramref name="context"/> is appended to the log line. Returns the kind
         /// the fleet decided on, or <see cref="DroneFleetActionKind.None"/> on a client, for a refused dispatch, when there
-        /// is no drone to send, or when the drone to retarget is gone. A launch that fails after the decision still
-        /// returns its launch kind.
+        /// is no drone to send, or when the drone to retarget is gone. A bay launch counts once its opening sequence starts.
         /// </summary>
-        internal static DroneFleetActionKind Dispatch(ulong targetPlayerIndex, Vector3 position, string context = null)
+        internal static DroneFleetActionKind Dispatch(ulong targetPlayerIndex, Vector3 position, string context = null, bool investigation = false)
         {
             if (!CctvNetworkRole.IsServer())
                 return DroneFleetActionKind.None;
@@ -64,15 +63,17 @@ namespace Y4NGZCompany.Facility.Security.Drone
             int maxAlive = SecurityDroneSettings.MaxAlive;
             int queuedBefore = Model.QueuedCount;
             _ventCostFrom = position;
-            DroneFleetAction action = Model.Dispatch(targetPlayerIndex, ToPoint(position), maxAlive, Time.time, request, VentCost);
+            DroneFleetAction action = Model.Dispatch(targetPlayerIndex, ToPoint(position), maxAlive, Time.time, request, VentCost, investigation);
             switch (action.Kind)
             {
                 case DroneFleetActionKind.Launch:
                     Log($"{request} -> launch from bay {action.BayId} as {SecurityDroneMath.FeedLabel(action.Slot)} (live {Model.LiveCount}/{maxAlive}).");
-                    ExecuteLaunch(action, targetPlayerIndex, position);
+                    if (!ExecuteLaunch(action, targetPlayerIndex, position, investigation))
+                        return DroneFleetActionKind.None;
                     break;
                 case DroneFleetActionKind.LaunchFromVent:
-                    ExecuteVentLaunch(action, targetPlayerIndex, position, request, maxAlive);
+                    if (!ExecuteVentLaunch(action, targetPlayerIndex, position, request, maxAlive))
+                        return DroneFleetActionKind.None;
                     break;
                 case DroneFleetActionKind.Retarget:
                     if (Drones.TryGetValue(action.DroneId, out SecurityDroneAI drone) && drone != null)
@@ -359,7 +360,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
         // Internals
         // ------------------------------------------------------------------
 
-        private static void ExecuteLaunch(DroneFleetAction action, ulong targetPlayerIndex, Vector3 goal)
+        private static bool ExecuteLaunch(DroneFleetAction action, ulong targetPlayerIndex, Vector3 goal, bool investigation = false)
         {
             int slot = action.Slot;
             SecurityDroneBay bay = FindBay(action.BayId);
@@ -367,37 +368,43 @@ namespace Y4NGZCompany.Facility.Security.Drone
             {
                 Model.CancelLaunch(slot);
                 Log($"Launch from bay {action.BayId} cancelled: the bay is gone.");
-                return;
+                return false;
             }
 
             int round = _roundGeneration;
             int recall = _recallGeneration;
             bool started = bay.ServerRunSequence(
                 SecurityDroneMath.BayOpenLeadSeconds,
-                () => SpawnFromBay(bay, slot, targetPlayerIndex, goal, round, recall),
+                () =>
+                {
+                    if (!SpawnFromBay(bay, slot, targetPlayerIndex, goal, round, recall) && investigation &&
+                        round == _roundGeneration && recall == _recallGeneration && CctvNetworkRole.IsServer())
+                        SecurityTripDirector.IncidentCue(goal, alert: false);
+                },
                 SecurityDroneMath.BayCloseDelaySeconds);
             if (!started)
             {
                 Model.CancelLaunch(slot);
                 Log($"Launch from bay {action.BayId} cancelled: the bay could not run its sequence.");
             }
+            return started;
         }
 
-        private static void SpawnFromBay(SecurityDroneBay bay, int slot, ulong targetPlayerIndex, Vector3 goal, int round, int recall)
+        private static bool SpawnFromBay(SecurityDroneBay bay, int slot, ulong targetPlayerIndex, Vector3 goal, int round, int recall)
         {
             // A reset already dropped the reservation with the rest of the model.
             if (round != _roundGeneration)
-                return;
+                return false;
             if (recall != _recallGeneration)
             {
                 Model.CancelLaunch(slot);
                 Log($"Launch of {SecurityDroneMath.FeedLabel(slot)} cancelled by a recall.");
-                return;
+                return false;
             }
             if (!CctvNetworkRole.IsServer() || bay == null || RoundManager.Instance == null || SecurityDroneAssets.DroneEnemyType == null)
             {
                 Model.CancelLaunch(slot);
-                return;
+                return false;
             }
 
             try
@@ -412,7 +419,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 {
                     Model.CancelLaunch(slot);
                     Log($"Launch of {SecurityDroneMath.FeedLabel(slot)} from bay {bay.NetworkObjectId} failed: no spawned object.");
-                    return;
+                    return false;
                 }
 
                 SecurityDroneAI drone = networkObject.GetComponent<SecurityDroneAI>();
@@ -421,7 +428,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
                     networkObject.Despawn(true);
                     Model.CancelLaunch(slot);
                     Log($"Launch of {SecurityDroneMath.FeedLabel(slot)} from bay {bay.NetworkObjectId} failed: no SecurityDroneAI.");
-                    return;
+                    return false;
                 }
 
                 ulong id = networkObject.NetworkObjectId;
@@ -429,17 +436,19 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 Drones[id] = drone;
                 drone.ServerInitialize(bay, slot, targetPlayerIndex, goal, launching: true);
                 Log($"Launched drone #{id} as {SecurityDroneMath.FeedLabel(slot)} from bay {bay.NetworkObjectId} toward player {FormatPlayer(targetPlayerIndex)} at {FormatPoint(goal)}.");
+                return true;
             }
             catch (Exception e)
             {
                 Model.CancelLaunch(slot);
                 SurveillanceBootstrap.Log?.LogWarning($"[SecurityDrone] Launch of {SecurityDroneMath.FeedLabel(slot)} failed: {e}");
+                return false;
             }
         }
 
         // #1741 X2: host only. RoundManager.SpawnEnemyGameObject is the NGO spawn every peer receives; the vent plays its
         // vanilla open through EnemyVent.OpenVentClientRpc. No open lead: a vanilla vent opens as its enemy spawns.
-        private static void ExecuteVentLaunch(DroneFleetAction action, ulong targetPlayerIndex, Vector3 goal, string request, int maxAlive)
+        private static bool ExecuteVentLaunch(DroneFleetAction action, ulong targetPlayerIndex, Vector3 goal, string request, int maxAlive)
         {
             int slot = action.Slot;
             int ventIndex = action.VentIndex;
@@ -447,7 +456,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
             {
                 Model.CancelLaunch(slot);
                 Log($"{request} -> vent {ventIndex} cancelled: the vent or its floor node is gone.");
-                return;
+                return false;
             }
 
             Log($"{request} -> vent {ventIndex} at {FormatPoint(spawn)} as {SecurityDroneMath.FeedLabel(slot)} (live {Model.LiveCount}/{maxAlive}).");
@@ -459,7 +468,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 {
                     Model.CancelLaunch(slot);
                     Log($"Launch of {SecurityDroneMath.FeedLabel(slot)} from vent {ventIndex} failed: no spawned object.");
-                    return;
+                    return false;
                 }
 
                 SecurityDroneAI drone = networkObject.GetComponent<SecurityDroneAI>();
@@ -468,7 +477,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
                     networkObject.Despawn(true);
                     Model.CancelLaunch(slot);
                     Log($"Launch of {SecurityDroneMath.FeedLabel(slot)} from vent {ventIndex} failed: no SecurityDroneAI.");
-                    return;
+                    return false;
                 }
 
                 // OpenVentClientRpc clears occupied, which would cancel the vanilla spawn an occupied vent is holding.
@@ -482,11 +491,13 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 Drones[id] = drone;
                 drone.ServerInitialize(null, slot, targetPlayerIndex, goal, launching: true, ventIndex, spawn);
                 Log($"Launched drone #{id} as {SecurityDroneMath.FeedLabel(slot)} from vent {ventIndex} toward player {FormatPlayer(targetPlayerIndex)} at {FormatPoint(goal)}.");
+                return true;
             }
             catch (Exception e)
             {
                 Model.CancelLaunch(slot);
                 SurveillanceBootstrap.Log?.LogWarning($"[SecurityDrone] Launch of {SecurityDroneMath.FeedLabel(slot)} from vent {ventIndex} failed: {e}");
+                return false;
             }
         }
 

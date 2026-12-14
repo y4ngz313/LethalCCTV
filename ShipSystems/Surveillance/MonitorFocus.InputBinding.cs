@@ -30,7 +30,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static bool TryBindInputActions()
         {
-            RadarTargetSync.Initialize();
             CCTVStationEvents.ChairEntered -= OnRadarSyncChairEntered;
             CCTVStationEvents.ChairExited -= OnRadarSyncChairExited;
             CCTVStationEvents.ChairEntered += OnRadarSyncChairEntered;
@@ -71,7 +70,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVStationEvents.ChairExited -= OnRadarSyncChairExited;
             InputSystem.onActionChange -= OnFocusBindingsChanged;
             OnRadarSyncChairExited(null);
-            RadarTargetSync.Shutdown();
             if (_inputActions == null)
                 return;
 
@@ -102,6 +100,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _inputActions.PingMarker.performed -= OnPingMarkerPerformed;
             _inputActions.WalkiePushToTalk.performed -= OnWalkiePushToTalkPerformed;
             _inputActions.WalkiePushToTalk.canceled -= OnWalkiePushToTalkCanceled;
+            _inputActions.RadarZoomPreset.performed -= OnRadarZoomPresetPerformed;
         }
 
         /// <summary>The focus-mode actions read outside the binding lifecycle, named without the InputUtils type.</summary>
@@ -120,6 +119,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RadarHold,
             ZoomIn,
             ZoomOut,
+            RadarZoomPreset,
         }
 
         /// <summary>
@@ -154,6 +154,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case FocusAction.RadarHold: return actions.RadarHold;
                 case FocusAction.ZoomIn: return actions.ZoomIn;
                 case FocusAction.ZoomOut: return actions.ZoomOut;
+                case FocusAction.RadarZoomPreset: return actions.RadarZoomPreset;
                 default: return null;
             }
         }
@@ -174,6 +175,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _inputActions.PingMarker.performed += OnPingMarkerPerformed;
             _inputActions.WalkiePushToTalk.performed += OnWalkiePushToTalkPerformed;
             _inputActions.WalkiePushToTalk.canceled += OnWalkiePushToTalkCanceled;
+            _inputActions.RadarZoomPreset.performed += OnRadarZoomPresetPerformed;
         }
     }
 }

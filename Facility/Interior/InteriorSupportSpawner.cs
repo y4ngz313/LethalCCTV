@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using DunGen;
@@ -78,6 +78,7 @@ namespace Y4NGZCompany.Facility.Interior
         {
             Y4NGZCompany.Facility.Cameras.CameraReservationQueue.Commit(outcome);
             AuthoredPlacementRoundReport.NotifyHostFixturePassComplete();
+            Y4NGZCompany.Facility.Cameras.SupportCameraSync.CompleteHostPass();
         }
 
         /// <summary>Contract fixtures plan from the landing on. A support pass that has

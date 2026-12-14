@@ -18,14 +18,17 @@ namespace Y4NGZCompany.Facility.Security
         internal float WindowSeconds;
         internal float LockUntil;
         internal bool DroneAlert;
+        // Player slots the host has already counted. Clients filter these out of a shared scan.
+        internal ulong ExcludedSlots;
 
-        internal CctvSightingEntry(int cameraIndex, float onsetAt, float windowSeconds, float lockUntil, bool droneAlert)
+        internal CctvSightingEntry(int cameraIndex, float onsetAt, float windowSeconds, float lockUntil, bool droneAlert, ulong excludedSlots)
         {
             CameraIndex = cameraIndex;
             OnsetAt = onsetAt;
             WindowSeconds = windowSeconds;
             LockUntil = lockUntil;
             DroneAlert = droneAlert;
+            ExcludedSlots = excludedSlots;
         }
 
         public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter
@@ -35,11 +38,12 @@ namespace Y4NGZCompany.Facility.Security
             serializer.SerializeValue(ref WindowSeconds);
             serializer.SerializeValue(ref LockUntil);
             serializer.SerializeValue(ref DroneAlert);
+            serializer.SerializeValue(ref ExcludedSlots);
         }
 
         public bool Equals(CctvSightingEntry other)
             => CameraIndex == other.CameraIndex && OnsetAt == other.OnsetAt
                && WindowSeconds == other.WindowSeconds && LockUntil == other.LockUntil
-               && DroneAlert == other.DroneAlert;
+               && DroneAlert == other.DroneAlert && ExcludedSlots == other.ExcludedSlots;
     }
 }

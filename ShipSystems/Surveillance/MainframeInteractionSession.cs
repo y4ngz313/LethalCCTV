@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using GameNetcodeStuff;
+using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
@@ -97,6 +98,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static bool IsAnyLocalSessionActive =>
             _activeLocalSession != null && _activeLocalSession.IsActive;
 
+        internal static bool IsLocalSessionActiveFor(PlayerControllerB player)
+        {
+            MainframeInteractionSession session = _activeLocalSession;
+            return player != null && session != null && session._active && ReferenceEquals(session._player, player);
+        }
+
         internal static bool WasActiveThisFrame => _lastActiveFrame == Time.frameCount;
 
         /// <summary>Terminal keystrokes (typed characters, arrows, Enter) route into the active
@@ -104,8 +111,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void NotifyScreenKeystroke(int fingerIndex, float strength)
         {
             MainframeInteractionSession session = _activeLocalSession;
-            if (session == null || !session.IsActive)
+            if (session == null || !session.IsActive || session._exitingOverlay)
                 return;
+
+            ulong mainframeNetId = session._mainframe != null ? session._mainframe.NetworkObjectId : 0UL;
+            CCTVOperatorAnimSync.NotifyLocalMainframeKeystroke(session._player, mainframeNetId);
 
             if (session._stationOverlayMode)
             {
@@ -230,6 +240,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 {
                     _stationOverlayMode = true;
                     _stationOverlayHandle = overlayHandle;
+                    StationOverlayBridge.BindHands(overlayHandle, player, _playerRootAnchor, true, true,
+                        () => new StationPose(true, Time.unscaledTime - _startedAt,
+                            _exitingOverlay ? Time.unscaledTime - _overlayExitStartedAt : 0f));
                     _seatedLocalSession = this;
 
                     CapturePlayerControlState();
@@ -245,7 +258,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     player.inSpecialInteractAnimation = true;
                     player.enteringSpecialAnimation = false;
 
-                    CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
+                    CCTVOperatorAnimSync.SendMainframeEnter(
+                        player,
+                        _sessionYaw,
+                        _mainframe != null ? _mainframe.NetworkObjectId : 0UL);
                     _screen.BeginTerminalSession(_camera);
 
                     SurveillanceBootstrap.Log?.LogInfo(
@@ -270,7 +286,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 HoldHudForSession();
                 CCTVOperatorAnimSync.ResolveVanillaTerminalAnimation(out _enterTrigger, out _stopTrigger);
                 EnterSpecialAnimation();
-                CCTVOperatorAnimSync.SendMainframeEnter(player, _sessionYaw);
+                CCTVOperatorAnimSync.SendMainframeEnter(
+                    player,
+                    _sessionYaw,
+                    _mainframe != null ? _mainframe.NetworkObjectId : 0UL);
                 _arms = new MainframeTypingArms(_root);
                 if (!_arms.Begin(player))
                     _arms = null;
@@ -333,14 +352,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return;
                 }
 
-                // Crossfade Layer 0 (Enter, 1.15s) -> Layer 1 (Idle) cleanly over 1.02..1.15s
-                float elapsed = Mathf.Max(0f, Time.unscaledTime - _startedAt);
-                const float fadeStart = 1.02f;
-                float idleBlend = elapsed <= fadeStart
-                    ? 0f
-                    : Mathf.Clamp01((elapsed - fadeStart) / Mathf.Max(0.01f, StationOverlayBridge.MainframeEnterDurationSeconds - fadeStart));
-                StationOverlayBridge.TrySetLayerWeight(_stationOverlayHandle, StationOverlayBridge.MainframeLayerEnter, 1f - idleBlend);
-                StationOverlayBridge.TrySetLayerWeight(_stationOverlayHandle, StationOverlayBridge.MainframeLayerIdle, idleBlend);
+                float idleBlend = StationOverlayBridge.BlendEntry(
+                    _stationOverlayHandle, Time.unscaledTime - _startedAt, keyboard: true);
 
                 // Smoothly blend Layer 2 (Typing) while user is actively typing
                 float dt = Mathf.Max(Time.unscaledDeltaTime, 1f / 240f);
@@ -397,6 +410,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _exitingOverlay = true;
                 _overlayExitStartedAt = Time.unscaledTime;
                 _pendingExitReason = reason;
+                _mainframe?.ReleaseOperatorClaim();
+                if (_player != null)
+                {
+                    CCTVOperatorAnimSync.SendMainframeExit(
+                        _player,
+                        _mainframe != null ? _mainframe.NetworkObjectId : 0UL);
+                }
                 ReleaseHudForSession();
                 if (_screen != null)
                     _screen.EndTerminalSession(reason ?? "session-ended");
@@ -426,7 +446,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 if (_stationOverlayHandle != null)
                 {
-                    if (!_exitingOverlay)
+                    if (!_exitingOverlay || StationOverlayBridge.IsActive(_stationOverlayHandle))
                     {
                         StationOverlayBridge.TryStop(
                             _stationOverlayHandle,
@@ -441,8 +461,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         TryTriggerPlayerAnimator(player, _stopTrigger);
                     RestoreSpecialAnimation(player);
                     RestorePlayerControl(player);
-                    CCTVOperatorAnimSync.SendMainframeExit(player);
+                    if (!_exitingOverlay)
+                    {
+                        CCTVOperatorAnimSync.SendMainframeExit(
+                            player,
+                            _mainframe != null ? _mainframe.NetworkObjectId : 0UL);
+                    }
                 }
+                if (!_exitingOverlay)
+                    _mainframe?.ReleaseOperatorClaim();
 
                 _arms?.Stop(reason);
                 _arms = null;
@@ -850,6 +877,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (_mainframe.IsLockedOut)
                 return "lockout";
+
+            if (!_exitingOverlay &&
+                _mainframe.IsSpawned &&
+                NetworkManager.Singleton != null &&
+                NetworkManager.Singleton.IsListening &&
+                _mainframe.IsOccupiedByOther(_player))
+            {
+                return "occupied-by-other";
+            }
 
             try
             {

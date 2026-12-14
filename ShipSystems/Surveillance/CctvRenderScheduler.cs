@@ -20,15 +20,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// animation cannot turn into a per-frame render.
     ///
     /// Unfocused budget: while the local player is not at the station
-    /// (<see cref="MonitorFocus.IsFocused"/> false), every wait is raised to one period of
-    /// <c>Unmanned Idle Render Hz</c> (1 s when that is 0), and no producer renders until that
-    /// period has passed since the last manual render of any producer, so the unmanned ship
-    /// monitors together stay within that rate.
+    /// (<see cref="MonitorFocus.IsFocused"/> false), every producer's wait is raised to
+    /// <see cref="CctvRenderQueue.UnfocusedFloorEligibleFraction"/> of one period of
+    /// <c>Unmanned Idle Render Hz</c> (1 s when that is 0), counted from that producer's own
+    /// last render, so with nobody at the station each ship monitor stays within that rate on
+    /// its own. While another player is seated (<see cref="CCTVMonitorFeedSync.HasOperator"/>)
+    /// the producers share that one period, as one budget.
     ///
     /// Fairness: eligible requests are served oldest-eligible first, ties by
     /// <see cref="CctvRenderClient"/> order, so with three producers every eligible request is
-    /// served within three frames while in station focus; unfocused, requests also wait out the
-    /// shared floor. A request stays pending until it is served or cancelled,
+    /// served within three frames. A request stays pending until it is served or cancelled,
     /// so a delayed snapshot still lands; producers keep their own dirty flags until their
     /// render callback actually runs. The request state and selection live in
     /// <see cref="CctvRenderQueue"/>.
@@ -111,12 +112,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 float floorSeconds = CctvRenderQueue.ResolveUnfocusedFloorSeconds(
                     MonitorFocus.IsFocused,
                     QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
+                bool sharedFloor = CCTVMonitorFeedSync.HasOperator;
 
                 // A callback that finds nothing to render does not spend the frame's
                 // render, so the next-oldest request gets it. Bounded by ClientCount.
                 for (int attempt = 0; attempt < ClientCount; attempt++)
                 {
-                    int chosen = Queue.SelectForFrame(now, frame, floorSeconds);
+                    int chosen = Queue.SelectForFrame(now, frame, floorSeconds, sharedFloor);
                     if (chosen < 0)
                         break;
                     if (Serve(chosen, now, frame))

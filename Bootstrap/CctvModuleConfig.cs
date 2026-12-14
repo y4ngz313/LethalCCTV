@@ -1,5 +1,6 @@
 ﻿using BepInEx.Configuration;
 using BepInEx.Logging;
+using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.ShipSystems.Surveillance;
 
@@ -92,6 +93,7 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<bool> CctvSecurityShutdownClosesSecurityDoors;
 
         internal static ConfigEntry<float> MainframeAudioVolume;
+        internal static ConfigEntry<float> IntercomVolume;
         internal static ConfigEntry<float> MainframeSpawnSuppressMinutes;
         internal static ConfigEntry<float> MainframeScrapScanCooldownSeconds;
         internal static ConfigEntry<MainframeActionDifficulty> MainframeActionDifficultyLogin;
@@ -114,25 +116,25 @@ namespace Y4NGZCompany.Bootstrap
                 MainframeSection,
                 "Enabled",
                 true,
-                "Places the security mainframe in the facility, which players can hack to shut security down. On by default; when off there is no mainframe, cameras and alarms still work, and the only way to stop a camera is to break it. Host decides.");
+                "Places a mainframe players can hack to disable security, even on landings with no active cameras. A failed login locks the terminal and can raise heat if security is active. Cancelling adds no heat. Host decides.");
 
             CompanyStashesEnabled = config.Bind(
                 CompanyStashesSection,
                 "Enabled",
                 true,
-                "Places code-locked Company Stashes full of loot in the facility. On by default. Host decides.");
+                "Places code-locked Storage Lockers full of loot in the facility. On by default. Host decides.");
 
             StashLootRolls = config.Bind(
                 CompanyStashesSection,
                 "Loot Rolls",
                 2,
-                "How many extra items each Company Stash draws from Loot Pool on top of its guaranteed gold bar. At the default of 2 every stash holds the gold bar plus two draws; 0 leaves only the gold bar. Host decides.");
+                "Base item draws each Storage Locker rolls when unlocked, scaled up automatically on higher-risk moons (at the default of 2: 2 items on Risk D/C, 2-3 on Risk B, 3 on Risk A, and 3-4 on Risk S/S+). Setting this to 0 disables locker loot. Host decides.");
 
             StashLootPool = config.Bind(
                 CompanyStashesSection,
                 "Loot Pool",
                 StashLootPools.Default,
-                "Items a Company Stash can draw for Loot Rolls, as entries split by semicolons, each written Name|weight|count: the item's in-game name, how likely it is next to the other entries (bigger is more likely), and how many copies one draw gives. Weight and count must be whole numbers above 0; an entry that breaks that is ignored. A name that is not in the game is skipped and the other weights carry on, so items from other mods are safe to list. Draws are with replacement, so one entry can come up twice, and 2 draws are not 2 items when a count is above 1. The default is extra gold bars and Y4NGZUpgrades token coins as the common finds and Better Armory weapons as the rest; a pool that exactly equals an earlier shipped default is replaced by the current default at every start (the retired Heavy Caliber Rounds name counts as Rifle Rounds), and any other edit keeps your pool. Host decides.");
+                "Items a Storage Locker can draw for Loot Rolls, as entries split by semicolons, each written Name|weight|count: the item's in-game name, how likely it is next to the other entries (bigger is more likely), and how many copies one draw gives. Weight and count must be whole numbers above 0; an entry that breaks that is ignored. A name that is not in the game is skipped and the other weights carry on, so items from other mods are safe to list. While left at the shipped default, each moon risk tier automatically selects its curated risk-scaled loot table (curated vanilla valuables, Y4NGZUpgrades tokens, Better Armory weapons and ammo, and utility gear, with Gold bars restricted to a rare jackpot on Risk A and S moons); editing this value applies your custom pool instead. Host decides.");
 
             StashMinimumRiskD = BindStashCount(config, "Minimum Stashes - Risk D", 1, true, "moons rated D", "Maximum Stashes - Risk D");
             StashMaximumRiskD = BindStashCount(config, "Maximum Stashes - Risk D", 4, false, "moons rated D", "Minimum Stashes - Risk D");
@@ -275,13 +277,13 @@ namespace Y4NGZCompany.Bootstrap
             CctvSecurityDetectionSeconds = config.Bind(
                 SecuritySystemsSection,
                 "Detection Seconds - Unknown Risk",
-                1.5f,
+                2.0f,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security, on moons whose risk level is not recognised; the mod adds a quarter on top, so the default of 1.5 takes about 1.9 seconds. The five Detection Seconds - Risk settings start at this value when the file is first created. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security, on moons whose risk level is not recognised; the mod adds a quarter on top, so the default of 2 takes 2.5 seconds of scan (3 seconds from first sight). The five Detection Seconds - Risk settings start at this value when the file is first created. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 5f)));
 
             // Each tier's default is the Detection Seconds - Unknown Risk key *as it
-            // currently stands in this profile*, not the shipped 1.5 - that key is bound above,
+            // currently stands in this profile*, not a hard-coded constant - that key is bound above,
             // so a player who already dialled it in has that value adopted by all five
             // tiers on the first run that writes them, and an untouched config keeps the
             // shipped behaviour. Either way the only change to time-to-trip is the global
@@ -292,7 +294,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk D",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security on moons rated D; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security on moons rated D; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 2 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskC = config.Bind(
@@ -300,7 +302,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk C",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security on moons rated C; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security on moons rated C; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 2 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskB = config.Bind(
@@ -308,7 +310,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk B",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security on moons rated B; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security on moons rated B; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 2 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskA = config.Bind(
@@ -316,7 +318,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk A",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security on moons rated A; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security on moons rated A; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 2 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecurityDetectionSecondsRiskS = config.Bind(
@@ -324,7 +326,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Detection Seconds - Risk S",
                 detectionSecondsDefault,
                 new ConfigDescription(
-                    "How long a watching camera must see a player without a break before it trips security on moons rated S; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 1.5 seconds on a new file. Host decides.",
+                    "How long a watching camera must scan a player after the 0.5-second wake chirp before it trips security on moons rated S; the mod adds a quarter on top. It starts at the same value as Detection Seconds - Unknown Risk, 2 seconds on a new file. Host decides.",
                     new AcceptableValueRange<float>(0.25f, 15f)));
 
             CctvSecuritySpottingAlertEnabled = config.Bind(
@@ -346,7 +348,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Duration Seconds",
                 10f,
                 new ConfigDescription(
-                    "How long the siren sounds when a trip's response includes siren; another siren response while it sounds starts the time again. At the default of 10 the siren stops 10 seconds after the last siren response. Host decides.",
+                    "Seconds for a siren response. Another siren response restarts this timer. The default burst response always lasts three seconds and cannot be extended. Host decides.",
                     new AcceptableValueRange<float>(3f, 120f)));
 
             CctvSecurityHeatGraceSeconds = config.Bind(
@@ -362,13 +364,13 @@ namespace Y4NGZCompany.Bootstrap
                 "Camera Trip Cooldown Seconds",
                 30f,
                 new ConfigDescription(
-                    "Seconds after a camera trips security before that same camera can trip it again; its lens stays solid red until then. Other cameras only wait for Heat Grace Seconds. At the default of 30 the camera that caught a player rests for half a minute; 0 turns the rest off. Host decides.",
+                    "Seconds a camera rests after catching a player. It must also lose sight of that player before it can catch them again. Other cameras only wait for Heat Grace Seconds. Host decides.",
                     new AcceptableValueRange<float>(0f, 300f)));
 
             CctvSecurityHeatDecayDelaySeconds = config.Bind(
                 SecuritySystemsSection,
                 "Heat Decay Delay Seconds",
-                60f,
+                30f,
                 new ConfigDescription(
                     "Seconds without a trip before security heat starts to fall. Host decides.",
                     new AcceptableValueRange<float>(0f, 600f)));
@@ -400,7 +402,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Blackout Seconds",
                 5f,
                 new ConfigDescription(
-                    "While the siren sounds the facility lights stay out, for at least this many seconds. At the default of 5 even a very short siren keeps the lights off for 5 seconds. Your own setting.",
+                    "Minimum seconds the lights stay out during a siren response. The default burst response leaves power alone. Your own setting.",
                     new AcceptableValueRange<float>(0f, 8f)));
 
             MainframeAudioVolume = config.Bind(
@@ -412,6 +414,16 @@ namespace Y4NGZCompany.Bootstrap
                     new AcceptableValueRange<float>(
                         MainframeAudioPolicy.MinVolumeSetting,
                         MainframeAudioPolicy.MaxVolumeSetting)));
+
+            IntercomVolume = config.Bind(
+                MainframeSection,
+                "Intercom Volume",
+                CctvCameraSpeakerPolicy.DefaultVolume,
+                new ConfigDescription(
+                    "How loud another player's mainframe intercom plays from the facility camera speakers, from 0 (silent) to 2 (twice as loud). The default is 1. Your own setting.",
+                    new AcceptableValueRange<float>(
+                        CctvCameraSpeakerPolicy.MinVolume,
+                        CctvCameraSpeakerPolicy.MaxVolume)));
 
             MainframeSpawnSuppressMinutes = config.Bind(
                 MainframeSection,
@@ -430,7 +442,7 @@ namespace Y4NGZCompany.Bootstrap
                     new AcceptableValueRange<float>(0f, 600f)));
 
             MainframeActionDifficultyLogin = BindActionDifficulty(config, "Action Difficulty - Login", MainframeActionDifficulty.Easy, "logging in");
-            MainframeActionDifficultyOpenStashes = BindActionDifficulty(config, "Action Difficulty - Open Stashes", MainframeActionDifficulty.Medium, "opening the Company Stashes");
+            MainframeActionDifficultyOpenStashes = BindActionDifficulty(config, "Action Difficulty - Open Stashes", MainframeActionDifficulty.Medium, "opening the Storage Lockers");
             MainframeActionDifficultySecurityOff = BindActionDifficulty(config, "Action Difficulty - Security Off", MainframeActionDifficulty.Hard, "turning security off");
             MainframeActionDifficultyScrapScan = BindActionDifficulty(config, "Action Difficulty - Scrap Scan", MainframeActionDifficulty.Hard, "the scrap scan");
             MainframeActionDifficultyEntranceBeacon = BindActionDifficulty(config, "Action Difficulty - Entrance Beacon", MainframeActionDifficulty.Medium, "the entrance beacon");
@@ -455,7 +467,7 @@ namespace Y4NGZCompany.Bootstrap
                 "Wall Alarm Volume",
                 0.85f,
                 new ConfigDescription(
-                    "How loud the wall alarm sirens are, from 0 (silent) to 1 (full volume). The default is 0.85. Your own setting.",
+                    "Volume of the nearest audible wall siren, from 0 (silent) to 1 (full volume). The default is 0.85. Your own setting.",
                     new AcceptableValueRange<float>(0f, 1f)));
 
             CctvSecurityAlarmCooldownSeconds = config.Bind(
@@ -463,14 +475,14 @@ namespace Y4NGZCompany.Bootstrap
                 "Alarm Cooldown Seconds",
                 60f,
                 new ConfigDescription(
-                    "Seconds after a siren ends before a trip can sound the siren again; detection and the other trip responses are not paused. At the default of 60 the siren rests for a minute; 0 turns the pause off. Host decides.",
+                    "Seconds after a siren or burst ends before another can sound. A new burst also requires heat to have fallen below 75. Other responses continue during the cooldown. Host decides.",
                     new AcceptableValueRange<float>(0f, 600f)));
 
             CctvSecurityAlarmAwarenessPingEnabled = config.Bind(
                 SecuritySystemsSection,
                 "Alarm Noise Enabled",
                 true,
-                "When the siren starts, it makes one loud noise where security was tripped (the camera, or the mainframe after a failed hack), which monsters within Alarm Noise Range can hear and may come to check out; each monster decides for itself and none is forced to go there. On by default. Host decides.");
+                "Adds a noise monsters can investigate where a siren response starts. Alarm Noise settings only affect siren responses. The alert response makes its own local noise and burst adds none. Host decides.");
 
             CctvSecurityAlarmAwarenessPingRange = config.Bind(
                 SecuritySystemsSection,
@@ -507,8 +519,8 @@ namespace Y4NGZCompany.Bootstrap
             ConfigFile config, string key, int defaultValue, bool isMinimum, string moons, string pairedKey)
         {
             string description = isMinimum
-                ? $"The fewest Company Stashes placed on {moons}; at the default of {defaultValue} each round on those moons has at least {defaultValue} stashes. If it is above {pairedKey}, that maximum is raised to match, and setting both to 0 means no stashes on these moons. Host decides."
-                : $"The most Company Stashes placed on {moons}; at the default of {defaultValue} each round on those moons has at most {defaultValue} stashes. It is never lower than {pairedKey}, and setting both to 0 means no stashes on these moons. Host decides.";
+                ? $"The fewest Storage Lockers placed on {moons}; at the default of {defaultValue} each round on those moons has at least {defaultValue} lockers. If it is above {pairedKey}, that maximum is raised to match, and setting both to 0 means no lockers on these moons. Host decides."
+                : $"The most Storage Lockers placed on {moons}; at the default of {defaultValue} each round on those moons has at most {defaultValue} lockers. It is never lower than {pairedKey}, and setting both to 0 means no lockers on these moons. Host decides.";
             return config.Bind(
                 CompanyStashesSection,
                 key,
@@ -537,7 +549,7 @@ namespace Y4NGZCompany.Bootstrap
                 SecuritySystemsSection,
                 key,
                 Y4NGZCompany.Facility.Security.CctvSecurityConfig.DefaultTripResponses,
-                $"What camera security does each time it is tripped on {moons}, written as comma-separated steps for heat tiers 1 to 4 where each step joins drone, mark, siren and shutdown with +. meltdown in place of shutdown starts a FacilityMeltdown meltdown, best on the fourth step, and acts as shutdown when FacilityMeltdown is not installed or cannot start one. Host decides.");
+                $"Responses on {moons} at 25, 50, 75 and 100 heat. Separate steps with commas and combine responses with +. By default warning gives a cue, investigate sends a drone to the incident or gives a local warning, alert makes a noise nearby monsters can investigate, and burst sounds a three-second alarm without a blackout or lockdown. You can also choose drone, mark, siren, shutdown or meltdown. If FacilityMeltdown cannot start a meltdown, shutdown takes its place. Host decides.");
         }
 
         private static ConfigEntry<MainframeActionDifficulty> BindActionDifficulty(

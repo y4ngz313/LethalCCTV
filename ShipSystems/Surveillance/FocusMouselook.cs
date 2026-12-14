@@ -70,7 +70,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!MonitorFocus.IsStationCameraControlActive) return;
 
             // 3. Only facility feeds accept mounted-camera mouselook.
-            if (MonitorFocus.IsBodycamFeedActive) return;
+            if (MonitorFocus.IsBodycamFeedActive || MonitorFocus.IsStationRadarLookActive) return;
 
             CCTVCamera holder = QuadCameraAssignment.GetBoundCamera(MonitorFocus.ActiveSlot);
             if (holder == null || holder.Cam == null) return;

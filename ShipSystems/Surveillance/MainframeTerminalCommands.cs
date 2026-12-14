@@ -36,10 +36,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// <summary>The OS menu rows, in display order. Rows 1-5 are the server-run actions.</summary>
     internal static class MainframeTerminalMenu
     {
-        internal const int RowCount = 8;
+        internal const int RowCount = 9;
         internal const int LockerCodesRow = 6;
         internal const int LogOutRow = 7;
         internal const int IntercomRow = 8;
+        internal const int CamerasRow = 9;
 
         private static readonly string[] Labels =
         {
@@ -50,7 +51,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             "SPAWN SUPPRESSION",
             "LOCKER CODES",
             "LOG OUT",
-            "INTERCOM"
+            "INTERCOM",
+            "CAMERAS"
         };
 
         private static readonly MainframeAction[] RowActions =
@@ -73,7 +75,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             new[] { "SPAWN", "SUPPRESS", "SUPPRESSION", "SPAWN SUPPRESSION" },
             new[] { "CODES", "CODE", "LOCKER CODES" },
             new[] { "LOGOUT", "LOG OUT" },
-            new[] { "INTERCOM" }
+            new[] { "INTERCOM" },
+            new[] { "CAMERAS", "CAMERA", "CAM", "CAMS", "CCTV", "FEEDS" }
         };
 
         internal static string Label(int row) =>
@@ -175,10 +178,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static bool IsAllowed(char upper) =>
             (upper >= 'A' && upper <= 'Z') || (upper >= '0' && upper <= '9') || upper == ' ';
 
-        /// <summary>The INTERCOM prompt takes no characters (V is the push-to-talk key); every
-        /// other page types as <see cref="IsAllowed(char)"/> says.</summary>
+        /// <summary>The INTERCOM and CAMERAS prompts take no characters (V is the push-to-talk key on INTERCOM;
+        /// A/D cycle facility feeds on CAMERAS); every other page types as <see cref="IsAllowed(char)"/> says.</summary>
         internal static bool IsAllowed(MainframeTerminalPage page, char upper) =>
-            page != MainframeTerminalPage.Intercom && IsAllowed(upper);
+            page != MainframeTerminalPage.Intercom
+            && page != MainframeTerminalPage.Cameras
+            && IsAllowed(upper);
 
         internal static MainframeTerminalCommand Parse(
             string raw,

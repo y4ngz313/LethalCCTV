@@ -1,4 +1,5 @@
 using DunGen;
+using LethalCCTV.Api;
 using UnityEngine;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
@@ -23,6 +24,7 @@ namespace Y4NGZCompany.Facility.Cameras
         public HDAdditionalCameraData HdrpData { get; internal set; }
         public Vector3 PlacementCornerLocal { get; internal set; }
         public int PlacementCornerId { get; internal set; }
+        internal float? SupportFov { get; set; }
         internal string DisplayLabel { get; set; }
         internal bool AllowsOperatorRotation { get; set; } = true;
         // A ShipCameraFeeds holder on another plugin's hull camera prop. It pages after the
@@ -31,10 +33,14 @@ namespace Y4NGZCompany.Facility.Cameras
         // The EXT holder ExteriorEntranceCameraAnchor builds outside the main entrance. Feed-only:
         // it pages first, never joins the security registry and gets no breakable hitbox.
         internal bool IsExteriorEntranceFeed { get; set; }
-        // A runtime feed from QuadCameraAssignment.RegisterDynamicFeed. The holder sits on the caller's
-        // own camera object (a drone lens), so it builds no scan node, takes no operator rotation, keeps
-        // the camera's FOV and near clip when bound, and never joins the security registry.
+        // A runtime feed from QuadCameraAssignment.RegisterDynamicFeed. The holder sits on the feed's own
+        // camera object (a drone lens, a moving feed's camera), so it builds no scan node, takes no
+        // operator rotation, keeps the camera's FOV and near clip when bound, and never joins the
+        // security registry.
         internal bool IsDynamicFeed { get; set; }
+        // The look and readouts of a feed registered through LethalCCTV.Api.MovingCameraFeeds; null for
+        // every other feed.
+        internal MovingFeedState MovingFeed { get; set; }
         // Radar view context: a facility camera has its tile; a dynamic feed's drone only ever flies inside the facility.
         internal bool IsInteriorFeed => OwningTile != null || IsDynamicFeed;
         internal string ResolvedLabel => !string.IsNullOrEmpty(DisplayLabel)
@@ -233,7 +239,7 @@ namespace Y4NGZCompany.Facility.Cameras
             BasePitchDeg = -Mathf.Asin(Mathf.Clamp(fwd.y, -1f, 1f)) * Mathf.Rad2Deg;
         }
 
-        internal void ApplyOffsets()
+        internal void ApplyOffsets(bool observerSnapshot = false)
         {
             // Apply the user's narrower pitch limit before the shared safety
             // gate. No later clamp may rotate away from the validated pose.
@@ -242,7 +248,7 @@ namespace Y4NGZCompany.Facility.Cameras
             if (SafetyEnvelope != null)
             {
                 float safeYaw = YawOffsetDeg, safePitch = PitchOffsetDeg;
-                SafetyEnvelope.Constrain(ref safeYaw, ref safePitch);
+                SafetyEnvelope.Constrain(ref safeYaw, ref safePitch, observerSnapshot);
                 YawOffsetDeg = safeYaw; PitchOffsetDeg = safePitch;
                 if (Cam != null) Cam.farClipPlane = Mathf.Max(Cam.farClipPlane, SafetyEnvelope.RequiredDistance);
             }

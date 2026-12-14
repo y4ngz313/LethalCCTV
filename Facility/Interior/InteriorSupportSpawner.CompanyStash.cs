@@ -159,18 +159,12 @@ namespace Y4NGZCompany.Facility.Interior
 
         private static FixtureFootprint GetCompanyStashFootprint()
         {
-            FixtureFootprint vault = FixtureFootprint.Vault(GetPrefabBackOffset(_vaultPrefab, 0.36f));
-            Vector3 size = vault.Size;
-            size.y = CompanyStashController.BodyHeight;
+            // The root sits halfway between the cabinet back and the closed doors. The route
+            // target is 55% of front clearance, leaving a standing player clear of the blocker.
             return new FixtureFootprint(
-                vault.LocalFront,
-                vault.LocalBack,
-                vault.LocalUp,
-                size,
-                vault.BackPlaneOffset,
-                vault.BottomOffset,
-                vault.FrontClearance,
-                vault.InteractionHeight);
+                Vector3.forward, Vector3.back, Vector3.up,
+                new Vector3(1.13f, CompanyStashController.BodyHeight, CompanyStashShelfSlots.BodyDepth),
+                CompanyStashShelfSlots.WallOffset, 0f, CompanyStashShelfSlots.FrontClearance, 1.60f);
         }
 
         private static bool SpawnVault(Vector3 position, Quaternion rotation, int index, string roomLabel)
@@ -221,7 +215,7 @@ namespace Y4NGZCompany.Facility.Interior
             if (keypad == null)
                 keypad = go.AddComponent<CompanyStashKeypadInteractor>();
 
-            string displayName = $"Company Stash {index + 1}";
+            string displayName = $"Storage Locker {index + 1}";
             stash.InitializeAssignedCode(assignedCode, displayName);
             // The keypad resolves its owner from the parent chain; nothing to wire.
             ActivateInteriorSupportInstanceForNetworkSpawn(go, "Company Stash");

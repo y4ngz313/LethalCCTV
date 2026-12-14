@@ -544,8 +544,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// ([VisorGlue], first frames per enter).
         /// </summary>
         private static void SnapLocalVisorToCameraTarget(string phase)
+            => SnapLocalVisorToCameraTarget(_focusedPlayer != null ? _focusedPlayer : _stationPoseSettlePlayer, phase);
+
+        internal static void SnapLocalVisorToCameraTarget(PlayerControllerB player, string phase)
         {
-            PlayerControllerB player = _focusedPlayer != null ? _focusedPlayer : _stationPoseSettlePlayer;
             if (player == null)
                 return;
 

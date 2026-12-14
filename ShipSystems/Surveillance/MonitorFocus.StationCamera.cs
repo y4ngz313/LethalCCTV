@@ -542,10 +542,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void ApplyPhysicalFocusView()
         {
             ApplyPhysicalFocusViewCore();
-            // In vanilla station mode, PlayerControllerB.LateUpdate glues localVisor naturally
-            // at 53*dt behind CameraContainer; never snap or detach it manually.
+            // The overlay aligns the visor after animation.
             if (!UseVanillaStationCamera)
                 SnapLocalVisorToCameraTarget("focus-view");
+        }
+
+        // Vanilla Update and the station tick can level the child in one long frame
+        // before the Animator samples the new overlay weight. Use the evaluated
+        // container and the bounded focus clock to hand pitch to the clip.
+        internal static void ApplyOverlayEntryPitch(PlayerControllerB player, Transform container)
+        {
+            Transform camera = _physicalFocusCameraTransform;
+            if (!_physicalFocusViewActive || !_focusViewAnimating || IsFocusExitInProgress ||
+                _focusViewAnimationElapsedSeconds >= CctvIntroTiming.PressContact ||
+                player != _stationPlayerPosePlayer || camera == null || camera.parent != container)
+                return;
+
+            float start = GetSignedCameraPitchDegrees(_priorFocusCameraWorldRotation);
+            float parent = GetSignedCameraPitchDegrees(container.rotation);
+            Vector3 local = camera.localEulerAngles;
+            float pitch = StationPose.EntryLocalPitch(start, parent, _focusViewAnimationElapsedSeconds);
+            if (SurveillanceBootstrap.PerformanceTimingEnabled && Time.frameCount - _enterPerfFrame < 5)
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][EntryPitch] frame={Time.frameCount} dt={Time.deltaTime:F3} " +
+                    $"clock={_focusViewAnimationElapsedSeconds:F3} start={start:F2} parent={parent:F2} " +
+                    $"cameraUp={player.cameraUp:F2} local={Mathf.DeltaAngle(0f, local.x):F2} target={pitch:F2}");
+            player.cameraUp = pitch;
+            camera.localEulerAngles = new Vector3(pitch, local.y, local.z);
+            SnapLocalVisorToCameraTarget(player, "station-entry");
         }
 
         private static void ApplyPhysicalFocusViewCore()
@@ -556,9 +580,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (UseVanillaStationCamera)
             {
-                // Pass B: CameraContainer inside the unified CCTV_Station_* PlayableOverlay owns
-                // all eye translation, pitch, lean, and radar-glance motion. Here we only advance
-                // the enter/exit presentation timer and dispatch radar-look state to the overlay.
+                // The post-animation pitch handoff uses this clock. The overlay
+                // owns translation, lean and the radar glance.
                 if (_focusViewAnimating)
                 {
                     float duration = Mathf.Max(0.0001f, _focusViewAnimationDuration);

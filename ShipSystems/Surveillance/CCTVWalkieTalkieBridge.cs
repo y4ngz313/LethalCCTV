@@ -204,14 +204,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (route == CctvVoiceRoute.Walkie && ApplySpeaking(data, localSender: true))
                 PlayLocalOperatorTransmissionSfx(speaking);
 
-            if (_message == null) return;
+            if (_message == null)
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV] CCTV {route} {(speaking ? "start" : "stop")} stayed local: the voice channel is shut down.");
+                return;
+            }
             try
             {
                 _message.SendServer(data);
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV walkie stayed local: {ex.Message}");
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV] CCTV {route} {(speaking ? "start" : "stop")} stayed local: {ex.Message}");
             }
         }
 
@@ -233,7 +239,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // A tampered route byte must not pass the walkie switch or be tracked as a walkie.
             if (!IsDefinedRoute(data.Route))
             {
-                SurveillanceBootstrap.Log?.LogDebug(
+                SurveillanceBootstrap.Log?.LogWarning(
                     $"[LethalCCTV] CCTV voice frame dropped: client {sender} sent undefined route {(byte)data.Route}.");
                 return;
             }
@@ -243,14 +249,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (!SenderOwnsPlayer(sender, data.PlayerId))
             {
-                SurveillanceBootstrap.Log?.LogDebug(
-                    $"[LethalCCTV] CCTV walkie frame dropped: client {sender} spoke for player {data.PlayerId}.");
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV] CCTV {data.Route} frame dropped: client {sender} spoke for player {data.PlayerId}.");
                 return;
             }
 
             if (!TrackServerTransmission(data, sender))
             {
-                SurveillanceBootstrap.Log?.LogDebug(
+                SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV] PA {(data.Speaking ? "start" : "stop")} from player {data.PlayerId} not relayed: " +
                     $"PA owner is {_server.PublicAddress.OwnerPlayerId}.");
                 return;
@@ -261,7 +267,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV walkie server broadcast failed: {ex.Message}");
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] CCTV {data.Route} relay to clients failed: {ex.Message}");
             }
         }
 
@@ -358,7 +364,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
                 catch (Exception ex)
                 {
-                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV walkie late-join replay to client {clientId} failed: {ex.Message}");
+                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] CCTV voice late-join replay to client {clientId} failed: {ex.Message}");
                 }
             }
             _replay.Clear();
@@ -394,7 +400,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] CCTV walkie {reason} stop for player {playerId} failed: {ex.Message}");
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] CCTV {route} {reason} stop for player {playerId} failed: {ex.Message}");
             }
         }
 
@@ -402,9 +408,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             // The server never relays an undefined route; ignore one all the same.
             if (data == null || !IsDefinedRoute(data.Route)) return;
-            // The PA operator's own click waits for the server's verdict, like the rest of his PA state.
-            if (ApplySpeaking(data, localSender: false) && data.Route == CctvVoiceRoute.PublicAddress && IsLocalPlayer(data.PlayerId))
-                PlayLocalOperatorTransmissionSfx(data.Speaking);
+            bool applied = ApplySpeaking(data, localSender: false);
+            if (data.Route != CctvVoiceRoute.PublicAddress) return;
+            // The PA talker's chirp waits for the server's verdict, like the rest of his PA state.
+            CctvPaChirp chirp = CctvPaOwnership.TalkerChirp(applied, IsLocalPlayer(data.PlayerId), data.Speaking);
+            if (chirp != CctvPaChirp.None)
+                PlayLocalOperatorTransmissionSfx(chirp == CctvPaChirp.Start);
         }
 
         private static bool IsLocalPlayer(int playerId)

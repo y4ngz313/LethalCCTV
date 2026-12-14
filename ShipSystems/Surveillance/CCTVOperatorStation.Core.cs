@@ -49,11 +49,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static readonly Vector3 RadarFocusLocalEuler = new Vector3(358.49f, 133.75f, 342.72f);
         private static readonly Vector3 OperatorPoseLocalPosition = new Vector3(0.04f, 1.12f, 0.56f);
         private static readonly Vector3 OperatorPoseLocalEuler = new Vector3(0f, 87f, 0f);
-        // Standing anchor placed 0.07m forward of FocusLocalPosition along +X (-0.48) so the
-        // player stands within natural arm reach (~0.68m) of the red access button, joystick,
-        // and console controls for real finger contact, while CCTV_Station_Idle pulls
-        // CameraContainer back to FocusLocalPosition (-0.55, ~1.96, 0.547) for clean monitor
-        // framing with zero detached gameplayCamera writes.
+        // Standing anchor of the player root (and its capsule): 0.07m forward of FocusLocalPosition along
+        // +X (-0.48). CCTV_Station_Idle pulls CameraContainer back to FocusLocalPosition (-0.55, ~1.96, 0.547)
+        // for the monitor framing and draws the body 0.22m ahead of this anchor, at the console: left hand
+        // on the joystick knob, right hand on the console. The pose is solved in
+        // asset-pipeline/CctvOperatorPosePreview.cs; docs/CCTV_OPERATOR_ANIMATION.md has the layout.
         private static readonly Vector3 PlayerRootLocalPosition = new Vector3(
             -0.48f,
             0f,

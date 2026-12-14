@@ -131,23 +131,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// After CCTV releases the lower monitors, RestoreVanillaLowerMonitorFeeds
-        /// puts mapScreen.enabled back to its captured value; if that capture (or any
-        /// later teardown) left the ManualCameraRenderer disabled, nothing manages
-        /// cam.enabled and whatever state the round-end sequence set freezes for the
-        /// whole next round. Un-freeze the MCR so vanilla resumes
-        /// management, and independently re-apply vanilla's own observability
-        /// conditions — SwitchScreenOn-style paths set cam.enabled directly without
-        /// consulting MeetsCameraEnabledConditions, bypassing the Harmony guard in
-        /// OpenBodyCamsCompat.
+        /// Keep the shared map driver running while respecting coordinated
+        /// presentations and vanilla's own power and location conditions.
+        /// SwitchScreenOn can enable the camera outside the normal render gate.
         /// </summary>
         private static void GuardVanillaMapCamera()
         {
-            // While CCTV suppression owns the wall the Reassert paths keep the map
-            // camera off; this guard covers everything outside that window.
-            if (_suppressionCaptured)
-                return;
-
             // A cooperating feature (for example the quota unlock screen)
             // owns the same material slot and deliberately suspended this
             // writer. Do not undo that ownership from the recovery guard.

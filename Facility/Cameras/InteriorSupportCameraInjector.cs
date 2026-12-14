@@ -12,7 +12,7 @@ namespace Y4NGZCompany.Facility.Cameras
 {
     /// <summary>
     /// Public surface the contracts HUD uses to force a CCTV camera into
-    /// specific dungeon rooms — currently the rooms that own the global
+    /// specific dungeon rooms â€” currently the rooms that own the global
     /// support fixtures (mainframe, alarm box, mini-vaults). The
     /// injector runs after the main <see cref="DungeonCameraSpawner"/> pass,
     /// reuses the same surface-mount placement and QuadCameraAssignment
@@ -21,8 +21,6 @@ namespace Y4NGZCompany.Facility.Cameras
     /// </summary>
     public static class InteriorSupportCameraInjector
     {
-        private const float TargetEndpointToleranceM = 0.55f;
-        private const float EmergencyMountClearRadiusM = 0.16f;
         private const float EmergencyWallMountHeightM = 2.35f;
         private const float EmergencyWallCastDistanceM = 18f;
         private const float EmergencyCeilingCastDistanceM = 14f;
@@ -52,12 +50,8 @@ namespace Y4NGZCompany.Facility.Cameras
 
         public static List<SpawnResult> EnsureCamerasInTiles(System.Collections.IEnumerable tiles)
         {
-            // Same gate as the budgeted path, but this entry point is
-            // synchronous and has no way to wait; say so at Debug rather than spin.
-            WarnIfSynchronousPathCannotWait(nameof(EnsureCamerasInTiles));
-
             var results = new List<SpawnResult>();
-            if (tiles == null) return results;
+            if (tiles == null || !SupportInjectionGateOpen() || !SupportCameraSync.CanPlace) return results;
 
             var typedTiles = new List<Tile>();
             foreach (object entry in tiles)
@@ -84,13 +78,12 @@ namespace Y4NGZCompany.Facility.Cameras
             }
             PlacementMasks fallbackMasks = PlacementMask.ResolveExpandedMountFallback(masks, false);
 
-            List<CCTVCamera> cameraSnapshot = BuildCameraSnapshot();
-            int baseIndex = NextCameraIndex(cameraSnapshot);
+            List<CCTVCamera> cameraSnapshot = SupportCameraSync.CameraSnapshot();
 
             for (int i = 0; i < typedTiles.Count; i++)
             {
                 Tile tile = typedTiles[i];
-                if (tile == null) continue;
+                if (tile == null || InteriorPlacementService.IsTileExcludedFromPlacement(tile)) continue;
 
                 if (TileAlreadyHasCamera(tile, cameraSnapshot))
                 {
@@ -133,15 +126,12 @@ namespace Y4NGZCompany.Facility.Cameras
                     continue;
                 }
 
-                int cameraIndex = baseIndex++;
-                CCTVCamera holder = InstantiateAtPose(
-                    tile, cameraIndex, chosen.WorldPos, chosen.WorldRot,
-                    chosen.CornerId, chosen.CornerLocal, chosen.MountMode, chosen.RoomHeightM);
+                int cameraIndex = cameraSnapshot.Count;
+                CCTVCamera holder = PlaceCandidate(tile, cameraIndex, chosen, chosen.WorldRot);
+                if (holder == null) continue;
                 CameraPlacementReviewStore.ApplyCandidateDiagnostics(
                     holder, chosen, usingExpandedFallback ? "support-expanded" : "support-strict",
                     usingExpandedFallback ? "support-expanded-relaxed" : "support-strict");
-                QuadCameraAssignment.RegisterSupplementaryCamera(holder);
-                Y4NGZCompany.Facility.Security.CctvSecurityCameraRegistry.RegisterSupplementaryCamera(holder);
                 cameraSnapshot.Add(holder);
                 results.Add(new SpawnResult(tile, holder, null));
             }
@@ -156,8 +146,6 @@ namespace Y4NGZCompany.Facility.Cameras
 
         public static List<SpawnResult> EnsureCamerasForSupportPoses(System.Collections.IEnumerable supportPoses)
         {
-            WarnIfSynchronousPathCannotWait(nameof(EnsureCamerasForSupportPoses));
-
             var results = new List<SpawnResult>();
             IEnumerator routine = EnsureCamerasForSupportPosesBudgeted(supportPoses, result =>
             {
@@ -182,14 +170,9 @@ namespace Y4NGZCompany.Facility.Cameras
 
         public static IEnumerator EnsureCamerasForSupportPosesBudgeted(System.Collections.IEnumerable supportPoses, Action<object> onResult, Func<bool> shouldYield)
         {
-            var results = new List<SpawnResult>();
-            void Emit(SpawnResult result)
-            {
-                results.Add(result);
-                onResult?.Invoke(result);
-            }
+            void Emit(SpawnResult result) => onResult?.Invoke(result);
 
-            if (supportPoses == null) yield break;
+            if (supportPoses == null || !Core.CctvNetworkRole.IsServer()) yield break;
 
             var poses = new List<PlacementPose>();
             foreach (object entry in supportPoses)
@@ -236,23 +219,16 @@ namespace Y4NGZCompany.Facility.Cameras
                 pipelineWaitFrames++;
                 yield return null;
             }
-            if (waitBound > 0 && pipelineWaitFrames >= waitBound)
-            {
-                SurveillanceBootstrap.Log.LogWarning(
-                    "[LethalCCTV] Support camera injection proceeded before the dungeon camera pipeline " +
-                    $"and security registry rebuild finished ({MaxSpawnPipelineWaitFrames} frames); " +
-                    "camera indices may collide and supplementary cameras may be dropped from the registry.");
-            }
+            if (!SupportInjectionGateOpen() || !SupportCameraSync.CanPlace) yield break;
 
-            List<CCTVCamera> cameraSnapshot = BuildCameraSnapshot();
-            int baseIndex = NextCameraIndex(cameraSnapshot);
+            List<CCTVCamera> cameraSnapshot = SupportCameraSync.CameraSnapshot();
             var servedTiles = new HashSet<Tile>();
-            var choice = new SupportCandidateChoice();
+            var choice = new SupportCandidateChoice { Occupied = cameraSnapshot };
             for (int i = 0; i < poses.Count; i++)
             {
                 PlacementPose supportPose = poses[i];
                 Tile tile = supportPose.Tile;
-                if (tile == null) continue;
+                if (tile == null || InteriorPlacementService.IsTileExcludedFromPlacement(tile)) continue;
                 if (servedTiles.Contains(tile))
                 {
                     Emit(new SpawnResult(tile, null, "tile-already-served-this-call", supportPose.Source));
@@ -262,36 +238,17 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
 
                 CCTVCamera existing = FindCameraForTile(tile, cameraSnapshot);
-                if (existing != null)
-                {
-                    AimCameraAtSupport(existing, supportPose);
-                    if (CameraHasSupportLineOfSight(existing, supportPose, out string existingLosReason))
-                    {
-                        existing.PlacementSource = "support-retarget";
-                        servedTiles.Add(tile);
-                        Emit(new SpawnResult(tile, existing, "retargeted-existing", supportPose.Source));
-                        // One line per support pose is placement tracing, not news.
-                        SurveillanceBootstrap.Log.LogDebug(
-                            $"[LethalCCTV] SUPPORT_CAMERA_RETARGET existing='{existing.name}' tile='{tile.name}' target=({supportPose.InteractionPoint.x:F2},{supportPose.InteractionPoint.y:F2},{supportPose.InteractionPoint.z:F2}) los=clear rolePoseSource={supportPose.Source}");
-                        if (shouldYield != null && shouldYield())
-                            yield return null;
-                        continue;
-                    }
-
-                    // One line per support pose is placement tracing, not news.
-                    SurveillanceBootstrap.Log.LogDebug(
-                        $"[LethalCCTV] SUPPORT_CAMERA_RETARGET_REJECT existing='{existing.name}' tile='{tile.name}' reason={existingLosReason} target=({supportPose.InteractionPoint.x:F2},{supportPose.InteractionPoint.y:F2},{supportPose.InteractionPoint.z:F2}) rolePoseSource={supportPose.Source}");
-                }
-
+                if (shouldYield != null && shouldYield()) yield return null;
+                if (tile == null) continue;
                 Bounds box = DungeonCameraSpawner.ComputeWorldAabbLocal(tile);
                 if (box.size.sqrMagnitude < 1e-6f) box = FallbackBox(tile);
-                CameraSemanticContext semantic = CameraSemanticContextBuilder.Build(tile, box);
+                CameraSemanticContext semantic = CameraSemanticContextBuilder.Build(tile, box, supportPose.InteractionPoint, requireFocus: true);
 
                 // The candidate search runs inside this MoveNext and gives the frame
                 // back between budget checks. A tile destroyed while the search is suspended
                 // abandons the pose before anything is instantiated or registered.
                 IEnumerator search = SearchSupportPoseBudgeted(
-                    tile, box, i, placementParams, masks, fallbackMasks, semantic, supportPose, choice, shouldYield);
+                    tile, box, i, placementParams, masks, fallbackMasks, semantic, supportPose, existing, choice, shouldYield);
                 bool tileLost = false;
                 while (true)
                 {
@@ -317,13 +274,24 @@ namespace Y4NGZCompany.Facility.Cameras
                     continue;
                 }
 
-                bool haveChoice = choice.Found;
+                if (shouldYield != null && shouldYield()) yield return null;
+                if (tile == null || !SupportCameraSync.CanPlace) yield break;
+                if (choice.Retarget)
+                {
+                    var retarget = existing == null ? null : SupportCameraSync.Place(tile, new SupportCameraPose
+                    {
+                        Index = existing.CameraIndex, Position = choice.Chosen.WorldPos,
+                        Rotation = choice.Chosen.WorldRot, Retarget = true
+                    });
+                    if (retarget != null) servedTiles.Add(tile);
+                    Emit(new SpawnResult(tile, retarget, retarget != null ? "retargeted-existing" : "retarget-rejected", supportPose.Source));
+                    if (shouldYield != null && shouldYield()) yield return null;
+                    continue;
+                }
                 SurfaceMount.Candidate chosen = choice.Chosen;
-                bool usingExpandedFallback = choice.ExpandedFallback;
-                bool usingEmergencyFallback = choice.EmergencyFallback;
                 string supportTier = choice.Tier;
                 string emergencyRejectReason = choice.RejectReason;
-                if (!haveChoice)
+                if (!choice.Found)
                 {
                     string reason = "no-support-los-mount-candidate";
                     if (!string.IsNullOrEmpty(emergencyRejectReason))
@@ -334,18 +302,18 @@ namespace Y4NGZCompany.Facility.Cameras
                     continue;
                 }
 
-                Quaternion aimedRot = RotationToward(chosen.WorldPos, supportPose.InteractionPoint, chosen.WorldRot);
-                int cameraIndex = baseIndex++;
-                CCTVCamera holder = InstantiateAtPose(
-                    tile, cameraIndex, chosen.WorldPos, aimedRot,
-                    chosen.CornerId, chosen.CornerLocal, chosen.MountMode, chosen.RoomHeightM);
-                string supportSource = usingEmergencyFallback
-                    ? "support-emergency"
-                    : (usingExpandedFallback ? "support-expanded" : "support-strict");
+                int cameraIndex = cameraSnapshot.Count;
+                CCTVCamera holder = PlaceCandidate(tile, cameraIndex, chosen, chosen.WorldRot);
+                if (holder == null)
+                {
+                    Emit(new SpawnResult(tile, null, "invalid-support-mount", supportPose.Source));
+                    continue;
+                }
+                string supportSource = supportTier.StartsWith("support-emergency", StringComparison.Ordinal)
+                    ? "support-emergency" : supportTier.StartsWith("support-expanded", StringComparison.Ordinal)
+                        ? "support-expanded" : "support-strict";
                 CameraPlacementReviewStore.ApplyCandidateDiagnostics(
                     holder, chosen, supportSource, supportTier);
-                QuadCameraAssignment.RegisterSupplementaryCamera(holder);
-                Y4NGZCompany.Facility.Security.CctvSecurityCameraRegistry.RegisterSupplementaryCamera(holder);
                 cameraSnapshot.Add(holder);
                 servedTiles.Add(tile);
                 Emit(new SpawnResult(tile, holder, null, supportPose.Source));
@@ -377,7 +345,7 @@ namespace Y4NGZCompany.Facility.Cameras
         }
 
         /// <summary>#716 A6. Upper bound on how long the budgeted support pass will wait for
-        /// the camera pipeline and its registry rebuild before taking its snapshot anyway.
+        /// the camera pipeline and its registry rebuild before abandoning injection.
         /// #1516: the staged prop pass keeps the gate shut for about one frame per few props
         /// after the dungeon-finished event; 600 frames is roughly ten seconds of headroom.</summary>
         private const int MaxSpawnPipelineWaitFrames = 600;
@@ -394,71 +362,44 @@ namespace Y4NGZCompany.Facility.Cameras
                 && SurveillanceBootstrap.SecurityRegistryReadyForRound;
         }
 
-        /// <summary>#716 A6 / MINOR 5. Synchronous entry points drive their enumerator with
-        /// <c>while (MoveNext())</c>, so a <c>yield return null</c> inside never advances a
-        /// frame and a wait loop would spin to its bound and then emit a false warning. They
-        /// therefore check the gate once and proceed regardless, logging at Debug: the caller
-        /// that chose the synchronous path is the one that gave up the ability to wait.</summary>
-        private static void WarnIfSynchronousPathCannotWait(string entryPoint)
+        private static CCTVCamera PlaceCandidate(Tile tile, int index, SurfaceMount.Candidate chosen, Quaternion rotation)
         {
-            if (SupportInjectionGateOpen())
-                return;
-
-            SurveillanceBootstrap.Log?.LogDebug(
-                $"[LethalCCTV] {entryPoint} ran synchronously before the dungeon camera pipeline " +
-                "and security registry rebuild finished; it cannot wait on a synchronous call, so " +
-                "camera indices may collide and supplementary cameras may be dropped from the registry. " +
-                "Prefer EnsureCamerasForSupportPosesBudgeted, which waits.");
-        }
-
-        private static int NextCameraIndex(IReadOnlyList<CCTVCamera> cameraSnapshot)
-        {
-            int max = -1;
-            if (cameraSnapshot == null)
-                return 0;
-
-            for (int i = 0; i < cameraSnapshot.Count; i++)
+            return SupportCameraSync.Place(tile, new SupportCameraPose
             {
-                if (cameraSnapshot[i] != null && cameraSnapshot[i].CameraIndex > max) max = cameraSnapshot[i].CameraIndex;
-            }
-            return max + 1;
+                Index = index, Position = chosen.WorldPos, Rotation = rotation, Corner = chosen.CornerId,
+                CornerLocal = chosen.CornerLocal, Mount = (int)chosen.MountMode,
+                Height = chosen.RoomHeightM, Normal = chosen.SupportNormal
+            });
         }
 
-        private static List<CCTVCamera> BuildCameraSnapshot()
+        internal static CCTVCamera InstantiateAtPose(Tile tile, SupportCameraPose pose)
         {
-            return new List<CCTVCamera>(UnityEngine.Object.FindObjectsOfType<CCTVCamera>(includeInactive: true));
-        }
-
-        // The spawner's InstantiateAtPose is private. We can't replicate every
-        // field-stash inlined here, but the supported-camera setup is small
-        // enough to reproduce inline at parity with what the spawner does.
-        private static CCTVCamera InstantiateAtPose(
-            Tile tile, int cameraIndex, Vector3 worldPos, Quaternion worldRot,
-            int cornerId, Vector3 cornerLocal, CameraMountMode mountMode,
-            float drivingRoomHeightM)
-        {
-            string ownerName = tile != null ? tile.name : "Support";
-            var go = new GameObject($"LethalCCTVCamera_{cameraIndex}_Support_{ownerName}");
-            if (tile != null)
+            var go = new GameObject($"LethalCCTVCamera_{pose.Index}_Support_{tile.name}");
+            try
+            {
                 go.transform.SetParent(tile.transform, worldPositionStays: false);
-            go.transform.SetPositionAndRotation(worldPos, worldRot);
-
-            Camera cam = go.AddComponent<Camera>();
-            CCTVCamera holder = go.AddComponent<CCTVCamera>();
-            holder.CameraIndex = cameraIndex;
-            holder.DisplayLabel = "CAM_" + cameraIndex.ToString("D2") + "S";
-            holder.OwningTile = tile;
-            holder.Cam = cam;
-            holder.HdrpData = null;
-            holder.PlacementCornerLocal = cornerLocal;
-            holder.PlacementCornerId = cornerId;
-            holder.MountMode = mountMode;
-            holder.DrivingRoomHeightM = drivingRoomHeightM;
-            holder.ConfigureDisabled();
-            holder.CaptureBaseline();
-            CCTVCameraVisual.AttachTo(holder);
-            CctvDetectionIndicator.AttachTo(holder);
-            return holder;
+                Camera cam = go.AddComponent<Camera>();
+                CCTVCamera holder = go.AddComponent<CCTVCamera>();
+                holder.CameraIndex = pose.Index;
+                holder.DisplayLabel = $"CAM_{pose.Index:D2}S";
+                holder.OwningTile = tile;
+                holder.Cam = cam;
+                holder.PlacementCornerLocal = pose.CornerLocal;
+                holder.PlacementCornerId = pose.Corner;
+                holder.PlacementSurfaceNormal = pose.Normal;
+                holder.PlacementSurfaceDistanceM = SurfaceMount.SurfaceInsetM;
+                holder.MountMode = (CameraMountMode)pose.Mount;
+                holder.DrivingRoomHeightM = pose.Height;
+                holder.ConfigureDisabled();
+                CCTVCameraVisual.AttachTo(holder);
+                CctvDetectionIndicator.AttachTo(holder);
+                return holder;
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(go);
+                throw;
+            }
         }
 
         // Outputs of one support pose's candidate search. One instance per
@@ -466,30 +407,17 @@ namespace Y4NGZCompany.Facility.Cameras
         private sealed class SupportCandidateChoice
         {
             internal readonly SurfaceMount.ComputeResult Surface = new SurfaceMount.ComputeResult();
-            internal bool Found;
+            internal readonly SupportSightlines Sightlines = new SupportSightlines();
+            internal IReadOnlyList<CCTVCamera> Occupied;
+            internal bool Found => Score > float.NegativeInfinity;
+            internal bool Useful => Score >= CameraAimDiversityLogic.UsefulSupportScore;
             internal SurfaceMount.Candidate Chosen;
-            internal bool RelaxedPass;
-            internal bool ExpandedFallback;
-            internal bool EmergencyFallback;
+            internal bool Retarget;
+            internal float Score;
             internal string Tier;
             internal string RejectReason;
-
-            internal void Reset()
-            {
-                Surface.Candidates = null;
-                Found = false;
-                Chosen = default;
-                RelaxedPass = false;
-                ExpandedFallback = false;
-                EmergencyFallback = false;
-                Tier = null;
-                RejectReason = null;
-            }
         }
 
-        // One support pose's tiers in order: strict masks, expanded masks, then the
-        // emergency wall/ceiling pickers; the first tier with a choice wins. Nested
-        // searches are driven inside this MoveNext, never handed to Unity as coroutines.
         private static IEnumerator SearchSupportPoseBudgeted(
             Tile tile,
             Bounds box,
@@ -499,192 +427,118 @@ namespace Y4NGZCompany.Facility.Cameras
             PlacementMasks fallbackMasks,
             CameraSemanticContext semantic,
             PlacementPose supportPose,
+            CCTVCamera existing,
             SupportCandidateChoice choice,
             Func<bool> shouldYield)
         {
-            choice.Reset();
-            IEnumerator search = ChooseSupportCameraCandidateBudgeted(
-                tile, box, sortedIndex, placementParams, masks, semantic, supportPose, choice, shouldYield);
-            while (search.MoveNext())
-                yield return search.Current;
-            if (choice.Found)
-            {
-                choice.Tier = choice.RelaxedPass ? "support-relaxed" : "support-strict";
-                yield break;
-            }
-            // Each attempt below is a full SurfaceMount pass; give the frame back
-            // between attempts once the caller's budget is spent. The attempts have no side
-            // effects on each other, and the caller already yields between poses.
-            if (shouldYield != null && shouldYield())
-                yield return null;
-            if (fallbackMasks.Valid)
-            {
-                search = ChooseSupportCameraCandidateBudgeted(
-                    tile, box, sortedIndex, placementParams, fallbackMasks, semantic, supportPose, choice, shouldYield);
-                while (search.MoveNext())
-                    yield return search.Current;
-                if (choice.Found)
-                {
-                    choice.ExpandedFallback = true;
-                    choice.Tier = choice.RelaxedPass ? "support-expanded-relaxed" : "support-expanded";
-                    yield break;
-                }
-                if (shouldYield != null && shouldYield())
-                    yield return null;
-            }
+            choice.Score = float.NegativeInfinity;
+            choice.RejectReason = null;
+            choice.Retarget = false;
+            // Tiles outside the base pick set have no prepared landing samples yet.
+            var floor = CameraPlacementSafety.PrepareFloorBudgeted(tile, shouldYield);
+            while (floor.MoveNext()) yield return floor.Current;
+            var panels = choice.Sightlines.Prepare(tile, shouldYield);
+            while (panels.MoveNext()) yield return panels.Current;
 
-            search = ChooseEmergencySupportCameraCandidateBudgeted(tile, box, masks, supportPose, choice, shouldYield);
-            while (search.MoveNext())
-                yield return search.Current;
-            choice.EmergencyFallback = choice.Found;
-        }
-
-        // Strict SurfaceMount pass, then the relaxed pass only when the strict list is
-        // empty, then the support-LOS rescoring over every candidate. Sets choice.Found
-        // and choice.Chosen on success; choice.RelaxedPass names the pass that was used.
-        private static IEnumerator ChooseSupportCameraCandidateBudgeted(
-            Tile tile,
-            Bounds box,
-            int sortedIndex,
-            PlacementParams placementParams,
-            PlacementMasks masks,
-            CameraSemanticContext semantic,
-            PlacementPose supportPose,
-            SupportCandidateChoice choice,
-            Func<bool> shouldYield)
-        {
-            choice.RelaxedPass = false;
-            IEnumerator search = SurfaceMount.ComputeBudgeted(
-                tile, box, sortedIndex, placementParams, masks, semantic,
-                relaxed: false, debug: false, patchRejects: null, choice.Surface, shouldYield);
-            while (search.MoveNext())
-                yield return search.Current;
-            List<SurfaceMount.Candidate> candidates = choice.Surface.Candidates;
-            if (candidates == null || candidates.Count == 0)
-            {
-                choice.RelaxedPass = true;
-                search = SurfaceMount.ComputeBudgeted(
-                    tile, box, sortedIndex, placementParams, masks, semantic,
-                    relaxed: true, debug: false, patchRejects: null, choice.Surface, shouldYield);
-                while (search.MoveNext())
-                    yield return search.Current;
-                candidates = choice.Surface.Candidates;
-            }
-            if (candidates == null || candidates.Count == 0)
-                yield break;
-
-            int bestIndex = -1;
-            float bestScore = float.NegativeInfinity;
-            string lastReject = null;
-            for (int i = 0; i < candidates.Count; i++)
+            if (existing != null)
             {
                 if (shouldYield != null && shouldYield()) yield return null;
-                SurfaceMount.Candidate candidate = candidates[i];
-                Vector3 toTarget = supportPose.InteractionPoint - candidate.WorldPos;
-                if (toTarget.sqrMagnitude < 0.5f) continue;
-                float distance = toTarget.magnitude;
-                Vector3 dir = toTarget / distance;
-                Quaternion supportRot = RotationToward(candidate.WorldPos, supportPose.InteractionPoint, candidate.WorldRot);
-                Vector3 supportForward = supportRot * Vector3.forward;
-                if (!HasSupportLineOfSight(candidate.WorldPos, supportForward, supportPose, out string losReason))
+                if (existing == null) yield break;
+                PlacementMasks existingMasks = fallbackMasks.Valid ? fallbackMasks : masks;
+                Vector3 normal = existing.PlacementSurfaceNormal;
+                float gap = existing.PlacementSurfaceDistanceM;
+                Vector3 position = existing.transform.position;
+                if (normal.sqrMagnitude < 0.1f && CameraPlacementReviewStore.TryFindReviewedMountSurface(
+                        position, Quaternion.Euler(existing.BasePitchDeg, existing.BaseYawDeg, 0f),
+                        existingMasks, out RaycastHit support))
                 {
-                    lastReject = losReason;
-                    continue;
+                    normal = support.normal.normalized;
+                    gap = Vector3.Dot(position - support.point, normal);
                 }
-                float aimDot = Vector3.Dot(supportForward, dir);
-                float score = candidate.Score + 650f + aimDot * 180f - Mathf.Abs(distance - 8f) * 6f;
-                if (candidate.Kind == SurfaceMount.SurfaceKind.Corner) score += 320f;
-                if (candidate.MountHeightAboveFloorM >= 2.35f) score += 180f;
-                if (candidate.DoorwayVisibilityScore > 0f) score += 120f;
-                if (candidate.FrustumVoids > 2) score -= 500f;
-                if (score <= bestScore) continue;
-                bestScore = score;
-                bestIndex = i;
+                Consider(supportPose, position, normal, existing.MountMode, existing.PlacementCornerId,
+                    "support-retarget", existingMasks, choice, true, gap: gap);
+                if (choice.Useful) yield break;
             }
 
-            if (bestIndex < 0)
+            for (int pass = 0; pass < 4; pass++)
             {
-                SurveillanceBootstrap.Log.LogInfo(
-                    $"[LethalCCTV] SUPPORT_CAMERA_CANDIDATE_REJECT tile='{tile?.name}' reason=no-clear-los last={lastReject ?? "none"} target=({supportPose.InteractionPoint.x:F2},{supportPose.InteractionPoint.y:F2},{supportPose.InteractionPoint.z:F2})");
-                yield break;
-            }
-            choice.Chosen = candidates[bestIndex];
-            choice.Found = true;
-        }
-
-        // Last resort for a support pose: a raycast-backed wall or ceiling mount
-        // that still passes SurfaceMount.IsStructuralPatch and the
-        // free-standing probe against the tile-local box. There is no
-        // unbacked pose; with no structural surface the pose gets no camera.
-        // Sets choice.Found, Chosen and Tier on success; RejectReason otherwise.
-        private static IEnumerator ChooseEmergencySupportCameraCandidateBudgeted(
-            Tile tile,
-            Bounds box,
-            PlacementMasks masks,
-            PlacementPose supportPose,
-            SupportCandidateChoice choice,
-            Func<bool> shouldYield)
-        {
-            choice.Found = false;
-            choice.Chosen = default;
-            choice.RejectReason = null;
-            choice.Tier = null;
-            if (tile == null || !masks.Valid)
-            {
-                choice.RejectReason = "emergency-invalid-input";
-                yield break;
+                bool expanded = pass >= 2;
+                bool relaxed = (pass & 1) != 0;
+                if (expanded && !fallbackMasks.Valid) break;
+                if (shouldYield != null && shouldYield()) yield return null;
+                var search = ChooseSupportCameraCandidateBudgeted(tile, box, sortedIndex,
+                    placementParams, expanded ? fallbackMasks : masks, semantic, supportPose, choice,
+                    relaxed, expanded, shouldYield);
+                while (search.MoveNext()) yield return search.Current;
+                if (choice.Useful) yield break;
             }
 
-            Vector3 forward = SafeHorizontal(supportPose.Forward, tile.transform != null ? tile.transform.forward : Vector3.forward);
+            Vector3 forward = supportPose.Forward;
             Vector3 right = Vector3.Cross(Vector3.up, forward);
-            if (right.sqrMagnitude < 1e-6f) right = Vector3.right;
-            right.Normalize();
-            float floorY = EstimateFloorY(tile, supportPose.Position, in masks);
-            Vector3 target = ResolveSupportAimPoint(supportPose);
+            float floorY = supportPose.Position.y;
+            var wall = ChooseEmergencyWallCandidateBudgeted(tile, box, masks, supportPose,
+                forward, right, floorY, choice, shouldYield);
+            while (wall.MoveNext()) yield return wall.Current;
+            if (choice.Useful) yield break;
+            var ceiling = ChooseEmergencyCeilingCandidateBudgeted(tile, box, masks, supportPose,
+                forward, right, floorY, choice, shouldYield);
+            while (ceiling.MoveNext()) yield return ceiling.Current;
+            if (choice.Found) yield break;
 
-            IEnumerator search = ChooseEmergencyWallCandidateBudgeted(
-                tile, box, masks, supportPose, target, forward, right, floorY, choice, shouldYield);
-            while (search.MoveNext())
-                yield return search.Current;
-            if (choice.Found)
-            {
-                choice.Tier = "support-emergency-wall";
-                yield break;
-            }
-
-            search = ChooseEmergencyCeilingCandidateBudgeted(
-                tile, box, masks, supportPose, target, forward, right, floorY, choice, shouldYield);
-            while (search.MoveNext())
-                yield return search.Current;
-            if (choice.Found)
-            {
-                choice.Tier = "support-emergency-ceiling";
-                yield break;
-            }
-
-            if (string.IsNullOrEmpty(choice.RejectReason))
-                choice.RejectReason = "emergency-no-clear-pose";
+            // Keep every serviceable ordinary placement, even a low-scoring side view.
+            var high = ChooseEmergencyWallCandidateBudgeted(tile, box, masks, supportPose,
+                forward, right, floorY, choice, shouldYield, high: true);
+            while (high.MoveNext()) yield return high.Current;
         }
 
-        // First cast direction with a usable wall wins. choice.RejectReason is reset
-        // here and ends as the last direction's reject reason.
+        private static IEnumerator ChooseSupportCameraCandidateBudgeted(
+            Tile tile, Bounds box, int sortedIndex, PlacementParams placementParams,
+            PlacementMasks masks, CameraSemanticContext semantic, PlacementPose supportPose,
+            SupportCandidateChoice choice, bool relaxed, bool expanded, Func<bool> shouldYield)
+        {
+            var search = SurfaceMount.ComputeBudgeted(tile, box, sortedIndex, placementParams, masks,
+                semantic, relaxed, false, null, choice.Surface, shouldYield);
+            while (search.MoveNext()) yield return search.Current;
+            string tier = expanded ? (relaxed ? "support-expanded-relaxed" : "support-expanded")
+                : relaxed ? "support-relaxed" : "support-strict";
+            foreach (SurfaceMount.Candidate candidate in choice.Surface.Candidates)
+            {
+                if (shouldYield != null && shouldYield()) yield return null;
+                ScoreView(supportPose, candidate, tier, masks, choice, false);
+            }
+        }
+
         private static IEnumerator ChooseEmergencyWallCandidateBudgeted(
             Tile tile,
             Bounds box,
             PlacementMasks masks,
             PlacementPose supportPose,
-            Vector3 target,
             Vector3 forward,
             Vector3 right,
             float floorY,
             SupportCandidateChoice choice,
-            Func<bool> shouldYield)
+            Func<bool> shouldYield,
+            bool high = false)
         {
-            choice.Chosen = default;
-            choice.RejectReason = null;
-            Vector3 originBase = supportPose.Position + forward * 0.45f;
-            originBase.y = floorY + EmergencyWallMountHeightM;
-            Vector3[] castDirs =
+            Vector3 originBase = supportPose.Position + forward * .45f;
+            Vector3? supportFloor = null;
+            if (high)
+            {
+                Vector3 stance = StandingPoint(supportPose.InteractionPoint, forward, IsMainframe(supportPose));
+                stance.y = floorY;
+                var search = CameraPlacementSafety.FindSupportFloorBudgeted(tile, stance, shouldYield,
+                    patch => supportFloor = patch);
+                while (search.MoveNext()) yield return search.Current;
+                originBase = stance + forward * .3f;
+            }
+            Vector3[] castDirs = high ? new[]
+            {
+                right, -right,
+                (right + forward * .15f).normalized, (-right + forward * .15f).normalized,
+                (right + forward * .55f).normalized, (-right + forward * .55f).normalized,
+                (right + forward).normalized, (-right + forward).normalized,
+                forward,
+            } : new[]
             {
                 forward,
                 (forward + right * 0.45f).normalized,
@@ -694,10 +548,11 @@ namespace Y4NGZCompany.Facility.Cameras
                 -forward,
             };
 
-            for (int i = 0; i < castDirs.Length; i++)
+            for (int i = 0; i < castDirs.Length * (high ? 2 : 1); i++)
             {
                 if (shouldYield != null && shouldYield()) yield return null;
-                Vector3 dir = SafeHorizontal(castDirs[i], forward);
+                originBase.y = floorY + (high ? (i < castDirs.Length ? 3.6f : 4.2f) : EmergencyWallMountHeightM);
+                Vector3 dir = castDirs[i % castDirs.Length];
                 if (!Physics.Raycast(originBase, dir, out RaycastHit hit, EmergencyWallCastDistanceM, masks.MountMask, QueryTriggerInteraction.Ignore))
                 {
                     choice.RejectReason = "emergency-wall-no-hit";
@@ -710,13 +565,16 @@ namespace Y4NGZCompany.Facility.Cameras
                     continue;
                 }
 
-                Vector3 normalH = new Vector3(hit.normal.x, 0f, hit.normal.z);
-                if (normalH.sqrMagnitude < 1e-6f || Mathf.Abs(hit.normal.y) >= 0.55f)
+                if (Mathf.Abs(hit.normal.y) >= 0.55f)
                 {
                     choice.RejectReason = "emergency-wall-not-vertical";
                     continue;
                 }
-                normalH.Normalize();
+                if (high && hit.collider.GetComponentInParent<Tile>() != tile)
+                {
+                    choice.RejectReason = "emergency-wall-foreign-tile";
+                    continue;
+                }
 
                 if (!SurfaceMount.IsStructuralPatch(in hit, SurfaceMount.WallPatchHalfExtents, masks.MountMask, out string patchReason))
                 {
@@ -735,46 +593,23 @@ namespace Y4NGZCompany.Facility.Cameras
                     choice.RejectReason = "emergency-wall-outside-tile";
                     continue;
                 }
-                if (!HasMountClearance(mountPos, in masks))
-                {
-                    choice.RejectReason = "emergency-wall-embedded";
-                    continue;
-                }
-
-                Quaternion rotation = RotationToward(mountPos, target, Quaternion.LookRotation(-normalH, Vector3.up));
-                if (!HasSupportLineOfSight(mountPos, rotation * Vector3.forward, supportPose, out string losReason))
-                {
-                    choice.RejectReason = "emergency-wall-" + losReason;
-                    continue;
-                }
-
-                choice.Chosen = BuildEmergencyCandidate(
-                    tile, in masks, mountPos, rotation, CameraMountMode.Wall,
-                    SurfaceMount.SurfaceKind.Wall, hit.normal.normalized,
-                    hit.collider != null ? hit.collider.name : "emergency-wall",
-                    hit.collider != null ? hit.collider.gameObject.layer : -1,
-                    cornerId: 970 + i);
-                choice.Found = true;
-                yield break;
+                Consider(supportPose, mountPos, hit.normal.normalized, CameraMountMode.Wall,
+                    (high ? 990 : 970) + i, high ? "support-emergency-high" : "support-emergency-wall",
+                    masks, choice, false, supportFloor: supportFloor);
             }
         }
 
-        // First ceiling offset with a usable ceiling wins. choice.RejectReason is
-        // reset here, so the wall picker's reason does not carry over.
         private static IEnumerator ChooseEmergencyCeilingCandidateBudgeted(
             Tile tile,
             Bounds box,
             PlacementMasks masks,
             PlacementPose supportPose,
-            Vector3 target,
             Vector3 forward,
             Vector3 right,
             float floorY,
             SupportCandidateChoice choice,
             Func<bool> shouldYield)
         {
-            choice.Chosen = default;
-            choice.RejectReason = null;
             Vector3[] offsets =
             {
                 forward * 1.4f,
@@ -815,83 +650,85 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
 
                 Vector3 mountPos = hit.point + hit.normal.normalized * SurfaceMount.SurfaceInsetM;
-                if (!HasMountClearance(mountPos, in masks))
-                {
-                    choice.RejectReason = "emergency-ceiling-embedded";
-                    continue;
-                }
-
-                Quaternion rotation = RotationToward(mountPos, target, Quaternion.LookRotation(Vector3.down, Vector3.up));
-                if (!HasSupportLineOfSight(mountPos, rotation * Vector3.forward, supportPose, out string losReason))
-                {
-                    choice.RejectReason = "emergency-ceiling-" + losReason;
-                    continue;
-                }
-
-                choice.Chosen = BuildEmergencyCandidate(
-                    tile, in masks, mountPos, rotation, CameraMountMode.Ceiling,
-                    SurfaceMount.SurfaceKind.Ceiling, hit.normal.normalized,
-                    hit.collider != null ? hit.collider.name : "emergency-ceiling",
-                    hit.collider != null ? hit.collider.gameObject.layer : -1,
-                    cornerId: 980 + i);
-                choice.Found = true;
-                yield break;
+                Consider(supportPose, mountPos, hit.normal.normalized, CameraMountMode.Ceiling,
+                    980 + i, "support-emergency-ceiling", masks, choice, false, SurfaceMount.SurfaceKind.Ceiling);
             }
         }
 
-        private static SurfaceMount.Candidate BuildEmergencyCandidate(
-            Tile tile,
-            in PlacementMasks masks,
-            Vector3 mountPos,
-            Quaternion rotation,
-            CameraMountMode mountMode,
-            SurfaceMount.SurfaceKind kind,
-            Vector3 supportNormal,
-            string hitName,
-            int hitLayer,
-            int cornerId)
+        // A fixture endpoint hit cannot substitute for seeing the person in front of it.
+        private static void Consider(PlacementPose pose, Vector3 position, Vector3 normal,
+            CameraMountMode mode, int corner, string tier, PlacementMasks masks,
+            SupportCandidateChoice choice, bool retarget, SurfaceMount.SurfaceKind kind = SurfaceMount.SurfaceKind.Wall,
+            float gap = SurfaceMount.SurfaceInsetM, Vector3? supportFloor = null)
         {
-            Vector3 forward = rotation * Vector3.forward;
-            CameraReviewMetrics metrics = CameraPlacementReviewStore.ComputeMetrics(mountPos, rotation, tile, masks);
-            return new SurfaceMount.Candidate(
-                mountPos, rotation, forward, mountMode, kind, 9000f,
-                metrics.HeightAboveFloor, metrics.CenterSightDistance,
-                metrics.FrustumHits, metrics.FrustumVoids, metrics.FrustumNearWall,
-                supportNormal, hitName, hitLayer, cornerId,
-                tile != null ? tile.Bounds.size.y : 0f,
-                0f, 0f, "default");
+            Vector3 delta = pose.InteractionPoint - position;
+            float distance = delta.magnitude;
+            if (distance < 1f || Vector3.Dot(normal, delta) <= 0f) return;
+            Quaternion rotation = Quaternion.LookRotation(delta, Vector3.up);
+            if (!Physics.Raycast(position, -normal, out RaycastHit hit, gap + 0.08f,
+                    masks.MountMask, QueryTriggerInteraction.Ignore) ||
+                Mathf.Abs(hit.distance - gap) > 0.08f ||
+                !SurfaceMount.TrySupportView(pose.Tile, masks, position, rotation, hit.collider, kind,
+                    pose.Position.y, out var gate, supportFloor)) return;
+            var candidate = new SurfaceMount.Candidate(position, rotation, gate.Forward, mode, kind, 0f,
+                gate.MountHeightAboveFloorM, gate.CenterUsefulDistM, gate.FrustumHits, gate.FrustumVoids,
+                gate.FrustumNearWall, normal, hit.collider.name, hit.collider.gameObject.layer, corner, pose.Tile.Bounds.size.y);
+            ScoreView(pose, candidate, tier, masks, choice, retarget);
         }
 
-        private static Vector3 ResolveSupportAimPoint(PlacementPose supportPose)
+        private static void ScoreView(PlacementPose pose, SurfaceMount.Candidate candidate, string tier,
+            PlacementMasks masks, SupportCandidateChoice choice, bool retarget)
         {
-            Vector3 forward = supportPose.Forward.sqrMagnitude > 1e-6f ? supportPose.Forward.normalized : Vector3.forward;
-            return supportPose.Position + Vector3.up * 1.05f + forward * 0.18f;
-        }
-
-        private static float EstimateFloorY(Tile tile, Vector3 near, in PlacementMasks masks)
-        {
-            Vector3 origin = near + Vector3.up * 4f;
-            if (Physics.Raycast(origin, Vector3.down, out RaycastHit hit, 10f, masks.MountMask, QueryTriggerInteraction.Ignore))
-                return hit.point.y;
-            return tile != null ? tile.Bounds.min.y : near.y - 1.6f;
-        }
-
-        private static bool HasMountClearance(Vector3 mountPos, in PlacementMasks masks)
-        {
-            return !Physics.CheckSphere(mountPos, EmergencyMountClearRadiusM, masks.SolidMask, QueryTriggerInteraction.Ignore);
-        }
-
-        private static Vector3 SafeHorizontal(Vector3 value, Vector3 fallback)
-        {
-            value.y = 0f;
-            if (value.sqrMagnitude < 1e-6f)
+            Vector3 position = candidate.WorldPos;
+            float score = EvaluateSupportView(position, candidate.WorldRot, pose.InteractionPoint, pose.Position.y,
+                pose.Forward, IsMainframe(pose), StartOfRound.Instance.collidersAndRoomMaskAndDefault | masks.SolidMask,
+                candidate.FrustumNearWall, choice.Sightlines);
+            // A marginal improvement does not warrant an additional security camera.
+            if (score <= choice.Score || (choice.Retarget && score < choice.Score + 20f)) return;
+            // Camera hitboxes are triggers. Keep their physical bodies separate even
+            // when another mask or a neighbouring tile rediscovers the same mount.
+            if (!retarget)
             {
-                value = fallback;
-                value.y = 0f;
+                float clearanceSq = 4f * SurfaceMount.CameraBodyOverlapHalfExtentsM.sqrMagnitude;
+                foreach (var camera in choice.Occupied)
+                    if (camera != null && (camera.transform.position - position).sqrMagnitude < clearanceSq) return;
             }
-            if (value.sqrMagnitude < 1e-6f)
-                value = Vector3.forward;
-            return value.normalized;
+            choice.Score = score;
+            choice.Retarget = retarget;
+            choice.Tier = tier;
+            choice.Chosen = candidate;
+        }
+
+        private static bool IsMainframe(PlacementPose pose) =>
+            pose.Source.IndexOf("mainframe", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        private static Vector3 StandingPoint(Vector3 interactionPoint, Vector3 forward, bool mainframe) =>
+            mainframe ? interactionPoint : interactionPoint + forward * .65f;
+
+        internal static float EvaluateSupportView(Vector3 position, Quaternion rotation, Vector3 interactionPoint,
+            float floorY, Vector3 forward, bool mainframe, int mask, int nearWalls, SupportSightlines sightlines)
+        {
+            float distance = Vector3.Distance(position, interactionPoint);
+            if (distance > QuadCameraAssignment.GetFacilityFarClipPlane(null)) return float.NegativeInfinity;
+            Quaternion inverse = Quaternion.Inverse(rotation);
+            float tangent = Mathf.Tan(QuadCameraAssignment.GetFacilityFieldOfView() * Mathf.Deg2Rad * 0.5f);
+            bool Visible(Vector3 point)
+            {
+                Vector3 local = inverse * (point - position);
+                return local.z > CameraPlacementSafety.FeedNearClipM &&
+                    Mathf.Abs(local.x) < local.z * tangent * CameraPlacementSafety.Aspect &&
+                    Mathf.Abs(local.y) < local.z * tangent &&
+                    !Physics.Linecast(position, point, mask, QueryTriggerInteraction.Ignore) &&
+                    !sightlines.Blocked(position, point);
+            }
+
+            Vector3 chest = StandingPoint(interactionPoint, forward, mainframe);
+            chest.y = floorY + 1.05f;
+            Vector3 shoulder = Vector3.Cross(Vector3.up, forward) * 0.22f;
+            float facing = Vector3.Dot(forward, (position - interactionPoint).normalized);
+            return CameraAimDiversityLogic.SupportScore(distance, Visible(interactionPoint), Visible(chest),
+                Visible(chest + Vector3.up * 0.55f), Visible(chest + forward * 1.35f), nearWalls, facing,
+                (Visible(chest - shoulder) ? 1 : 0) + (Visible(chest + shoulder) ? 1 : 0));
         }
 
         private static bool ContainsTileXZ(Bounds bounds, Vector3 position, float inset)
@@ -911,90 +748,6 @@ namespace Y4NGZCompany.Facility.Cameras
             return position;
         }
 
-        private static void AimCameraAtSupport(CCTVCamera camera, PlacementPose supportPose)
-        {
-            if (camera == null || camera.transform == null) return;
-            Quaternion rotation = RotationToward(camera.transform.position, supportPose.InteractionPoint, camera.transform.rotation);
-            camera.transform.rotation = rotation;
-            if (camera.Cam != null)
-                camera.Cam.transform.rotation = rotation;
-            camera.CaptureBaseline();
-        }
-
-        private static Quaternion RotationToward(Vector3 cameraPosition, Vector3 target, Quaternion fallback)
-        {
-            Vector3 direction = target - cameraPosition;
-            if (direction.sqrMagnitude < 1e-6f) return fallback;
-            return Quaternion.LookRotation(direction.normalized, Vector3.up);
-        }
-
-        private static bool CameraHasSupportLineOfSight(CCTVCamera camera, PlacementPose supportPose, out string reason)
-        {
-            reason = "no-camera";
-            if (camera == null || camera.transform == null) return false;
-            return HasSupportLineOfSight(camera.transform.position, camera.transform.forward, supportPose, out reason);
-        }
-
-        private static bool HasSupportLineOfSight(Vector3 cameraPosition, Vector3 cameraForward, PlacementPose supportPose, out string reason)
-        {
-            Vector3 forward = supportPose.Forward.sqrMagnitude > 1e-6f ? supportPose.Forward.normalized : Vector3.forward;
-            Vector3 lensForward = cameraForward.sqrMagnitude > 1e-6f ? cameraForward.normalized : Vector3.zero;
-            Vector3 lensPosition = cameraPosition + lensForward * 0.28f + Vector3.up * 0.05f;
-            Vector3[] targets =
-            {
-                supportPose.InteractionPoint,
-                supportPose.Position + Vector3.up * 1.05f + forward * 0.22f,
-                supportPose.Position + Vector3.up * 0.55f + forward * 0.18f,
-            };
-
-            reason = null;
-            for (int i = 0; i < targets.Length; i++)
-            {
-                if (HasClearSight(lensPosition, targets[i], supportPose, out reason))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool HasClearSight(Vector3 cameraPosition, Vector3 target, PlacementPose supportPose, out string reason)
-        {
-            reason = null;
-            StartOfRound sor = StartOfRound.Instance;
-            int mask = sor != null ? sor.collidersAndRoomMaskAndDefault : ~0;
-            Vector3 a = cameraPosition + Vector3.up * 0.05f;
-            Vector3 b = target;
-            Vector3 delta = b - a;
-            if (delta.sqrMagnitude < 0.25f)
-            {
-                reason = "target-too-close";
-                return false;
-            }
-
-            if (!Physics.Linecast(a, b, out RaycastHit hit, mask, QueryTriggerInteraction.Ignore))
-                return true;
-
-            if (IsFixtureEndpointHit(hit, target, supportPose))
-                return true;
-
-            reason = hit.collider != null
-                ? $"blocked-by={hit.collider.name} layer={hit.collider.gameObject.layer} dist={hit.distance:F2}"
-                : "blocked";
-            return false;
-        }
-
-        private static bool IsFixtureEndpointHit(RaycastHit hit, Vector3 target, PlacementPose supportPose)
-        {
-            if (hit.collider == null) return false;
-            float targetDistance = Vector3.Distance(hit.point, target);
-            if (targetDistance <= TargetEndpointToleranceM) return true;
-            float fixtureDistance = Vector3.Distance(hit.point, supportPose.Position);
-            return fixtureDistance <= Mathf.Max(TargetEndpointToleranceM, supportPose.InteractionPoint.y - supportPose.Position.y + 0.25f);
-        }
-
-        // The spawner uses an internal fallback when the rendered-geometry
-        // AABB is degenerate. Replicate the same shape here so the surface
-        // mount has something to cast against.
         private static Bounds FallbackBox(Tile tile)
         {
             if (tile == null) return new Bounds(Vector3.zero, Vector3.one);

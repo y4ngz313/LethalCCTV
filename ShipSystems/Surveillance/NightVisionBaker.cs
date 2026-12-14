@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Y4NGZCompany.Facility.Cameras;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Rendering;
 using Y4NGZCompany.ShipSystems.Rendering.Outlines;
@@ -45,7 +46,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             public float NextSampleAt;
             public float LastBakeAt;
             public bool RequestPending;
-            public bool HasMeterSample;
             public readonly float[] Luminance = new float[AgcProbeSize * AgcProbeSize];
             public readonly Action<AsyncGPUReadbackRequest> Completed;
 
@@ -90,6 +90,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Material _bakeMat;
         private static readonly Dictionary<Camera, int> _camToSlot = new Dictionary<Camera, int>(4);
         private static readonly Dictionary<int, AgcState> _agcBySlot = new Dictionary<int, AgcState>(4);
+        private static readonly Dictionary<Camera, SupportAmbient> _ambient = new Dictionary<Camera, SupportAmbient>(4);
+        private static readonly Dictionary<Camera, HDAdditionalCameraData> _retainedHistory = new Dictionary<Camera, HDAdditionalCameraData>(4);
         private static readonly HashSet<string> _feedGuardLogged = new HashSet<string>(StringComparer.Ordinal);
         private static RenderTexture _agcProbeRT;
         private static CCTVCamera _activeFillLightHolder;
@@ -141,8 +143,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
             _subscribed = false;
-            _camToSlot.Clear();
-            _agcBySlot.Clear();
+            ClearRegistrations();
             if (_agcProbeRT != null)
             {
                 _agcProbeRT.Release();
@@ -161,9 +162,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             DisableActiveFillLight();
             // The fill light belongs to the night-vision bake; the raw path never lit it.
             if (cam == null || _bakeMat == null) return;
-            if (!_camToSlot.ContainsKey(cam)) return;
+            if (!_camToSlot.TryGetValue(cam, out int slot)) return;
+            RenderTexture[] raw = QuadMonitor.RawRTs;
+            if (raw == null || slot < 0 || slot >= raw.Length || !ReferenceEquals(cam.targetTexture, raw[slot]))
+                return;
             CCTVCamera holder = cam.GetComponent<CCTVCamera>();
             if (holder == null) return;
+            RestoreAmbient(cam);
+            if (CctvExposure.UseSupportAmbient(holder.SupportFov, cam.fieldOfView,
+                SurveillanceBootstrap.Config?.NightVisionEnabled.Value ?? true))
+            {
+                // HDRP discards a disabled camera's sky cache between throttle
+                // ticks. Only undo history retention that we enabled ourselves.
+                if (holder.HdrpData != null && !holder.HdrpData.hasPersistentHistory)
+                {
+                    holder.HdrpData.hasPersistentHistory = true;
+                    _retainedHistory[cam] = holder.HdrpData;
+                }
+                var ambient = new SupportAmbient(HDCamera.GetOrCreate(cam).volumeStack);
+                _ambient[cam] = ambient;
+                ambient.Apply();
+            }
+            else ReleaseHistory(cam);
             holder.SetNightVisionFillLightActive(true);
             _activeFillLightHolder = holder;
         }
@@ -190,7 +210,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void Unregister(Camera cam)
         {
             if (cam == null) return;
+            RestoreAmbient(cam);
+            ReleaseHistory(cam);
             _camToSlot.Remove(cam);
+        }
+
+        private static void ReleaseHistory(Camera cam)
+        {
+            if (!_retainedHistory.TryGetValue(cam, out var data)) return;
+            _retainedHistory.Remove(cam);
+            if (data != null) data.hasPersistentHistory = false;
+        }
+
+        private static void RestoreAmbient(Camera cam)
+        {
+            if (cam is null || !_ambient.TryGetValue(cam, out var ambient)) return;
+            _ambient.Remove(cam);
+            ambient.Restore();
+        }
+
+        internal static bool MeterPending(int slot) =>
+            _agcBySlot.TryGetValue(slot, out var state) && state.RequestPending;
+
+        internal static void RequestFreshMeter(int slot)
+        {
+            // A pending readback belongs to the previous view. Its callback
+            // can only update its detached state.
+            if (!_agcBySlot.TryGetValue(slot, out var state)) return;
+            if (state.RequestPending) _agcBySlot.Remove(slot);
+            else
+            {
+                state.Exposure.InvalidateMeter();
+                state.NextSampleAt = 0f;
+            }
         }
 
         /// <summary>
@@ -201,6 +253,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         internal static void ClearRegistrations()
         {
+            foreach (var ambient in _ambient.Values) ambient.Restore();
+            _ambient.Clear();
+            foreach (var data in _retainedHistory.Values)
+                if (data != null) data.hasPersistentHistory = false;
+            _retainedHistory.Clear();
             _camToSlot.Clear();
             // Slots rebind to different cameras/interiors wholesale; drop the
             // measured gains so a bright slot's history never dims a dark one.
@@ -227,15 +284,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 RenderTexture[] raw = QuadMonitor.RawRTs;
                 RenderTexture src = raw != null && slot < raw.Length ? raw[slot] : null;
-                if (src == null) return;
+                // Ignore snapshot swaps (e.g. physical Mainframe CAMERAS page rendering into its own 512x384 RT)
+                // so simultaneous Ship CCTV operation never re-blits stale frames or triggers FeedGuard readbacks.
+                if (src == null || !ReferenceEquals(cam.targetTexture, src)) return;
+                bool still = CCTVVanillaMonitorDisplay.IsObserverBake(cam);
+                AgcState state = ResolveExposure(slot, src, still);
                 if (_bakeMat == null)
                 {
                     // The display must not also be HDRP's camera target: its final
                     // write can land after this callback and erase the overlay.
-                    AgcState rawState = ResolveExposure(slot, src);
                     Graphics.Blit(src, dst);
                     OutlineEffect.CompositeFeedOverlay(cam, dst);
-                    GuardFeed(cam, rawState, dst, 1f);
+                    GuardFeed(cam, state, dst, 1f);
+                    if (still) CCTVVanillaMonitorDisplay.ObserverBaked();
                     return;
                 }
 
@@ -246,7 +307,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // bundle the write is skipped rather than logged or thrown. The
                 // gain is resolved unconditionally so the AGC readback keeps
                 // ticking regardless of which bundle is loaded.
-                AgcState state = ResolveExposure(slot, src);
                 float gain = state.Exposure.Gain;
                 LethalCCTVConfig cfg = SurveillanceBootstrap.Config;
                 bool nightVision = cfg == null || cfg.NightVisionEnabled.Value;
@@ -269,9 +329,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // never touched, so a ping cannot black out the background.
                 OutlineEffect.CompositeFeedOverlay(cam, dst);
                 GuardFeed(cam, state, dst, gain);
+                if (still) CCTVVanillaMonitorDisplay.ObserverBaked();
             }
             finally
             {
+                RestoreAmbient(cam);
                 DisableActiveFillLight();
             }
         }
@@ -285,7 +347,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        private static AgcState ResolveExposure(int slot, RenderTexture src)
+        private static AgcState ResolveExposure(int slot, RenderTexture src, bool still)
         {
             LethalCCTVConfig cfg = SurveillanceBootstrap.Config;
             if (!_agcBySlot.TryGetValue(slot, out AgcState state))
@@ -293,7 +355,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 state = new AgcState { LastBakeAt = Time.unscaledTime };
                 _agcBySlot[slot] = state;
             }
-            if (!state.RequestPending && Time.unscaledTime >= state.NextSampleAt &&
+            if (!still && !state.RequestPending && Time.unscaledTime >= state.NextSampleAt &&
                 SystemInfo.supportsAsyncGPUReadback)
             {
                 state.RequestPending = true;
@@ -301,10 +363,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SampleLuminance(src, state);
             }
             float now = Time.unscaledTime;
+            bool automatic = SystemInfo.supportsAsyncGPUReadback;
             state.Exposure.Tick(now - state.LastBakeAt, cfg?.NightVisionGain.Value ?? 4f,
                 cfg == null || cfg.NightVisionEnabled.Value,
-                SystemInfo.supportsAsyncGPUReadback && (cfg == null || cfg.NightVisionAutomaticLowLight.Value),
-                SystemInfo.supportsAsyncGPUReadback && (cfg == null || cfg.NightVisionAutoGain.Value));
+                automatic && (cfg == null || cfg.NightVisionAutomaticLowLight.Value),
+                automatic && (cfg == null || cfg.NightVisionAutoGain.Value), still);
             state.LastBakeAt = now;
             return state;
         }
@@ -351,7 +414,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             state.RequestPending = false;
             if (!ReadLuminance(request, state.Luminance)) return;
             state.Exposure.Measure(state.Luminance);
-            state.HasMeterSample = true;
         }
 
         private static bool ReadLuminance(AsyncGPUReadbackRequest request, float[] luminance)
@@ -384,7 +446,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 CameraRenderLease started = CameraRenderProfile.NewestOverlay(cam);
                 // The exposure initializer is not an observed pre-effect baseline. On a new
                 // binding, a naturally dark first frame must not permanently suppress the effect.
-                if (started != null && state.HasMeterSample)
+                if (started != null && state.Exposure.HasMeterSample)
                 {
                     state.GuardLease = started;
                     state.GuardRendersRemaining = FeedGuardSourceRenders;

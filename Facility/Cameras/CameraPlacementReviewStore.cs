@@ -853,7 +853,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
         // Nearest wall (|normal.y| < 0.5) or ceiling (normal.y < -0.5) hit along the pose's
         // horizontal back direction or straight up, within ReviewedSurfaceProbeM.
-        private static bool TryFindReviewedMountSurface(
+        internal static bool TryFindReviewedMountSurface(
             Vector3 worldPos, Quaternion worldRot, PlacementMasks masks, out RaycastHit surfaceHit)
         {
             surfaceHit = default;

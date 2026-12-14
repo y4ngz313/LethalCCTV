@@ -78,6 +78,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal readonly struct ScreenTarget
         {
             internal readonly Bounds Bounds;
+            internal readonly PlayerControllerB Player;
             internal readonly Transform Root;
             internal readonly TargetKind Kind;
             internal readonly long SourceId;
@@ -96,6 +97,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     ? precollectedRenderers
                     : (root != null && !isArea ? Array.FindAll(root.GetComponentsInChildren<Renderer>(true), IsEligibleRenderer) : null);
                 Bounds = bounds;
+                Player = kind == TargetKind.Player && root != null ? root.GetComponent<PlayerControllerB>() : null;
                 Root = root;
                 Kind = kind;
                 // Separate object IDs from generated location IDs, even when Unity
@@ -451,7 +453,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!player.isPlayerControlled && !player.isHostPlayerObject) continue;
                 if (player.gameObject == null || !player.gameObject.activeInHierarchy) continue;
                 string label = !string.IsNullOrWhiteSpace(player.playerUsername) ? player.playerUsername : "PLAYER";
-                AddRootTarget(player.gameObject, TargetKind.Player, player.transform.position + Vector3.up, 0.85f, label);
+                AddScreenRootTarget(player.transform, default, TargetKind.Player, label, "PLAYER", Array.Empty<Renderer>());
+                AddRendererTarget(player.thisPlayerModel, TargetKind.Player);
+                AddRendererTarget(player.thisPlayerModelLOD1, TargetKind.Player);
+                AddRendererTarget(player.thisPlayerModelLOD2, TargetKind.Player);
             }
 
             return true;
@@ -546,7 +551,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     TargetKind.Objective,
                     stash.transform.position,
                     1.0f,
-                    "COMPANY STASH");
+                    stash.ResolveCctvOverlayLabel());
             }
         }
 

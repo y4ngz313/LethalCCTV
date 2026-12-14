@@ -296,6 +296,14 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             return null;
         }
 
+        // Only for a verified room-scale shell. Keep checking the rest of the
+        // name so a bed frame or shelf in a bedroom remains furniture.
+        internal static bool IsRoomLabelOnly(string name)
+        {
+            return name != null && name.StartsWith("Bedroom", StringComparison.OrdinalIgnoreCase)
+                && FixtureToken(name.Substring("Bedroom".Length)) == null;
+        }
+
         // Fixture token of a hierarchy chain (#1367 P1): checks start, then each
         // parent in turn, and stops before the first node for which isStop is
         // true (the DunGen tile root: it and everything above it are never

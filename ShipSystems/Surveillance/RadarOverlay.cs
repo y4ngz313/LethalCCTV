@@ -9,9 +9,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static class RadarOverlay
     {
-        internal const int MAP_TEXTURE_WIDTH = 2048;
-        internal const int MAP_TEXTURE_HEIGHT = 864;
-        private const int GRID_SPACING_PX = 96;
+        // The live picture's size and aspect, so the schematic shows with square pixels in the same rect.
+        internal const int MAP_TEXTURE_WIDTH = RadarViewRules.PictureWidth;
+        internal const int MAP_TEXTURE_HEIGHT = RadarViewRules.PictureHeight;
+        private const int GRID_SPACING_PX = 56;
         private const float MAP_PADDING_M = 2f;
         private const float MAP_PADDING_RATIO = 0.020f;
         private const float MIN_MAP_SPAN_M = 34f;
@@ -24,15 +25,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// <summary>Per-frame budget for the round-start radar raster; the same 3 ms
         /// slice the interior spawn passes use, so round-start work reads alike in a capture.</summary>
         private const double PREWARM_FRAME_BUDGET_MS = 3.0;
-        // 96 of the 864 rows (196,608 pixels) per background-fill unit.
-        private const int BACKGROUND_ROWS_PER_UNIT = 96;
-        // Rows of the 2048x864 static layer copied per LabelCopy unit (3.29 ms whole).
-        private const int LABEL_COPY_ROWS_PER_UNIT = 96;
+        // 210 of the 630 rows (191,100 pixels) per background-fill unit.
+        private const int BACKGROUND_ROWS_PER_UNIT = 210;
+        // Rows of the static layer copied per LabelCopy unit: a third of it.
+        private const int LABEL_COPY_ROWS_PER_UNIT = 210;
         // Pixels a resumable line draws between deadline checks.
         private const int LINE_PIXELS_PER_DEADLINE_CHECK = 128;
         // Rows of the static layer copied into the private buffer per publish unit.
-        private const int PUBLISH_COPY_ROWS_PER_UNIT = 96;
+        private const int PUBLISH_COPY_ROWS_PER_UNIT = 210;
         private const int PUBLISH_DYNAMIC_UNIT_COUNT = 6;
+        // The tiny font's 4x5 glyphs on a marker label, drawn at this many pixels per font pixel.
+        private const int LABEL_GLYPH_SCALE = 2;
+        // The suggested camera's cone lines: width and alpha over the map.
+        private const float CAMERA_CONE_LINE_PIXELS = 1.5f;
+        private const byte CAMERA_CONE_ALPHA = 150;
 
         private static readonly Color32 COLOR_BG = new Color32(5, 13, 9, 255);
         private static readonly Color32 COLOR_GRID = new Color32(10, 34, 26, 255);
@@ -41,9 +47,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static readonly Color32 COLOR_BRIDGE = new Color32(0, 128, 78, 255);
         private static readonly Color32 COLOR_TILE = new Color32(0, 238, 105, 255);
         private static readonly Color32 COLOR_TILE_SECONDARY = new Color32(0, 170, 88, 255);
-        private static readonly Color32 COLOR_LABEL = new Color32(255, 184, 46, 255);
         private static readonly RadarMarkerLayout MarkerLayout = new RadarMarkerLayout();
-        private static readonly Dictionary<int, string> CameraShortLabels = new Dictionary<int, string>(16);
 
         private static IReadOnlyList<CCTVCamera> _cameras;
         private static List<TileFootprint> _tileFootprints = new List<TileFootprint>(64);
@@ -80,12 +84,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _staticDirty = true;
         private static int _cachedFloorIndex = -1;
         private static float _nextDynamicRefreshTime;
-        // The floor label's last tab line or camera name and the label built from it, so an
-        // unchanged label reaches its per-frame readers without a new string.
-        private static string _labelTabs;
-        private static string _tabFloorLabel;
-        private static string _labelCameraName;
-        private static string _cameraFloorLabel;
 
         // Stage durations (Stopwatch ticks) of the last run of each stage, summed over its
         // units; BeginStaticRaster zeroes the static-layer stages and BeginPrewarm all of them, so
@@ -521,40 +519,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         }
 
-        internal static string GetActiveInteriorFloorLabel()
-        {
-            ResolveDynamicView(out bool isInterior, out bool hasFloor, out _);
-            if (!isInterior) return "RADAR MAP  OUTSIDE";
-            // The shared floor tabs, whichever renderer is on screen.
-            if (hasFloor) return GetFloorTabsLabel();
-            // No published floor set yet: the label without tabs. Without bands every rank is 0.
-            PlayerControllerB highlighted = RadarMarkerStyle.HighlightedPlayerProvider?.Invoke();
-            CCTVCamera active = MonitorFocus.GetActiveCamera();
-            if (highlighted == null && active != null)
-            {
-                string name = active.ResolvedLabel;
-                if (!string.Equals(name, _labelCameraName, System.StringComparison.Ordinal))
-                {
-                    _labelCameraName = name;
-                    _cameraFloorLabel = "RADAR MAP  " + name;
-                }
-                return _cameraFloorLabel;
-            }
-            return highlighted != null ? "RADAR MAP  FLOOR 1" : "RADAR MAP";
-        }
-
-        /// <summary>"RADAR MAP  " and the floor tab line, rebuilt only when the tab line changes.</summary>
-        internal static string GetFloorTabsLabel()
-        {
-            string tabs = RadarFloorTabs.TabLine;
-            if (!ReferenceEquals(tabs, _labelTabs))
-            {
-                _labelTabs = tabs;
-                _tabFloorLabel = "RADAR MAP  " + tabs;
-            }
-            return _tabFloorLabel;
-        }
-
         internal static void SetCameras(IReadOnlyList<CCTVCamera> cameras)
         {
             ClearCameras();
@@ -596,7 +560,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _dirtyRevision++;
             _nextDynamicRefreshTime = 0f;
             MarkerLayout.Clear();
-            CameraShortLabels.Clear();
             FacilityRadarMarkerProvider.Clear();
         }
 
@@ -959,15 +922,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return FindNearestFloorBandIndex(entrancePosition.y, bands);
         }
 
-        private static string FormatFloorLabel(int floorRank)
-        {
-            if (floorRank == 0) return "FLOOR 1";
-            if (floorRank > 0) return "FLOOR " + (floorRank + 1).ToString();
-            if (floorRank == -1) return "BASEMENT";
-            if (floorRank == -2) return "SUB-BASEMENT";
-            return "SUB-BASEMENT " + (-floorRank - 1).ToString();
-        }
-
         private static void Redraw(bool useCachedMarkers = false)
         {
             EnsureTexture();
@@ -1009,7 +963,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void DrawCameraDots(MapBounds bounds, bool isInterior, bool hasActiveFloor, int activeFloorRank)
         {
             if (_cameras == null) return;
-            CCTVCamera active = MonitorFocus.GetActiveCamera();
+            CCTVCamera active = RadarCameraSuggestion.Suggested;
             for (int i = 0; i < _cameras.Count; i++)
             {
                 CCTVCamera camera = _cameras[i];
@@ -1018,21 +972,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 RadarMarkerKind kind = isActive ? RadarMarkerKind.CameraActive : RadarMarkerKind.CameraIdle;
                 Vector2Int p = WorldToPixel(camera.transform.position, bounds);
                 if (!PlaceMarker(p, kind, out int x, out int y, out float radius)) continue;
+                if (isActive)
+                    DrawCameraCone(camera, bounds, x, y);
                 Vector3 forward = camera.transform.forward;
+                RadarColor white = RadarMarkerStyle.GetColor(kind);
+                DrawStyledMarker(x, y, radius, kind, white, forward.x, forward.z);
                 if (isActive)
-                    DrawCameraCone(camera, bounds, new Vector2Int(x, y));
-                DrawStyledMarker(x, y, radius, kind, RadarMarkerStyle.GetColor(kind), forward.x, forward.z);
-                if (isActive)
-                {
-                    int index = camera.CameraIndex >= 0 ? camera.CameraIndex : i;
-                    if (!CameraShortLabels.TryGetValue(index, out string shortLabel))
-                        CameraShortLabels[index] = shortLabel = "C" + (index + 1).ToString("00");
-                    DrawMarkerLabel(x, y, radius, shortLabel, 3, RadarMarkerStyle.LabelText);
-                }
+                    DrawStyledRing(x, y, radius * RadarMarkerStyle.ViewedCameraRingScale, ToPixelColor(white));
             }
         }
 
-        // The schematic's camera-marker gate (DrawCameraDots and DrawsCameraMarker).
+        // The schematic's camera-marker gate.
         private static bool IsCameraMarkerShown(CCTVCamera camera, bool isActive, MapBounds bounds,
             bool isInterior, bool hasActiveFloor, int activeFloorRank)
         {
@@ -1041,46 +991,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (camera.IsDynamicFeed || (camera.OwningTile != null) != isInterior) return false;
             if (!isActive && !IsWorldInsideBounds(camera.transform.position, bounds, 4f)) return false;
             RadarMarkerKind kind = isActive ? RadarMarkerKind.CameraActive : RadarMarkerKind.CameraIdle;
-            // A camera on another floor tab is hidden (glyph, cone and label), the active one included.
+            // A camera on another floor is hidden (glyph, cone and ring), the active one included.
             return !hasActiveFloor ||
                 RadarFloorTabs.Classify(kind, ResolveCameraFloorRank(camera), activeFloorRank) != RadarFloorClass.Hidden;
         }
-
-        /// <summary>
-        /// For <see cref="RadarNavigationProjection"/>: true when the schematic draws
-        /// <paramref name="camera"/> as a camera marker on the selected floor tab. Cheap; no allocation.
-        /// </summary>
-        internal static bool DrawsCameraMarker(CCTVCamera camera)
-        {
-            if (camera == null || _cameras == null || !IsMapPublished) return false;
-            bool listed = false;
-            for (int i = 0; i < _cameras.Count && !listed; i++)
-                listed = ReferenceEquals(_cameras[i], camera);
-            if (!listed) return false;
-            ResolveDynamicView(out bool isInterior, out bool hasActiveFloor, out int activeFloorRank);
-            bool isActive = ReferenceEquals(camera, MonitorFocus.GetActiveCamera());
-            return IsCameraMarkerShown(camera, isActive, _cachedBounds, isInterior, hasActiveFloor, activeFloorRank);
-        }
-
-        /// <summary>
-        /// The schematic's marker projection (<see cref="WorldToPixel"/>, before layout
-        /// displacement) in map-texture pixels with y up as displayed. False until the map is
-        /// published.
-        /// </summary>
-        internal static bool TryProjectToMap(Vector3 world, out Vector2 pixels)
-        {
-            pixels = Vector2.zero;
-            if (!IsMapPublished) return false;
-            // The buffer row is already the displayed y-up coordinate: the texture's CPU data
-            // stores row 0 at its bottom, and both RawImages show the map unflipped.
-            Vector2Int pixel = WorldToPixel(world, _cachedBounds);
-            pixels = new Vector2(pixel.x, pixel.y);
-            return true;
-        }
-
-        // Matches ResolveMapTexture's gate, without its redraw.
-        private static bool IsMapPublished =>
-            _prewarmStage == PrewarmStage.Idle && _footprintsReady && _mapTexture != null;
 
         private static void CommitMapPixels()
         {
@@ -1202,9 +1116,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return;
                 case StaticRasterStage.LabelCopy:
                 {
-                    // The 2048x864 copy runs in row batches; the label is idempotent.
-                    if (_rasterCursor == 0)
-                        DrawFloorLabel(_cachedBounds, _rasterHasActiveFloor, _rasterActiveFloorRank);
+                    // The copy into the static layer runs in row batches.
                     int endRow = Mathf.Min(MAP_TEXTURE_HEIGHT, _rasterCursor + LABEL_COPY_ROWS_PER_UNIT);
                     int start = _rasterCursor * MAP_TEXTURE_WIDTH;
                     NativeArray<Color32>.Copy(_pixels, start, _staticPixels, start, (endRow - _rasterCursor) * MAP_TEXTURE_WIDTH);
@@ -1290,6 +1202,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             DrawStyledMarker(x, y, radius, kind, RadarMarkerStyle.GetColor(kind));
         }
 
+        // The body, then the kind's centre mark in the mark's colour at the same radius: fills without an
+        // outline, strokes ink only. The player's health core is a Player body, which has no mark.
         private static void DrawStyledMarker(int x, int y, float radius, RadarMarkerKind kind,
             RadarColor color, float facingX = 0f, float facingY = 1f)
         {
@@ -1308,6 +1222,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         RadarMarkerStyle.StrokePixels + 2f * RadarMarkerStyle.OutlinePixels, facingX, facingY);
                     DrawContourStroke(contour, x, y, radius, ink, RadarMarkerStyle.StrokePixels, facingX, facingY);
                 }
+            }
+            if (!RadarMarkerStyle.TryGetCentreMark(kind, out RadarContour[] marks, out RadarColor markColor))
+                return;
+            Color32 markInk = ToPixelColor(markColor);
+            for (int i = 0; i < marks.Length; i++)
+            {
+                if (marks[i].Mode == RadarContourMode.Fill)
+                    DrawFilledContour(marks[i].Points, x, y, radius, markInk, facingX, facingY);
+                else
+                    DrawContourStroke(marks[i], x, y, radius, markInk, RadarMarkerStyle.StrokePixels, facingX, facingY);
             }
         }
 
@@ -1473,27 +1397,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
         }
 
-        private static void DrawMarkerLabel(int x, int y, float radius, string text, int maxChars, RadarColor ink)
+        // The pill centres LabelOffsetPixels above its glyph (below it at the picture's top edge), and holds
+        // the tiny font at LABEL_GLYPH_SCALE.
+        private static void DrawMarkerLabel(int x, int y, float radius, string text, bool highlighted = false)
         {
             if (string.IsNullOrEmpty(text)) return;
-            int count = Mathf.Min(maxChars, text.Length);
-            int offset = Mathf.CeilToInt(RadarMarkerStyle.LabelOffsetPixels(radius));
-            int width = count * 6 + Mathf.CeilToInt(RadarMarkerStyle.PillPaddingPixels) * 2;
-            int left = x + offset;
-            if (left + width > MAP_TEXTURE_WIDTH)
-                left = x - offset - width;
-            int top = Mathf.Clamp(y - 5, 2, MAP_TEXTURE_HEIGHT - 7);
+            int count = Mathf.Min(RadarMarkerStyle.LabelMaxChars, text.Length);
+            int height = Mathf.CeilToInt(RadarMarkerStyle.LabelPillPixels);
+            int padding = (height - 5 * LABEL_GLYPH_SCALE) / 2;
+            int width = (count * 6 - 2) * LABEL_GLYPH_SCALE + 2 * padding;
+            int offset = Mathf.CeilToInt(RadarMarkerStyle.LabelOffsetPixels(radius, highlighted));
+            int top = y - offset - height / 2;
+            if (top < 0) top = y + offset - height / 2;
+            top = Mathf.Clamp(top, 0, MAP_TEXTURE_HEIGHT - height);
+            int left = Mathf.Clamp(x - width / 2, 0, MAP_TEXTURE_WIDTH - width);
+            float corner = RadarMarkerStyle.PillPaddingPixels;
+            float halfWidth = width * 0.5f, halfHeight = height * 0.5f;
+            float centreX = left + halfWidth, centreY = top + halfHeight;
             RadarColor pill = RadarMarkerStyle.LabelPill;
-            for (int py = top - 2; py < top + 7; py++)
+            for (int py = top; py < top + height; py++)
                 for (int px = left; px < left + width; px++)
                 {
-                    if ((px == left || px == left + width - 1) && (py == top - 2 || py == top + 6))
-                        continue;
-                    BlendPixel(px, py, pill);
+                    float dx = Mathf.Max(0f, Mathf.Abs(px + 0.5f - centreX) - (halfWidth - corner));
+                    float dy = Mathf.Max(0f, Mathf.Abs(py + 0.5f - centreY) - (halfHeight - corner));
+                    if (dx * dx + dy * dy <= corner * corner) BlendPixel(px, py, pill);
                 }
-            Color32 textColor = ToPixelColor(ink);
+            Color32 textColor = ToPixelColor(RadarMarkerStyle.LabelText);
             for (int i = 0; i < count; i++)
-                DrawTinyChar(left + 3 + i * 6, top, text[i], textColor);
+                DrawTinyChar(left + padding + i * 6 * LABEL_GLYPH_SCALE, top + padding, text[i], textColor);
         }
 
         private static void SetMarkerPixel(int x, int y, Color32 color, float coverage = 1f)
@@ -1559,10 +1490,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         DrawFloorCue(x + Mathf.CeilToInt(radius * 1.7f), y, radius * 0.6f,
                             RadarFloorTabs.ResolveRankForWorldY(position.y) > activeFloorRank);
                     }
-                    if (ReferenceEquals(player, highlighted))
-                        DrawStyledRing(x, y, radius + 2f, ToPixelColor(RadarMarkerStyle.Highlight));
-                    DrawMarkerLabel(x, y, onFloor ? radius * 1.55f : radius * 2f,
-                        player.playerUsername, RadarMarkerStyle.LabelMaxChars, RadarMarkerStyle.LabelText);
+                    bool isHighlighted = ReferenceEquals(player, highlighted);
+                    if (isHighlighted)
+                        DrawStyledRing(x, y, radius + RadarMarkerStyle.HighlightRingGapPixels,
+                            ToPixelColor(RadarMarkerStyle.Highlight));
+                    // On the selected floor the label clears the facing wedge's tip.
+                    DrawMarkerLabel(x, y, onFloor ? radius * 1.55f : radius, player.playerUsername, isHighlighted);
                 }
             }
 
@@ -1573,7 +1506,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 EnemyAI enemy = round.SpawnedEnemies[i];
                 if (enemy == null || enemy.isEnemyDead || enemy.isOutside == isInterior ||
-                    (isInterior && enemy.isInsidePlayerShip)) continue;
+                    (isInterior && enemy.isInsidePlayerShip) || !VanillaRadarFeed.ShowsEnemyMarker(enemy)) continue;
                 Vector3 position = enemy.transform.position;
                 if (!IsMarkerOnShownFloor(RadarMarkerKind.Enemy, position.y, hasActiveFloor, activeFloorRank) ||
                     !IsWorldInsideBounds(position, bounds, 2f)) continue;
@@ -1604,29 +1537,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     continue;
                 RadarColor color = RadarMarkerStyle.ResolveObjectiveColor(marker.ColorKind == 1);
                 DrawStyledMarker(x, y, radius, kind, color);
-                DrawMarkerLabel(x, y, radius, marker.Label, RadarMarkerStyle.LabelMaxChars,
-                    RadarMarkerStyle.LabelText);
+                DrawMarkerLabel(x, y, radius, marker.Label);
             }
         }
 
-        private static void DrawCameraCone(CCTVCamera camera, MapBounds bounds, Vector2Int origin)
+        // The suggested camera's real horizontal view: two edge lines and the far chord, CameraConeLengthMetres
+        // long, blended over the map in camera white.
+        private static void DrawCameraCone(CCTVCamera camera, MapBounds bounds, int x, int y)
         {
-            Vector3 fwd = camera.transform.forward;
-            fwd.y = 0f;
-            if (fwd.sqrMagnitude < 1e-6f) return;
-            fwd.Normalize();
-
-            Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
-            Vector3 basePos = camera.transform.position;
-            Vector2Int center = WorldToPixel(basePos + fwd * 11f, bounds);
-            Vector2Int left = WorldToPixel(basePos + fwd * 10f - right * 4.8f, bounds);
-            Vector2Int rightPx = WorldToPixel(basePos + fwd * 10f + right * 4.8f, bounds);
-
-            Color32 forwardColor = ToPixelColor(RadarMarkerStyle.Facing);
-            DrawThickLine(origin.x, origin.y, center.x, center.y, forwardColor, radius: 2);
-            DrawThickLine(origin.x, origin.y, left.x, left.y, forwardColor, radius: 1);
-            DrawThickLine(origin.x, origin.y, rightPx.x, rightPx.y, forwardColor, radius: 1);
-            DrawThickLine(left.x, left.y, rightPx.x, rightPx.y, COLOR_BRIDGE, radius: 1);
+            Vector3 forward = camera.transform.forward;
+            float flat = Mathf.Sqrt(forward.x * forward.x + forward.z * forward.z);
+            // Like the live radar: no cone without the feed's camera or a horizontal heading.
+            if (camera.Cam == null || flat < 1e-3f) return;
+            float forwardX = forward.x / flat, forwardZ = forward.z / flat;
+            float halfAngle = RadarCameraSuggestion.ConeHalfAngle(camera)
+                * Mathf.Deg2Rad;
+            float cos = Mathf.Cos(halfAngle), sin = Mathf.Sin(halfAngle);
+            // WorldToPixel's scale: x grows with world x, the row falls as world z grows.
+            float lengthX = RadarViewRules.CameraConeLengthMetres * (MAP_TEXTURE_WIDTH - 1) / (bounds.MaxX - bounds.MinX);
+            float lengthY = RadarViewRules.CameraConeLengthMetres * (MAP_TEXTURE_HEIGHT - 1) / (bounds.MaxZ - bounds.MinZ);
+            float leftX = x + (forwardX * cos - forwardZ * sin) * lengthX;
+            float leftY = y - (forwardZ * cos + forwardX * sin) * lengthY;
+            float rightX = x + (forwardX * cos + forwardZ * sin) * lengthX;
+            float rightY = y - (forwardZ * cos - forwardX * sin) * lengthY;
+            RadarColor white = RadarMarkerStyle.GetColor(RadarMarkerKind.CameraActive);
+            var ink = new Color32(white.R, white.G, white.B, CAMERA_CONE_ALPHA);
+            DrawMarkerSegment(x, y, leftX, leftY, ink, CAMERA_CONE_LINE_PIXELS);
+            DrawMarkerSegment(x, y, rightX, rightY, ink, CAMERA_CONE_LINE_PIXELS);
+            DrawMarkerSegment(leftX, leftY, rightX, rightY, ink, CAMERA_CONE_LINE_PIXELS);
         }
 
         private static unsafe void FillRows(Color32 color, int startRow, int endRow)
@@ -1782,14 +1720,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // with a gap at each doorway that projects close to the edge.
         private static void DrawWallEdge(Vector2Int from, Vector2Int to, DoorwayPixel[] doorPx, Color32 color)
         {
-            const int GAP_HALF = 5;
-            const float PERP_SNAP = 12f;
+            const int GAP_HALF = 3;
+            const float PERP_SNAP = 7f;
 
             float dx = to.x - from.x;
             float dy = to.y - from.y;
             float len = Mathf.Sqrt(dx * dx + dy * dy);
             if (len < 0.5f) return;
-            if (len < 9f && (doorPx == null || doorPx.Length == 0)) return;
+            if (len < 5f && (doorPx == null || doorPx.Length == 0)) return;
 
             float ux = dx / len;
             float uy = dy / len;
@@ -1858,22 +1796,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return list.ToArray();
         }
 
-        // The floor both radars follow: the highlighted player's when the view follows one, else
-        // the active camera's. Reports it to RadarFloorTabs, which applies any operator override,
-        // and returns the selected tab. hasActiveFloor is false without a published floor set.
-        // VanillaRadarFeed resolves its view here too, so both renderers share one selection.
+        // Only the tracked player's elevation selects the floor.
         internal static void ResolveDynamicView(out bool isInterior, out bool hasActiveFloor, out int floorRank)
         {
-            CCTVCamera active = MonitorFocus.GetActiveCamera();
             PlayerControllerB highlighted = RadarMarkerStyle.HighlightedPlayerProvider?.Invoke();
-            RadarViewContext context = RadarMarkerStyle.ResolveViewContext(
-                active == null || active.IsInteriorFeed,
-                active != null ? active.transform.position.y : 0f, highlighted);
+            var context = RadarMarkerStyle.ResolveViewContext(false, 0f, highlighted);
             isInterior = context.IsInterior;
-            bool hasSource = isInterior && (highlighted != null || active != null);
-            int followRank = !hasSource ? 0
-                : highlighted != null ? RadarFloorTabs.ResolveRankForWorldY(context.FloorY) : ResolveCameraFloorRank(active);
-            RadarFloorTabs.Follow(hasSource, followRank, active != null ? active.GetInstanceID() : 0);
+            RadarFloorTabs.Follow(isInterior, RadarFloorTabs.ResolveRankForWorldY(context.FloorY));
             hasActiveFloor = RadarFloorTabs.IsFiltering;
             floorRank = RadarFloorTabs.SelectedRank;
         }
@@ -1993,9 +1922,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!PlaceMarker(WorldToPixel(marker.Position, bounds), kind, out int x, out int y, out float radius))
                     continue;
                 DrawStyledMarker(x, y, radius, kind);
-                DrawMarkerLabel(x, y, radius,
-                    kind == RadarMarkerKind.Mainframe ? "MF" : kind == RadarMarkerKind.DroneBay ? "BAY" : "ST",
-                    2, RadarMarkerStyle.LabelText);
+                DrawMarkerLabel(x, y, radius, RadarMarkerStyle.GetFixtureShortLabel(kind));
             }
         }
 
@@ -2042,8 +1969,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!PlaceMarker(WorldToPixel(position, bounds), kind, out int x, out int y, out float radius))
                     continue;
                 DrawStyledMarker(x, y, radius, kind);
-                DrawMarkerLabel(x, y, radius, kind == RadarMarkerKind.MainEntrance ? "IN" : "FE",
-                    2, RadarMarkerStyle.LabelText);
+                DrawMarkerLabel(x, y, radius, kind == RadarMarkerKind.MainEntrance ? "IN" : "FE");
             }
         }
 
@@ -2081,10 +2007,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Vector3 ResolveExteriorFocus()
         {
             PlayerControllerB highlighted = RadarMarkerStyle.HighlightedPlayerProvider?.Invoke();
-            CCTVCamera active = MonitorFocus.GetActiveCamera();
             return highlighted != null && !highlighted.isInsideFactory
-                ? highlighted.transform.position
-                : active != null ? active.transform.position : Vector3.zero;
+                ? VanillaRadarFeed.ResolveFollowPlayerPosition(highlighted) : Vector3.zero;
+        }
+
+        // Pan over the cached raster without rebuilding it when the player moves.
+        internal static Rect TrackedView()
+        {
+            var player = VanillaRadarFeed.FollowedPlayer;
+            if (player == null || !_footprintsReady) return new Rect(0f, 0f, 1f, 1f);
+            Vector2Int centre = WorldToPixel(VanillaRadarFeed.ResolveFollowPlayerPosition(player), _cachedBounds);
+            float scale = RadarViewRules.ResolveMultiplier(VanillaRadarFeed.Zoom);
+            // Limit magnification of the baked labels and icons.
+            float span = Mathf.Clamp(42f / Mathf.Max(1f, _cachedBounds.MaxZ - _cachedBounds.MinZ), 0.5f, 1f) * scale;
+            span = Mathf.Clamp(span, 0.35f, 1f);
+            return new Rect(centre.x / (MAP_TEXTURE_WIDTH - 1f) - span * 0.5f,
+                centre.y / (MAP_TEXTURE_HEIGHT - 1f) - span * 0.5f, span, span);
         }
 
         private static MapBounds ComputeExteriorBounds()
@@ -2458,30 +2396,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        private static void DrawFloorLabel(MapBounds bounds, bool hasActiveFloor, int activeFloorRank)
-        {
-            if (!hasActiveFloor) return;
-            DrawTinyText(20, 18, FormatFloorLabel(activeFloorRank), COLOR_LABEL);
-        }
-
-        private static void DrawTinyText(int x, int y, string text, Color32 color)
-        {
-            if (string.IsNullOrEmpty(text)) return;
-            int cursor = x;
-            for (int i = 0; i < text.Length; i++)
-            {
-                DrawTinyChar(cursor, y, text[i], color);
-                cursor += 6;
-            }
-        }
-
         private static void DrawTinyChar(int x, int y, char ch, Color32 color)
         {
             string glyph = TinyGlyph(ch);
             for (int row = 0; row < 5; row++)
                 for (int col = 0; col < 4; col++)
-                    if (glyph[row * 4 + col] != ' ')
-                        SetPixel(x + col, y + row, color);
+                {
+                    if (glyph[row * 4 + col] == ' ') continue;
+                    for (int sy = 0; sy < LABEL_GLYPH_SCALE; sy++)
+                        for (int sx = 0; sx < LABEL_GLYPH_SCALE; sx++)
+                            SetPixel(x + col * LABEL_GLYPH_SCALE + sx, y + row * LABEL_GLYPH_SCALE + sy, color);
+                }
         }
 
         // Compile-time literals are interned; unlike arrays of rows these never allocate
@@ -2532,13 +2457,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case ' ': return "                    ";
                 default: return " ## " + "#  #" + "  # " + "    " + "  # ";
             }
-        }
-
-        private static void DrawThickLine(int x0, int y0, int x1, int y1, Color32 color, int radius = 1)
-        {
-            var cursor = new ThickLineCursor();
-            cursor.Begin(x0, y0, x1, y1, radius);
-            cursor.Step(color, long.MaxValue, out _);
         }
 
         /// <summary>
@@ -2593,7 +2511,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// DrawThickLine as a resumable cursor: the offset lines of the disc in
+        /// A thick line as a resumable cursor: the offset lines of the disc in
         /// order (oy outer, ox inner), each one a <see cref="LineCursor"/>. Resumes at the
         /// pixel it stopped on.
         /// </summary>

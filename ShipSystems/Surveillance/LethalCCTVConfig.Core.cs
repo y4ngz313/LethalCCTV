@@ -51,6 +51,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // === Render Performance ===
         public ConfigEntry<int> RenderHzPerMonitor { get; private set; }
         public ConfigEntry<int> BodycamRenderHz { get; private set; }
+        public ConfigEntry<int> BodycamResolutionWidth { get; private set; }
         public ConfigEntry<bool> DynamicActiveRendererEnabled { get; private set; }
         public ConfigEntry<int> InactivePaneRenderHz { get; private set; }
         // Idle rate for the single feed left on the monitor wall when

@@ -53,13 +53,14 @@ namespace Y4NGZCompany.Facility.Cameras
                 return orderedPicks;
             }
 
-            // Already in orderedPicks? Common case for low-cap-pressure
-            // rolls or when the entrance is a high-degree junction. Log
-            // for next-roll visibility but emit no behavior change.
+            // Protect an entrance already selected by the capper from later evictions.
             for (int i = 0; i < orderedPicks.Count; i++)
             {
                 if (ReferenceEquals(orderedPicks[i].Tile, entranceResult.Tile))
                 {
+                    CameraPick pick = orderedPicks[i];
+                    orderedPicks[i] = new CameraPick(pick.Tile, pick.Component, CameraPickReason.EntrancePromotion,
+                        pick.Degree, pick.FootprintM2, pick.IsOnMainPath, pick.SrcIndex);
                     if (_config.PlacementDebugLoggingEnabled.Value)
                     {
                         SurveillanceBootstrap.Log.LogInfo(

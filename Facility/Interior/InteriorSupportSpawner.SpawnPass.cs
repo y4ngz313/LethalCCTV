@@ -11,10 +11,35 @@ using Y4NGZCompany.Core;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Facility.Security;
 using Y4NGZCompany.Facility.Security.Drone;
+using Y4NGZCompany.Facility.Stash;
 namespace Y4NGZCompany.Facility.Interior
 {
     internal static partial class InteriorSupportSpawner
     {
+        private static InteriorPlacementRequest FixtureRequest(bool mainframe, bool authored, int variant = 0)
+        {
+            return new InteriorPlacementRequest
+            {
+                Role = mainframe ? InteriorPlacementRole.MainframeStandingBackToWall : InteriorPlacementRole.VaultWallOrFloorSafe,
+                Footprint = mainframe
+                    ? FixtureFootprint.Mainframe(GetPrefabBackOffset(_mainframePrefab, 0.34f))
+                    : GetCompanyStashFootprint(),
+                MinEntranceDistance = authored ? 0f : mainframe ? 36f : 28f,
+                AllowEntranceRoom = authored,
+                PreferImportantRoom = true,
+                HardDisallowHallway = true,
+                PreferDeadEndRoom = true,
+                RequireStructuralWallPatch = true,
+                RequireArchitecturalBacking = true,
+                RequireDoorwayApproachPath = true,
+                RequireFloorContact = true,
+                RequirePlayerRoute = true,
+                VariantIndex = variant,
+                DebugLabel = authored ? (mainframe ? "AuthoredMainframe" : "AuthoredVault")
+                    : mainframe ? "Mainframe" : $"Vault{variant}"
+            };
+        }
+
         private static void ReportDisabledSupportRecords(bool mainframeEnabled, bool stashesEnabled)
         {
             if (!mainframeEnabled)
@@ -130,21 +155,7 @@ namespace Y4NGZCompany.Facility.Interior
                 CctvModuleConfig.Log?.LogInfo(
                     $"[MoonContracts] Company Stash selection risk='{riskLabel}' target={targetVaultCount} compatible={authoredVaults.Count} selected={selectedVaults.Count} desired={desiredStashCount}.");
 
-                var authoredVaultRequest = new InteriorPlacementRequest
-                {
-                    Role = InteriorPlacementRole.VaultWallOrFloorSafe,
-                    Footprint = GetCompanyStashFootprint(),
-                    MinEntranceDistance = 28f,
-                    AllowEntranceRoom = false,
-                    PreferImportantRoom = true,
-                    RequireImportantRoomWhenReviewed = false,
-                    DisallowHallway = true,
-                    RequireWallContact = true,
-                    RequireFloorContact = true,
-                    RequireBodyClearance = true,
-                    RequireReachableInteractionPoint = true,
-                    DebugLabel = "AuthoredVault"
-                };
+                var authoredVaultRequest = FixtureRequest(mainframe: false, authored: true);
 
                 int authoredIndex = 0;
                 for (; authoredIndex < selectedVaults.Count && spawnedAuthoredVaults < desiredStashCount; authoredIndex++)
@@ -168,7 +179,8 @@ namespace Y4NGZCompany.Facility.Interior
                     if (!ValidateAuthoredPlacementPose(
                             authoredVaultRequest,
                             vaultPose.Tile,
-                            vaultPose.WorldPosition,
+                            // Authored vault anchors use the front assembly as their reference.
+                            vaultPose.WorldPosition + vaultPose.WorldRotation * Vector3.forward * CompanyStashShelfSlots.CenterShift,
                             vaultPose.WorldRotation,
                             "Company Stash",
                             source,
@@ -233,29 +245,9 @@ namespace Y4NGZCompany.Facility.Interior
                 CctvModuleConfig.Log?.LogWarning("[MoonContracts.Mainframe] Authored mainframe records exist for this flow, but none resolved on generated tiles; continuing to reviewed/automatic fallback.");
             }
 
-            float mainframeBackOffset = mainframeEnabled ? GetPrefabBackOffset(_mainframePrefab, 0.34f) : 0f;
-            var mainframeRequest = mainframeEnabled ? new InteriorPlacementRequest
-            {
-                Role = InteriorPlacementRole.MainframeStandingBackToWall,
-                Footprint = FixtureFootprint.Mainframe(mainframeBackOffset),
-                PreferredTile = mansionMainframeTile,
-                ForcePreferredTile = false,
-                MinEntranceDistance = 36f,
-                AllowEntranceRoom = false,
-                PreferImportantRoom = true,
-                RequireImportantRoomWhenReviewed = false,
-                DisallowHallway = true,
-                HardDisallowHallway = true,
-                RequireWallContact = true,
-                RequireStructuralWallPatch = true,
-                RequireDoorwayApproachPath = true,
-                PreferDeadEndRoom = true,
-                RequireFloorContact = true,
-                RequireBodyClearance = true,
-                RequireReachableInteractionPoint = true,
-                RequirePlayerRoute = true,
-                DebugLabel = "Mainframe"
-            } : null;
+            var mainframeRequest = mainframeEnabled ? FixtureRequest(mainframe: true, authored: false) : null;
+            if (mainframeRequest != null)
+                mainframeRequest.PreferredTile = mansionMainframeTile;
 
             if (mainframeEnabled && !hasExistingMainframe && !spawnedAuthoredMainframe)
             {
@@ -315,30 +307,9 @@ namespace Y4NGZCompany.Facility.Interior
             for (int automaticIndex = 0; automaticIndex < automaticStashTargetCount; automaticIndex++)
             {
                 int vaultIndex = spawnedTotalVaults;
-                var vaultRequest = new InteriorPlacementRequest
-                {
-                    Role = InteriorPlacementRole.VaultWallOrFloorSafe,
-                    Footprint = GetCompanyStashFootprint(),
-                    PreferredTile = null,
-                    MustDifferFromTile = spawnedMainframeTile,
-                    ExcludedTiles = automaticStashExcludedTiles,
-                    MinEntranceDistance = 28f,
-                    AllowEntranceRoom = false,
-                    PreferImportantRoom = true,
-                    RequireImportantRoomWhenReviewed = false,
-                    DisallowHallway = true,
-                    HardDisallowHallway = true,
-                    PreferDeadEndRoom = true,
-                    RequireWallContact = true,
-                    RequireStructuralWallPatch = true,
-                    RequireDoorwayApproachPath = true,
-                    RequireFloorContact = true,
-                    RequireBodyClearance = true,
-                    RequireReachableInteractionPoint = true,
-                    RequirePlayerRoute = true,
-                    VariantIndex = vaultIndex + 1,
-                    DebugLabel = $"Vault{vaultIndex + 1}"
-                };
+                var vaultRequest = FixtureRequest(mainframe: false, authored: false, variant: vaultIndex + 1);
+                vaultRequest.MustDifferFromTile = spawnedMainframeTile;
+                vaultRequest.ExcludedTiles = automaticStashExcludedTiles;
 
                 InteriorPlacementPlan vaultPlan = null;
                 bool vaultPlanBuilt = false;

@@ -24,13 +24,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDefinition(SecurityDroneSection, "Enabled"),
                 true,
                 new ConfigDescription(
-                    "When on, security drones can launch from bays inside the building in response to security alarms. On by default. Host decides."));
+                    "Allows security drones to launch from bays inside the building. With drones off, the investigate response gives a local warning instead. Host decides."));
 
             SecurityDroneMaxAlive = cfg.BindSyncedEntry(
                 new ConfigDefinition(SecurityDroneSection, "Max Alive"),
-                2,
+                1,
                 new ConfigDescription(
-                    "The most security drones that can be active at once, including drones being launched. Host decides.",
+                    "The most security drones that can be active at once, including drones being launched. The default is one. Host decides.",
                     new AcceptableValueRange<int>(1, 4)));
 
             SecurityDroneHealth = cfg.BindSyncedEntry(

@@ -1,7 +1,51 @@
-using System;
-
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
+    // One metering pass and one settled bake per hidden still. Never poll
+    // the GPU synchronously or keep rendering while waiting for readback.
+    internal struct ObserverRefresh
+    {
+        private enum Phase { Idle, Requested, Metering, Baking, Ready }
+        private Phase _phase;
+        private float _due;
+        private int _frame;
+
+        internal void Request(float now, bool immediate)
+        {
+            if (_phase != Phase.Requested || immediate || _due > now)
+                _due = immediate ? now : now + 0.2f;
+            _phase = Phase.Requested;
+        }
+
+        internal bool TakeCamera(float now, int frame, bool pending, out bool meter)
+        {
+            meter = _phase == Phase.Requested && now >= _due;
+            if (meter)
+            {
+                _phase = Phase.Metering;
+                _due = now + 0.5f;
+            }
+            else if (_phase == Phase.Metering && frame != _frame && (!pending || now >= _due))
+                _phase = Phase.Baking;
+            else return false;
+            _frame = frame;
+            return true;
+        }
+
+        internal bool IsFinalPass(int frame) => _phase == Phase.Baking && frame == _frame;
+
+        internal void Baked(int frame)
+        {
+            if (IsFinalPass(frame)) _phase = Phase.Ready;
+        }
+
+        internal bool NeedsRepaint(int frame) => _phase == Phase.Ready && frame != _frame;
+
+        internal void Repainted()
+        {
+            if (_phase == Phase.Ready) _phase = Phase.Idle;
+        }
+    }
+
     /// <summary>
     /// Unity-free scheduling and gating rules for unmanned/unobserved CCTV monitor upkeep
     /// (#2166). Kept pure so <c>CctvGameplayRegression</c> exercises the exact production
@@ -138,17 +182,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float nextReassertAt)
         {
             return (monitorVisible || focused) && now >= nextReassertAt;
-        }
-
-        /// <summary>
-        /// Identifies CCTV's own graphics under the lower-left monitor target so they are
-        /// excluded once at capture time rather than marshaling <c>transform.name</c> on
-        /// every reassert pass.
-        /// </summary>
-        internal static bool IsOwnedLowerLeftGraphicName(string name)
-        {
-            return !string.IsNullOrEmpty(name)
-                && name.StartsWith("LethalCCTV_", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

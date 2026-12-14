@@ -1,24 +1,19 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.IO;
-using System.Reflection;
-using BepInEx;
 using DunGen;
 using UnityEngine;
-using UnityEngine.Networking;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.HighDefinition;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compat;
+using Y4NGZCompany.Facility.Shared;
 namespace Y4NGZCompany.Facility.Security
 {
     internal sealed class InteriorAlarmFixture : MonoBehaviour
     {
         private const string AlarmAudioFileName = "cctv-security-alarm.mp3";
         private const int LoudnessEnvelopeFramesPerSecond = 60;
-        private const float FallbackPulseSpeed = 12f;
         private const float AlarmRoomLightIntensityMultiplier = 2.25f;
         private const float AlarmEmissiveColorMultiplier = 7.5f;
         private const float AlarmEmissiveIntensityMultiplier = 4.5f;
@@ -44,19 +39,6 @@ namespace Y4NGZCompany.Facility.Security
         // global Time.unscaledTime so every camera lens and every light bar
         // blinks on the same clock/frequency during an alarm.
         private const float AlarmStrobePeriodSeconds = 0.18f;
-        // Scales the config volume down; a constant (not the config default) reaches
-        // installs whose profile already stores a volume.
-        private const float AlarmVolumeScale = 0.85f;
-        // A further -20% on top of AlarmVolumeScale, by the same route: a constant reaches
-        // profiles that already store a hand-set Wall Alarm Volume.
-        private const float AlarmVolumeRebalance = 0.8f;
-        // End-of-alarm ramp. The stop is allowed early at a loudness valley
-        // (between beeps) once most of the ramp has elapsed, so the tail
-        // never cuts mid-beep; the hard cap keeps the tail bounded when the
-        // envelope never dips (missing envelope → sine fallback).
-        private const float AlarmFadeOutSeconds = 1.1f;
-        private const float FadeOutValleyLoudness = 0.22f;
-        private const float FadeOutMinFractionForValleyStop = 0.35f;
         // A camera lock holds the bar steady red, between the idle glow and the alarm
         // strobe's peak. The native-emissive clone puts each lamp's own captured level on the red
         // channel; the synthetic fallback runs its red at a fixed steady pulse.
@@ -68,14 +50,15 @@ namespace Y4NGZCompany.Facility.Security
         private static readonly List<InteriorAlarmFixture> Registered = new List<InteriorAlarmFixture>();
 
         private static bool _loadStarted;
-        private static bool _loadFailed;
+        private static int _audioFrame = -1;
+        private static float _loudness;
         private static AudioClip _alarmClip;
         private static float[] _loudnessEnvelope = Array.Empty<float>();
         private static Material _fallbackAlarmRedMaterial;
         private static Material _fallbackAlarmDarkMaterial;
 
         private Light _redLight;
-        private AudioSource _audioSource;
+        internal AudioSource Siren { get; private set; }
         private Renderer[] _alarmRenderers = Array.Empty<Renderer>();
         private Material[] _alarmMaterials = Array.Empty<Material>();
         private float _lastAppliedPulse = -1f;
@@ -84,7 +67,6 @@ namespace Y4NGZCompany.Facility.Security
         private HDAdditionalLightData _nativeLightHD;
         private float _nativeLightBaseIntensity;
         private bool _usingNativeLight;
-        private float _fadeOutStartedAt = -1f;
         private readonly CctvTripTileReactionModel.BarOverride _tripOverride = new CctvTripTileReactionModel.BarOverride();
         private bool _tripRedShown;
         private Tile _owningTile;
@@ -124,8 +106,14 @@ namespace Y4NGZCompany.Facility.Security
         private void OnDisable()
         {
             EndTripRed();
+            InteriorAlarmAudio.Release(Siren);
             if (Registered.Remove(this))
                 RegistryVersion++;
+            if (Registered.Count == 0)
+            {
+                InteriorAlarmAudio.Reset();
+                _audioFrame = -1;
+            }
         }
 
         internal void Initialize(bool repairImportedMaterials = true, bool scaleNativeEmissive = false)
@@ -162,17 +150,25 @@ namespace Y4NGZCompany.Facility.Security
 
             ApplyAlarmEmission(0f);
 
-            _audioSource = gameObject.AddComponent<AudioSource>();
-            _audioSource.spatialBlend = 1f;
-            _audioSource.loop = true;
-            _audioSource.volume = CctvSecurityConfig.Current.AlarmAudioVolume * AlarmVolumeScale * AlarmVolumeRebalance;
-            _audioSource.playOnAwake = false;
-            _audioSource.rolloffMode = AudioRolloffMode.Linear;
-            _audioSource.minDistance = 3f;
-            _audioSource.maxDistance = 42f;
-            _audioSource.dopplerLevel = 0f;
+            if (Siren == null) Siren = gameObject.AddComponent<AudioSource>();
+            Siren.spatialBlend = 1f;
+            Siren.loop = true;
+            Siren.playOnAwake = false;
+            Siren.rolloffMode = AudioRolloffMode.Linear;
+            Siren.minDistance = 3f;
+            Siren.maxDistance = 42f;
+            Siren.dopplerLevel = 0f;
 
-            BeginAlarmAudioLoadIfNeeded();
+            // The persistent host completes the shared decode even if the first bar is pooled.
+            if (!_loadStarted && SurveillanceBootstrap.Instance != null)
+            {
+                _loadStarted = true;
+                FacilityAudioClipLoader.Request(SurveillanceBootstrap.Instance, AlarmAudioFileName, clip =>
+                {
+                    _alarmClip = clip;
+                    _loudnessEnvelope = BuildLoudnessEnvelope(clip);
+                });
+            }
         }
 
         private void EnsureAlarmVisualVisible()
@@ -456,12 +452,18 @@ namespace Y4NGZCompany.Facility.Security
             // the meltdown warning; it ends at the lock's end on the server clock.
             bool tripRed = ResolveTripRed(active);
 
-            // Audio follows security only — the meltdown blink is silent, and Meltdown's
-            // own announcer and music carry that sequence.
-            EnsureClipAssigned(securityActive);
+            // Meltdown alone is silent. A simultaneous protocol pulse keeps its full duration.
+            if (_audioFrame != Time.frameCount)
+            {
+                _audioFrame = Time.frameCount;
+                StartOfRound round = StartOfRound.Instance;
+                bool burst = securityActive && !MainframeProtocolDirector.IsProtocolAlarmVisualActive
+                    && CctvSecurityDirector.IsBurstAlarmActive;
+                _loudness = InteriorAlarmAudio.Tick(securityActive, burst ? CctvSecurityDirector.AlarmRemainingSeconds : -1f,
+                    round != null ? round.audioListener : null, _alarmClip, _loudnessEnvelope, CctvSecurityConfig.Current.AlarmAudioVolume);
+            }
 
-            float loudness = securityActive ? GetNormalizedLoudness(_audioSource) : 0f;
-            float pulse = securityActive ? Mathf.Lerp(0.25f, 1f, loudness) : (meltdownActive ? 1f : 0f);
+            float pulse = securityActive ? Mathf.Lerp(0.25f, 1f, _loudness) : (meltdownActive ? 1f : 0f);
 
             // Square-wave strobe on the shared camera clock so the bars blink at
             // the same frequency and phase as the CCTV camera lenses. The meltdown case
@@ -500,41 +502,6 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             bool alreadyAppliedIdleEmission = !active && _lastAppliedPulse == 0f;
-            if (_audioSource != null)
-            {
-                float targetVolume = CctvSecurityConfig.Current.AlarmAudioVolume * AlarmVolumeScale * AlarmVolumeRebalance;
-                if (securityActive)
-                {
-                    _fadeOutStartedAt = -1f;
-                    if (!Mathf.Approximately(_audioSource.volume, targetVolume))
-                        _audioSource.volume = targetVolume;
-                    if (_audioSource.clip != null && !_audioSource.isPlaying) _audioSource.Play();
-                }
-                else if (_audioSource.isPlaying)
-                {
-                    // Ramp out instead of cutting the loop mid-beep, and once
-                    // the ramp is mostly done stop at the first loudness
-                    // valley so the tail never ends inside a beep.
-                    if (_fadeOutStartedAt < 0f) _fadeOutStartedAt = Time.unscaledTime;
-                    float fadeT = (Time.unscaledTime - _fadeOutStartedAt) / AlarmFadeOutSeconds;
-                    bool atBeepValley = fadeT >= FadeOutMinFractionForValleyStop
-                        && GetNormalizedLoudness(_audioSource) <= FadeOutValleyLoudness;
-                    if (fadeT >= 1f || atBeepValley)
-                    {
-                        _audioSource.Stop();
-                        _fadeOutStartedAt = -1f;
-                    }
-                    else
-                    {
-                        float remaining = 1f - fadeT;
-                        _audioSource.volume = targetVolume * remaining * remaining;
-                    }
-                }
-                else
-                {
-                    _fadeOutStartedAt = -1f;
-                }
-            }
 
             // The trip red wrote its emission once, on its first frame.
             if (tripRed || alreadyAppliedIdleEmission)
@@ -849,73 +816,6 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
-        private void BeginAlarmAudioLoadIfNeeded()
-        {
-            if (_alarmClip != null || _loadStarted || _loadFailed) return;
-
-            string path = ResolveAlarmAudioPath();
-            if (string.IsNullOrEmpty(path))
-            {
-                _loadFailed = true;
-                CctvModuleConfig.Log?.LogWarning($"[MoonContracts.CctvSecurity] Alarm audio missing: {AlarmAudioFileName}");
-                return;
-            }
-
-            _loadStarted = true;
-            StartCoroutine(LoadAlarmAudio(path));
-        }
-
-        private IEnumerator LoadAlarmAudio(string path)
-        {
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, AudioType.MPEG))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    _loadFailed = true;
-                    CctvModuleConfig.Log?.LogWarning($"[MoonContracts.CctvSecurity] Alarm audio load failed: {request.error}");
-                    yield break;
-                }
-
-                AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                if (clip == null)
-                {
-                    _loadFailed = true;
-                    CctvModuleConfig.Log?.LogWarning("[MoonContracts.CctvSecurity] Alarm audio load returned no clip.");
-                    yield break;
-                }
-
-                clip.name = "LGU_CCTV_SecurityAlarm";
-                _alarmClip = clip;
-                _loudnessEnvelope = BuildLoudnessEnvelope(clip);
-                CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] Loaded CCTV alarm audio '{AlarmAudioFileName}' ({clip.length:0.00}s).");
-            }
-        }
-
-        private void EnsureClipAssigned(bool active)
-        {
-            if (_audioSource == null || _alarmClip == null) return;
-            if (_audioSource.clip == _alarmClip) return;
-
-            _audioSource.clip = _alarmClip;
-            if (active)
-                _audioSource.Play();
-        }
-
-        private static float GetNormalizedLoudness(AudioSource source)
-        {
-            if (source == null || source.clip == null || _loudnessEnvelope == null || _loudnessEnvelope.Length == 0)
-                return 0.5f + Mathf.Sin(Time.unscaledTime * FallbackPulseSpeed) * 0.5f;
-
-            float clipLength = Mathf.Max(0.01f, source.clip.length);
-            float normalizedTime = Mathf.Repeat(source.time, clipLength) / clipLength;
-            int index = Mathf.Clamp(
-                Mathf.FloorToInt(normalizedTime * _loudnessEnvelope.Length),
-                0,
-                _loudnessEnvelope.Length - 1);
-            return Mathf.Clamp01(_loudnessEnvelope[index]);
-        }
-
         private static float[] BuildLoudnessEnvelope(AudioClip clip)
         {
             if (clip == null || clip.samples <= 0) return Array.Empty<float>();
@@ -967,31 +867,5 @@ namespace Y4NGZCompany.Facility.Security
                 return Array.Empty<float>();
             }
         }
-
-        private static string ResolveAlarmAudioPath()
-        {
-            string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            string pluginPath = Paths.PluginPath ?? string.Empty;
-            string[] candidates =
-            {
-                !string.IsNullOrEmpty(assemblyDir) ? Path.Combine(assemblyDir, "Audio", AlarmAudioFileName) : null,
-                !string.IsNullOrEmpty(assemblyDir) ? Path.Combine(assemblyDir, AlarmAudioFileName) : null,
-                !string.IsNullOrEmpty(pluginPath) ? Path.Combine(pluginPath, "y4ngz-Y4NGZCompany", "Audio", AlarmAudioFileName) : null,
-                !string.IsNullOrEmpty(pluginPath) ? Path.Combine(pluginPath, "y4ngz-LethalCCTV", "Audio", AlarmAudioFileName) : null,
-                !string.IsNullOrEmpty(pluginPath) ? Path.Combine(pluginPath, "Audio", AlarmAudioFileName) : null,
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Audio", AlarmAudioFileName)
-            };
-
-            for (int i = 0; i < candidates.Length; i++)
-            {
-                string candidate = candidates[i];
-                if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
-                    return candidate;
-            }
-
-            return null;
-        }
     }
 }
-
-

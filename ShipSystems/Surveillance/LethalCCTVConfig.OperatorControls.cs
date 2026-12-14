@@ -15,7 +15,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 RadarSection,
                 "Use Vanilla Radar Feed",
                 true,
-                "When on, the radar at the CCTV station shows the game's own map view, centred on the camera you are watching. On by default; turn off to use the mod's simpler drawn floor plan instead, which is also used whenever the map view cannot be set up. Your own setting.");
+                "The station radar follows your selected teammate on the game's map. Turn this off to use a drawn floor plan, also used if the map is unavailable. On by default. Your own setting.");
 
             ShowRadarItemBlips = cfg.Bind(
                 RadarSection,
@@ -28,7 +28,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 "Radar Blip Scale",
                 1.0f,
                 new ConfigDescription(
-                    "Size of every radar marker: cameras, crew, monsters, objectives and scrap. At the default of 1.0 markers are their normal size, and the size difference between marker types stays the same at any setting. Your own setting.",
+                    "Size of CCTV markers, including cameras, objectives and fixtures. Native radar dots keep their usual size. Your own setting.",
                     new AcceptableValueRange<float>(0.5f, 2.5f)));
 
             ShowOperatorControlsOverlay = cfg.Bind(

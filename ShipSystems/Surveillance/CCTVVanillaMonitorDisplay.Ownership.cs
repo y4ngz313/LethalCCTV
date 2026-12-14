@@ -14,14 +14,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
-        /// <summary>The fast reassert touches a dozen native Unity properties every frame
-        /// (VideoPlayer enabled/isPlaying, MCR + two camera enabled flags, the
-        /// suppressed-graphics loop with a transform.name marshal per entry, three binding
-        /// ReassertFast driver sweeps), so it is the costliest steady part of
-        /// SurveillanceBootstrap.LateUpdate. Every vanilla code path that can steal the wall
-        /// is Harmony-patched (CCTVMonitorModePatches) and calls back with force:true
-        /// immediately after it runs, so the polled pass only needs a 0.1s safety cadence —
-        /// same shape as the existing 0.2s FullSuppression/FastMaterialVerify intervals.</summary>
+        // Safety check between event-driven material reassertions.
         private const float FastReassertIntervalSeconds = 0.1f;
         private static float _nextFastReassertAt;
         private static int _lastAfterVanillaUpdateReassertFrame = -1;
@@ -45,8 +38,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// pass, the 1s Reassert, the 1s bind maintenance, and the event-driven
         /// post-vanilla-writer hook — funnels its material write through the
         /// ScreenBinding, so this per-slot check stands down exactly the slot the
-        /// ceremony borrowed while every other slot, the suppressed lower feeds,
-        /// and the map-screen texture pin keep their normal ownership. Outside
+        /// ceremony borrowed. Other slots keep their normal ownership. Outside
         /// the scope the marker grants nothing, so a stale leftover ceremony
         /// clone is evicted by the next ordinary reassert.
         /// </summary>
@@ -80,7 +72,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 _stoodDownForQuotaPresentation = false;
                 _forceFastMaterialVerify = true;
-                _nextFullSuppressionAt = 0f;
                 _nextReassertAt = 0f;
             }
         }
@@ -103,7 +94,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             _stoodDownForExternalMonitorTakeover = false;
             _forceFastMaterialVerify = true;
-            _nextFullSuppressionAt = 0f;
             _nextReassertAt = 0f;
         }
 
@@ -124,13 +114,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!force && !_forceFastMaterialVerify && now < _nextFastReassertAt)
                 return;
             _nextFastReassertAt = now + FastReassertIntervalSeconds;
-            ReassertSuppressedLowerMonitorFeedsFrame();
-            if (now >= _nextFullSuppressionAt)
-            {
-                _nextFullSuppressionAt = now + FullSuppressionIntervalSeconds;
-                ReassertSuppressedLowerMonitorFeedsFast();
-            }
-
             bool verifyMaterial = _forceFastMaterialVerify || now >= _nextFastMaterialVerifyAt;
             if (verifyMaterial)
             {
@@ -141,12 +124,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lowerLeftBinding.ReassertFast(verifyMaterial);
             _lowerRightBinding.ReassertFast(verifyMaterial);
             _lowerRightAuxBinding.ReassertFast(verifyMaterial);
-
-            if (_mapScreenRawImage != null && _leftRenderTexture != null &&
-                _mapScreenRawImage.texture != _leftRenderTexture)
-            {
-                _mapScreenRawImage.texture = _leftRenderTexture;
-            }
         }
 
         internal static void ReassertCctvScreenOwnershipAfterVanilla(bool isLateUpdate = true)
@@ -197,26 +174,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return _giWallProbeResult;
         }
 
-        internal static bool ShouldSuppressVanillaMonitorRendererUpdate(ManualCameraRenderer renderer)
+        // mapScreen drives the terminal's "view monitor" as well as the physical
+        // wall. Never suspend its Update, cameras, or canvas for a wall binding.
+        // This applies to both the vanilla mesh and GI's replacement map screen.
+        private static bool IsSharedMapDriver(ManualCameraRenderer renderer)
         {
-            if (!_cctvModeActive || renderer == null)
+            StartOfRound round = StartOfRound.Instance;
+            return round != null && renderer == round.mapScreen;
+        }
+
+        // The vanilla mesh is shared across material slots. GI's map mesh
+        // points to a frame, so use its resolved screen identity there.
+        internal static bool ReplacesMapSurface(ManualCameraRenderer map)
+        {
+            if (!_cctvModeActive || map == null)
                 return false;
 
-            StartOfRound sor = StartOfRound.Instance;
-            // The blanket mapScreen rule exists because on the vanilla wall the map screen
-            // renderer IS the lower-left monitor CCTV paints.
-            //
-            // Under GeneralImprovements, GI repoints mapScreen.mesh at its own BigMiddle frame
-            // and drives the visible MScreen surface from it. Whenever we own that surface we
-            // are painting it, and vanilla's map Update has nothing left to contribute. When we
-            // do not own it, skipping vanilla's Update would freeze a screen we do not paint,
-            // so fall through to the driver-identity check, which matches only the drivers
-            // this binding actually displaced.
-            if (sor != null && renderer == sor.mapScreen &&
-                (!IsGeneralImprovementsMonitorWallActive() || OwnsGeneralImprovementsMapScreen()))
-            {
-                return true;
-            }
+            return OwnsGeneralImprovementsMapScreen() ||
+                   (_lowerLeftBinding.IsBound && !_lowerLeftBinding.IsGeneralImprovementsScreen &&
+                    _lowerLeftBinding.Renderer == map.mesh && _lowerLeftBinding.MaterialIndex == map.materialIndex);
+        }
+
+        internal static bool ShouldSuppressVanillaMonitorRendererUpdate(ManualCameraRenderer renderer)
+        {
+            if (!_cctvModeActive || renderer == null || IsSharedMapDriver(renderer))
+                return false;
 
             return _lowerLeftBinding.OwnsDriver(renderer) ||
                    _lowerRightBinding.OwnsDriver(renderer) ||
@@ -230,16 +212,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (CCTVShipSystemsBridge.IsExternalMonitorTakeoverActive())
                 return;
 
-
-            if (_suppressionCaptured)
-                SuppressVanillaLowerMonitorFeeds();
-
             _lowerLeftBinding.Reassert();
             _lowerRightBinding.Reassert();
             _lowerRightAuxBinding.Reassert();
-
-            if (_mapScreenRawImage != null && _leftRenderTexture != null)
-                _mapScreenRawImage.texture = _leftRenderTexture;
         }
 
         internal static bool IsCctvModeActive => _cctvModeActive;
@@ -299,12 +274,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_cctvModeActive == active)
                 return;
 
+            _observerCamera = null;
+            _observerRefresh = default;
             _cctvModeActive = active;
             if (active)
             {
                 _compositorDirty = true;
                 _nextReassertAt = 0f;
-                _nextFullSuppressionAt = 0f;
                 _nextFastMaterialVerifyAt = 0f;
                 _forceFastMaterialVerify = true;
                 _lastCompositorRenderAt = 0f;
@@ -341,19 +317,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float now = Time.unscaledTime;
             VanillaRadarFeed.SetActive(true);
             DumpMonitorDiagnosticsOnce();
-            EnsureWorldUiOverlays();
-            SuppressVanillaLowerMonitorFeeds();
             BindLeftMonitorTexture();
             BindRightMonitorTexture();
             SyncSlotTextures();
             RefreshLeftCameraLabel(now, monitorVisible: true);
             SyncRightMonitor(allowRadarWork: true);
-
-            if (_lowerLeftRoot != null && !_lowerLeftRoot.activeSelf)
-            {
-                _lowerLeftRoot.SetActive(true);
-                _lowerLeftRoot.transform.SetAsLastSibling();
-            }
 
             _compositorDirty = true;
             _forceFastMaterialVerify = true;
@@ -416,7 +384,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _machineVisionFontMaterial = null;
             _machineVisionFont = null;
             VanillaRadarFeed.SetActive(false);
-            RestoreVanillaLowerMonitorFeeds();
             _lowerRightAuxBinding.Restore();
             _lowerRightBinding.Restore();
             _lowerLeftBinding.Restore();
@@ -424,12 +391,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _driverSnapshotRound = null;
             CCTVShipSystemsBridge.EndExternalMonitorTakeover();
 
-            // Colour only: the dimmed flag belongs to MonitorFocus, so a rebuild while the panel is
-            // still HUD-hosted re-applies the tint through RightScreenUi.
-            if (_lowerLeftImage != null)
-                _lowerLeftImage.color = Color.white;
-            if (_lowerLeftRoot != null)
-                UnityEngine.Object.Destroy(_lowerLeftRoot);
             if (_rigRoot != null)
                 UnityEngine.Object.Destroy(_rigRoot);
 
@@ -441,11 +402,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _rightCamera = null;
             _slotImages = null;
             _rightRadarImage = null;
-            _rightRadarLabel = null;
-            _lowerLeftRoot = null;
-            _lowerLeftImage = null;
+            ClearRightHeaderRefs();
             _leftCameraLabel = null;
-            _leftPageLabel = null;
             _leftSwitchFlashImage = null;
             _leftReticleRoot = null;
             _leftTerminalOverlayRoot = null;
@@ -463,17 +421,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastAfterVanillaUpdateReassertFrame = -1;
             _lastAfterVanillaLateUpdateReassertFrame = -1;
             _cctvModeActive = false;
-            _loggedWaitingForTarget = false;
-            _loggedCreated = false;
             _loggedLeftMissing = false;
             _loggedRightMissing = false;
-            _loggedPinningMapVideo = false;
-            _nextProbeAt = 0f;
             _nextBindMaintenanceAt = 0f;
             _scheduledMonitorVisible = false;
             _scheduledAllowRadarWork = false;
             _nextReassertAt = 0f;
-            _nextFullSuppressionAt = 0f;
             _nextFastMaterialVerifyAt = 0f;
             _nextFastReassertAt = 0f;
             _stoodDownForQuotaPresentation = false;
@@ -531,7 +484,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _rightCamera = null;
             _slotImages = null;
             _rightRadarImage = null;
-            _rightRadarLabel = null;
+            ClearRightHeaderRefs();
             _leftReticleRoot = null;
             _leftTerminalOverlayRoot = null;
             ClearLeftScreenFurnitureRefs();
@@ -568,8 +521,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastLeftStatusText = null;
             _lastLeftSignalLostText = null;
             _lastLeftRecOn = false;
-            _lastLeftSignalLost = false;
             _signalLostStaticStep = 0;
+            Array.Clear(_leftOverlayParts, 0, _leftOverlayParts.Length);
+            _leftPartsStyle = LeftFeedStyle.Facility;
+            _leftPartsSignalLost = false;
+            _leftPartsApplied = false;
+            ClearBodycamStyleRefs();
+            ClearType05StyleRefs();
         }
 
         private static RectTransform CreateMonitorCanvas(string name, float xOffset, out Camera camera, out RenderTexture renderTexture)
@@ -646,6 +604,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CreateLeftCameraLabel(canvas);
             CreateLeftRecIndicator(canvas);
             CreateLeftStatusLine(canvas);
+            CreateLeftBodycamStyle(canvas);
+            CreateLeftType05Style(canvas);
             CreateLeftSwitchFlash(canvas);
             CreateLeftReticle(canvas);
             CreateLeftTerminalOverlayRoot(canvas);

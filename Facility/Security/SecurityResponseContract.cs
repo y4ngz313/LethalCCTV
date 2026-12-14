@@ -6,7 +6,7 @@ namespace Y4NGZCompany.Facility.Security
     /// <summary>Security response kinds selected by the host only. Meltdown stands in place of
     /// Shutdown on its rung: it starts a FacilityMeltdown meltdown, or acts as Shutdown when none
     /// can start.</summary>
-    public enum SecurityResponseKind { Drone, Mark, Siren, Shutdown, Meltdown }
+    public enum SecurityResponseKind { Drone, Mark, Siren, Shutdown, Meltdown, Warning, Investigate, Alert, Burst }
 
     /// <summary>The source of a security trip.</summary>
     public enum SecurityTripOrigin { Camera, Mainframe }
@@ -21,11 +21,17 @@ namespace Y4NGZCompany.Facility.Security
         public readonly SecurityTripOrigin Origin;
         /// <summary>Heat tier after this trip, 1-4.</summary>
         public readonly int HeatTier;
-        /// <summary>Highest tier this landing allows, 2-4 (from the stash count).</summary>
+        /// <summary>Highest tier this landing allows, independent of stash count.</summary>
         public readonly int CapTier;
 
+        internal readonly bool Investigation;
+
         public SecurityTripContext(ulong playerClientId, Vector3 position, SecurityTripOrigin origin, int heatTier, int capTier)
+            : this(playerClientId, position, origin, heatTier, capTier, false) { }
+
+        internal SecurityTripContext(ulong playerClientId, Vector3 position, SecurityTripOrigin origin, int heatTier, int capTier, bool investigation)
         {
+            Investigation = investigation;
             PlayerClientId = playerClientId;
             Position = position;
             Origin = origin;

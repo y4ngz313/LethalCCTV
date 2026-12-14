@@ -24,113 +24,50 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         PageDown,
     }
 
-    /// <summary>What a navigation key does once the radar focus is taken into account.</summary>
-    internal enum OperatorNavAction
+    // Header construction and the actual monitor render run on separate schedules.
+    internal struct RadarCue<TPlayer, TCamera> where TPlayer : class where TCamera : class
     {
-        /// <summary>Select the nearest radar camera in a 60-degree cone along the direction.</summary>
-        DirectionalPick,
-        /// <summary>Step the unified feed roster by <see cref="OperatorNavRoute.Step"/>.</summary>
-        ListStep,
-        /// <summary>Step the radar floor tab override by <see cref="OperatorNavRoute.Step"/>.</summary>
-        FloorStep,
-    }
+        private TPlayer _stagedPlayer, _visiblePlayer;
+        private TCamera _stagedCamera, _visibleCamera;
 
-    /// <summary>
-    /// A routed key. <see cref="Step"/> is the list direction for a ListStep and the fallback list
-    /// direction for a DirectionalPick that found no camera; for a FloorStep it is +1 for the
-    /// higher floor and -1 for the lower one. <see cref="DirX"/>/<see cref="DirY"/> are the pick
-    /// direction in radar pixels (y up); zero unless the action is a DirectionalPick.
-    /// </summary>
-    internal readonly struct OperatorNavRoute
-    {
-        internal OperatorNavRoute(OperatorNavAction action, int step, float dirX, float dirY)
+        internal bool Stage(TPlayer player, TCamera camera)
         {
-            Action = action;
-            Step = step;
-            DirX = dirX;
-            DirY = dirY;
+            if (ReferenceEquals(_stagedCamera, camera) && ReferenceEquals(_stagedPlayer, player)) return false;
+            _stagedPlayer = player;
+            _stagedCamera = camera;
+            return true;
         }
 
-        internal OperatorNavAction Action { get; }
-        internal int Step { get; }
-        internal float DirX { get; }
-        internal float DirY { get; }
-    }
-
-    /// <summary>One radar camera marker offered to a directional pick.</summary>
-    internal struct RadarPickCandidate
-    {
-        internal RadarPickCandidate(float x, float y, int floorRank, int rosterIndex)
+        internal void Presented()
         {
-            X = x;
-            Y = y;
-            FloorRank = floorRank;
-            RosterIndex = rosterIndex;
+            _visiblePlayer = _stagedPlayer;
+            _visibleCamera = _stagedCamera;
         }
 
-        internal float X;
-        internal float Y;
-        internal int FloorRank;
-        internal int RosterIndex;
+        internal bool CanConfirm(TPlayer player, TCamera camera) =>
+            camera != null && player != null && ReferenceEquals(_visiblePlayer, player)
+                && ReferenceEquals(_visibleCamera, camera);
     }
 
-    /// <summary>
-    /// #1741: how the operator's arrows and page keys act. With the radar focused (Space held) the
-    /// arrows pick the nearest camera marker in their direction and PageUp/PageDown move the floor
-    /// tab; otherwise every key steps the camera list. Unity-free so the rules run in net8 tests.
-    /// </summary>
     internal static class OperatorRadarNavigation
     {
-        // The cone is +/-30 degrees around the direction. Comparing squared cosines avoids a sqrt
-        // and any trig per candidate: cos^2(30) = 0.75.
-        private const float ConeCosSquared = 0.75f;
-        // Absorbs float rounding so a marker exactly on the cone edge still qualifies.
-        private const float ConeEdgeTolerance = 1e-5f;
-        // A marker this close to the origin is the origin itself (the current camera's own marker).
-        private const float OriginSkipDistanceSquared = 0.25f;
-
-        internal static OperatorNavRoute Route(OperatorNavKey key, bool radarFocused)
+        // A clear, centred shot outranks a distant glimpse at the edge of the picture.
+        internal static float ViewScore(float x, float y, float depth, float near, float far,
+            float halfHeight, float aspect)
         {
-            switch (key)
-            {
-                case OperatorNavKey.Left:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.DirectionalPick, -1, -1f, 0f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, -1, 0f, 0f);
-                case OperatorNavKey.Right:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.DirectionalPick, +1, 1f, 0f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, +1, 0f, 0f);
-                case OperatorNavKey.Up:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.DirectionalPick, -1, 0f, 1f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, -1, 0f, 0f);
-                case OperatorNavKey.Down:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.DirectionalPick, +1, 0f, -1f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, +1, 0f, 0f);
-                case OperatorNavKey.PageUp:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.FloorStep, +1, 0f, 0f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, -1, 0f, 0f);
-                default:
-                    return radarFocused
-                        ? new OperatorNavRoute(OperatorNavAction.FloorStep, -1, 0f, 0f)
-                        : new OperatorNavRoute(OperatorNavAction.ListStep, +1, 0f, 0f);
-            }
+            if (depth < near || depth > far || halfHeight <= 0f || aspect <= 0f) return -1f;
+            float u = x / (halfHeight * aspect);
+            float v = y / halfHeight;
+            if (System.Math.Abs(u) > 1f || System.Math.Abs(v) > 1f) return -1f;
+            return 1f / (1f + u * u + v * v + depth * 0.05f);
         }
 
-        /// <summary>
-        /// Maps a point in radar texture pixels into the rectangle the texture is stretched to on the
-        /// monitor. The scale is not uniform (2048x864 shows at 634.4x468), so angles and distances
-        /// must be measured after this, never in texture pixels.
-        /// </summary>
-        internal static void ToDisplay(
-            float textureX, float textureY, float textureWidth, float textureHeight,
-            float displayWidth, float displayHeight, out float displayX, out float displayY)
+        // Radar input must never fall through to the camera list.
+        internal static int Step(OperatorNavKey key, bool radarHeld)
         {
-            displayX = textureWidth > 0f ? textureX / textureWidth * displayWidth : 0f;
-            displayY = textureHeight > 0f ? textureY / textureHeight * displayHeight : 0f;
+            if (radarHeld && key != OperatorNavKey.Left && key != OperatorNavKey.Right)
+                return 0;
+            return key == OperatorNavKey.Left || key == OperatorNavKey.Up || key == OperatorNavKey.PageUp ? -1 : 1;
         }
 
         /// <summary>
@@ -144,55 +81,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (hasRedirectEnemy) return FollowPositionSource.RedirectedEnemy;
             if (hasActiveDeadBody) return FollowPositionSource.DeadBody;
             return FollowPositionSource.PlaceOfDeath;
-        }
-
-        /// <summary>
-        /// The roster index of the nearest candidate on <paramref name="selectedRank"/> whose
-        /// direction from the origin lies within 30 degrees of (<paramref name="dirX"/>,
-        /// <paramref name="dirY"/>), or -1. Ties go to the lower roster index.
-        /// </summary>
-        internal static int PickDirectional(
-            float originX, float originY, float dirX, float dirY,
-            RadarPickCandidate[] candidates, int count, int selectedRank)
-        {
-            float dirLengthSquared = dirX * dirX + dirY * dirY;
-            if (candidates == null || count <= 0 || dirLengthSquared <= 0f)
-                return -1;
-            if (count > candidates.Length)
-                count = candidates.Length;
-
-            int best = -1;
-            float bestDistanceSquared = 0f;
-            for (int i = 0; i < count; i++)
-            {
-                RadarPickCandidate candidate = candidates[i];
-                if (candidate.FloorRank != selectedRank)
-                    continue;
-
-                float dx = candidate.X - originX;
-                float dy = candidate.Y - originY;
-                float distanceSquared = dx * dx + dy * dy;
-                if (distanceSquared <= OriginSkipDistanceSquared)
-                    continue;
-
-                float dot = dx * dirX + dy * dirY;
-                if (dot <= 0f)
-                    continue;
-                // cos^2(angle) = dot^2 / (|d|^2 |dir|^2) >= cos^2(30)
-                if (dot * dot + ConeEdgeTolerance * distanceSquared * dirLengthSquared
-                    < ConeCosSquared * distanceSquared * dirLengthSquared)
-                    continue;
-
-                if (best < 0
-                    || distanceSquared < bestDistanceSquared
-                    || (distanceSquared == bestDistanceSquared && candidate.RosterIndex < best))
-                {
-                    best = candidate.RosterIndex;
-                    bestDistanceSquared = distanceSquared;
-                }
-            }
-
-            return best;
         }
 
         /// <summary>

@@ -3,6 +3,7 @@ using GameNetcodeStuff;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Facility.Stash;
 using Y4NGZCompany.ShipSystems.Surveillance;
 
 namespace Y4NGZCompany.Facility.Mainframe
@@ -16,7 +17,8 @@ namespace Y4NGZCompany.Facility.Mainframe
     internal static class MainframeActionEffects
     {
         private const string LogPrefix = "[MoonContracts.CctvSecurity]";
-        private const float ScrapScanOutlineSeconds = 5f;
+        internal const float ScrapScanOutlineSeconds = MainframeOutlineTimerTracker<GameObject>.ScrapScanSeconds;
+        internal const float LockerUnlockOutlineSeconds = MainframeOutlineTimerTracker<GameObject>.LockerUnlockSeconds;
         // The beacon is a short outline renewed while its network variable is on, so a destroyed
         // mainframe or a missed reset lets it lapse by itself.
         private const float BeaconRenewSeconds = 1f;
@@ -27,10 +29,11 @@ namespace Y4NGZCompany.Facility.Mainframe
         private static float _spawnHoldStartedAt;
         private static float _spawnHoldUntil;
 
-        private static readonly List<GameObject> ScanRoots = new List<GameObject>(64);
+        private static readonly MainframeOutlineTimerTracker<GameObject> OutlineTimers =
+            new MainframeOutlineTimerTracker<GameObject>();
+        private static readonly List<GameObject> ScratchRoots = new List<GameObject>(64);
         private static readonly List<GameObject> BeaconRoots = new List<GameObject>(8);
         private static MainframeSupport _presentationOwner;
-        private static float _scanEndsAt;
         private static bool _beaconShown;
         private static float _nextBeaconRenewAt;
         private static int _beaconEntrancesVersion = -1;
@@ -124,13 +127,24 @@ namespace Y4NGZCompany.Facility.Mainframe
                 ClearPresentation();
         }
 
+        /// <summary>Deterministic round-boundary teardown for scan, locker-unlock, beacon and spawn-hold state.</summary>
+        internal static void ResetRound()
+        {
+            if (_spawnHoldActive)
+                ReleaseSpawnHold("round-reset");
+            ClearPresentation();
+        }
+
         /// <summary>Every peer, from the scan ClientRpc: outlines the facility's scrap for 5 s.</summary>
         internal static void PulseScrapOutlines(MainframeSupport owner)
         {
-            ClearRoots(ScanRoots);
+            ScratchRoots.Clear();
             Camera camera = LocalGameplayCamera();
             if (camera == null)
+            {
+                OutlineTimers.PulseScan(null, Time.unscaledTime, null, ClearSingleOutlineRoot);
                 return;
+            }
 
             _presentationOwner = owner;
             foreach (GrabbableObject item in Object.FindObjectsByType<GrabbableObject>(FindObjectsSortMode.None))
@@ -138,12 +152,52 @@ namespace Y4NGZCompany.Facility.Mainframe
                 // A pocketed item's renderers are off; the squad-ping path would still draw them.
                 if (!IsFacilityScrap(item) || item.isPocketed)
                     continue;
-                if (CctvOutlineEffectBridge.ShowSquadPing(camera, item.gameObject, CctvOutlineChannel.Item, ScrapScanOutlineSeconds))
-                    ScanRoots.Add(item.gameObject);
+                ScratchRoots.Add(item.gameObject);
             }
 
-            _scanEndsAt = Time.unscaledTime + ScrapScanOutlineSeconds;
-            CctvModuleConfig.Log?.LogInfo($"{LogPrefix} SCRAP_SCAN_OUTLINE items={ScanRoots.Count}.");
+            OutlineTimers.PulseScan(
+                ScratchRoots,
+                Time.unscaledTime,
+                root => CctvOutlineEffectBridge.ShowSquadPing(camera, root, CctvOutlineChannel.Item, ScrapScanOutlineSeconds),
+                ClearSingleOutlineRoot);
+            ScratchRoots.Clear();
+            if (OutlineTimers.HasActiveOutlines)
+            {
+                CctvOutlineEffectBridge.PrepareSquadCamera(camera);
+                _holdingGameplayCamera = true;
+            }
+            CctvModuleConfig.Log?.LogInfo($"{LogPrefix} SCRAP_SCAN_OUTLINE items={OutlineTimers.ScanRoots.Count}.");
+        }
+
+        /// <summary>
+        /// Every peer, from OPEN STORAGE LOCKERS (#2226 D5): pulses a 15 s Green (<see cref="CctvOutlineChannel.Item"/>)
+        /// through-wall outline on the newly unlocked Storage Lockers, tracked on its own <c>LockerRoots</c> timer list
+        /// independent of <c>SCRAP SCAN</c>.
+        /// </summary>
+        internal static void PulseUnlockedLockerOutlines(MainframeSupport owner, ulong[] unlockedNetworkObjectIds)
+        {
+            ScratchRoots.Clear();
+            Camera camera = LocalGameplayCamera();
+            if (camera == null)
+            {
+                OutlineTimers.PulseLockers(null, Time.unscaledTime, null, ClearSingleOutlineRoot);
+                return;
+            }
+
+            _presentationOwner = owner;
+            CompanyStashController.ResolveLockerObjectsByNetworkIds(unlockedNetworkObjectIds, ScratchRoots);
+            OutlineTimers.PulseLockers(
+                ScratchRoots,
+                Time.unscaledTime,
+                root => CctvOutlineEffectBridge.ShowSquadPing(camera, root, CctvOutlineChannel.Item, LockerUnlockOutlineSeconds),
+                ClearSingleOutlineRoot);
+            ScratchRoots.Clear();
+            if (OutlineTimers.HasActiveOutlines)
+            {
+                CctvOutlineEffectBridge.PrepareSquadCamera(camera);
+                _holdingGameplayCamera = true;
+            }
+            CctvModuleConfig.Log?.LogInfo($"{LogPrefix} LOCKER_UNLOCK_OUTLINE lockers={OutlineTimers.LockerRoots.Count}.");
         }
 
         /// <summary>Every peer, every frame from the active physical mainframe.</summary>
@@ -151,8 +205,7 @@ namespace Y4NGZCompany.Facility.Mainframe
         {
             _presentationOwner = owner;
             float now = Time.unscaledTime;
-            if (ScanRoots.Count > 0 && now >= _scanEndsAt)
-                ClearRoots(ScanRoots);
+            bool holdCamera = OutlineTimers.Tick(now, ClearSingleOutlineRoot);
 
             if (beaconOn)
             {
@@ -166,10 +219,11 @@ namespace Y4NGZCompany.Facility.Mainframe
                 _beaconEntrancesVersion = -1;
             }
 
-            Camera camera = ScanRoots.Count > 0 ? LocalGameplayCamera() : null;
+            Camera camera = holdCamera ? LocalGameplayCamera() : null;
             if (camera != null)
             {
-                // Squad pings disable the shared effect when their own pings end; re-arm it.
+                // Squad pings disable the shared effect when their own pings end; re-arm it while
+                // either SCRAP SCAN (5 s) or Storage Locker unlock outlines (15 s) remain active.
                 CctvOutlineEffectBridge.PrepareSquadCamera(camera);
                 _holdingGameplayCamera = true;
             }
@@ -209,7 +263,8 @@ namespace Y4NGZCompany.Facility.Mainframe
 
         private static void ClearPresentation()
         {
-            ClearRoots(ScanRoots);
+            OutlineTimers.ClearAll(ClearSingleOutlineRoot);
+            ScratchRoots.Clear();
             ClearBeacon();
             _beaconShown = false;
             _beaconEntrancesVersion = -1;
@@ -235,15 +290,10 @@ namespace Y4NGZCompany.Facility.Mainframe
                 $"{LogPrefix} MAINFRAME_SPAWN_RELEASE reason={reason} heldSeconds={Time.time - _spawnHoldStartedAt:0.0}.");
         }
 
-        private static void ClearRoots(List<GameObject> roots)
+        private static void ClearSingleOutlineRoot(GameObject root)
         {
-            for (int i = 0; i < roots.Count; i++)
-            {
-                if (roots[i] != null)
-                    CctvOutlineEffectBridge.ClearSquadPing(roots[i]);
-            }
-
-            roots.Clear();
+            if (root != null)
+                CctvOutlineEffectBridge.ClearSquadPing(root);
         }
 
         private static void ClearBeacon()

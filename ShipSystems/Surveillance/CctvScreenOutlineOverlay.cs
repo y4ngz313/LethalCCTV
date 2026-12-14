@@ -10,6 +10,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static class CctvScreenOutlineOverlay
     {
         private const int MaxBoxes = 28;
+        private static readonly CctvFeedLabels Labels = new CctvFeedLabels(MaxBoxes + 1);
         private const float LineOfSightOriginOffset = 0.08f;
         private const float MinSampleExtentMeters = 0.03f;
         private static RectTransform _root;
@@ -29,9 +30,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             internal OutlineBox Box;
             internal float Alpha, VisibilityUntil;
             internal bool Acquired, Visible, Seen;
+            internal int LabelPriority;
             internal Rect LastRect;
             internal Vector3 LastWorld;
             internal Vector3 VisibilityWorld;
+            internal CctvCrewBody Body;
+            internal float Fov;
             internal CctvTargetCache.ScreenTarget Target;
         }
 
@@ -102,21 +106,38 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             int visibilityBudget = 8;
             float baseFov = SurveillanceBootstrap.Config?.FieldOfView?.Value ?? 60f;
             float zoom = Mathf.Tan(baseFov * Mathf.Deg2Rad * 0.5f) / Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * 0.5f);
-            foreach (CctvTargetCache.ScreenTarget target in CctvTargetCache.ScreenTargets)
+            Labels.Begin(size);
+            var followed = VanillaRadarFeed.FollowedPlayer;
+            var targets = CctvTargetCache.ScreenTargets;
+            for (int i = 0; i < targets.Count; i++)
             {
+                var target = targets[i];
                 if (target.TracksRoot && (target.Root == null || !target.Root.gameObject.activeInHierarchy)) continue;
-                Bounds bounds = target.ResolveCurrentBounds();
+                bool crew = target.Kind == CctvTargetCache.TargetKind.Player;
+                CctvCrewBody body = default;
+                Bounds bounds;
+                if (crew)
+                {
+                    if (!RadarCameraSuggestion.TryBody(target.Player, out body)) continue;
+                    bounds = new Bounds(body.Feet, Vector3.zero);
+                    bounds.Encapsulate(body.Helmet + Vector3.up * 0.22f);
+                    bounds.Encapsulate(body.Left);
+                    bounds.Encapsulate(body.Right);
+                    bounds.Expand(new Vector3(0.48f, 0f, 0.48f));
+                }
+                else bounds = target.ResolveCurrentBounds();
                 if ((bounds.center - camera.transform.position).sqrMagnitude > 3600f) continue;
                 if (!TryProjectBounds(camera, bounds, out Rect rect)) continue;
+                bool followedCrew = crew && followed == target.Player;
                 CctvRevealCategory category = Category(target.Kind);
                 Tracks.TryGetValue(target.SourceId, out Track track);
-                float dx = Mathf.Max(rect.xMin - 0.5f, 0f, 0.5f - rect.xMax) * size.x / size.y;
-                float dy = Mathf.Max(rect.yMin - 0.5f, 0f, 0.5f - rect.yMax);
+                float dx = Mathf.Max(rect.xMin - 0.5f, Mathf.Max(0f, 0.5f - rect.xMax)) * size.x / size.y;
+                float dy = Mathf.Max(rect.yMin - 0.5f, Mathf.Max(0f, 0.5f - rect.yMax));
                 float aimDistance = Mathf.Sqrt(dx * dx + dy * dy);
                 float pixels = Mathf.Min(rect.width * (camera.targetTexture != null ? camera.targetTexture.width : 768),
                     rect.height * (camera.targetTexture != null ? camera.targetTexture.height : 432));
                 bool near = CctvRevealPolicy.Eligible(category, track != null && track.Acquired, aimDistance, true, zoom, pixels);
-                if (track == null && (!near || Tracks.Count >= MaxBoxes)) continue;
+                if (track == null && ((!near && !followedCrew) || Tracks.Count >= MaxBoxes)) continue;
                 if (track == null)
                 {
                     track = new Track { Box = Pool.Count > 0 ? Pool.Pop() : new OutlineBox(_root) };
@@ -125,16 +146,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 track.Seen = true;
                 track.Target = target;
                 if ((bounds.center - track.VisibilityWorld).sqrMagnitude > 0.0001f) track.VisibilityUntil = 0f;
-                if (near && now >= track.VisibilityUntil)
+                if (crew && (track.Fov != camera.fieldOfView || body.MovedFrom(track.Body)))
+                    track.VisibilityUntil = 0f;
+                if ((near || followedCrew) && now >= track.VisibilityUntil)
                 {
                     if (visibilityBudget-- > 0)
                     {
-                        track.Visible = IsTargetVisibleToCamera(camera, new TargetSnapshot { Bounds = bounds, Root = target.Root });
+                        track.Body = body;
+                        track.Fov = camera.fieldOfView;
+                        track.Visible = crew
+                            ? RadarCameraSuggestion.BodyScore(holder, target.Player, true, body) >= 0f
+                            : IsTargetVisibleToCamera(camera, new TargetSnapshot { Bounds = bounds, Root = target.Root });
                         track.VisibilityWorld = bounds.center;
                         track.VisibilityUntil = now + 0.10f;
                     }
                     else track.Visible = false; // Never reveal on an unvalidated frame.
                 }
+                // Keep fixture text off the visible subject outside the reveal radius.
+                if (followedCrew && track.Visible && !near)
+                    Labels.Reserve(new Rect(Vector2.Scale(rect.min, size), Vector2.Scale(rect.size, size)));
                 track.Acquired = near && track.Visible;
                 // A hidden subject fades at its last visible location.
                 if (track.Visible && near) { track.LastRect = rect; track.LastWorld = bounds.center; }
@@ -147,11 +177,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!track.Seen) track.Acquired = false;
                 track.Alpha = CctvRevealPolicy.Fade(track.Alpha, track.Acquired, delta);
                 IsFading |= track.Alpha > 0f && track.Alpha < 1f;
-                if (track.Alpha <= 0f && !track.Acquired) { Expired.Add(pair.Key); continue; }
+                if (track.Alpha <= 0f && !track.Acquired)
+                {
+                    if (track.Seen && followed != null && track.Target.Player == followed)
+                    {
+                        track.Box.Hide();
+                        track.LabelPriority = -1;
+                    }
+                    else Expired.Add(pair.Key);
+                    continue;
+                }
                 track.Box.Set(center, size, track.LastRect, ColorFor(track.Target.Kind), track.Target.Label,
                     track.Alpha, track.Target.IsArea, camera, track.LastWorld, track.Target.AreaRadius);
+                bool player = track.Target.Kind == CctvTargetCache.TargetKind.Player;
+                if (player) Labels.Reserve(track.Box.Subject);
+                track.LabelPriority = !track.Acquired ? 3 : !player ? 2 :
+                    followed != null && track.Target.Root == followed.transform ? 0 : 1;
             }
             foreach (long key in Expired) { Tracks[key].Box.Hide(); Pool.Push(Tracks[key].Box); Tracks.Remove(key); }
+            for (int priority = 0; priority <= 3; priority++)
+                foreach (Track track in Tracks.Values)
+                    if (track.LabelPriority == priority) track.Box.PlaceLabel(track.Target.IsArea);
             if (Expired.Count > 0) CCTVVanillaMonitorDisplay.InvalidateMachineVisionUi();
         }
 
@@ -300,6 +346,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             private readonly Image pin;
             private readonly TextMeshProUGUI label;
             private readonly Image labelBacking;
+            internal Rect Subject { get; private set; }
             internal OutlineBox(RectTransform parent)
             {
                 root = new GameObject("Target", typeof(RectTransform), typeof(CanvasGroup)).GetComponent<RectTransform>();
@@ -326,10 +373,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 label.alignment = TextAlignmentOptions.MidlineLeft;
                 label.raycastTarget = false;
                 label.rectTransform.pivot = new Vector2(0f, 0f);
-                label.rectTransform.sizeDelta = new Vector2(210f, 24f);
+                label.rectTransform.sizeDelta = new Vector2(210f, CctvFeedLabels.Height);
                 Hide();
             }
             internal void Hide() { if (root != null) root.gameObject.SetActive(false); }
+            internal void PlaceLabel(bool areaLabel)
+            {
+                bool show = Labels.TryPlace(Subject, labelBacking.rectTransform.sizeDelta.x, areaLabel, out Rect tag);
+                labelBacking.gameObject.SetActive(show);
+                label.gameObject.SetActive(show);
+                if (!show) return;
+                Vector2 offset = new Vector2(tag.x, tag.y) - Subject.center;
+                labelBacking.rectTransform.anchoredPosition = offset;
+                label.rectTransform.anchoredPosition = offset + new Vector2(6f, 0f);
+            }
+
             internal void Set(Vector2 paneCenter, Vector2 paneSize, Rect rect, Color color, string text,
                 float alpha, bool isArea, Camera camera, Vector3 world, float radius)
             {
@@ -338,6 +396,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Vector2 position = paneCenter + Vector2.Scale(rect.center - Vector2.one * 0.5f, paneSize);
                 root.anchoredPosition = position;
                 Vector2 half = new Vector2(Mathf.Max(6f, rect.width * paneSize.x * 0.5f + 3f), Mathf.Max(6f, rect.height * paneSize.y * 0.5f + 3f));
+                Subject = new Rect(Vector2.Scale(rect.center, paneSize) - half, half * 2f);
                 float arm = Mathf.Clamp(Mathf.Min(half.x, half.y) * 0.45f, 5f, 14f);
                 for (int i = 0; i < 4; i++)
                 {
@@ -351,17 +410,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 {
                     label.text = text;
                     float preferredWidth = Mathf.Clamp(label.GetPreferredValues(text).x + 12f, 60f, 220f);
-                    label.rectTransform.sizeDelta = new Vector2(preferredWidth - 12f, 24f);
-                    labelBacking.rectTransform.sizeDelta = new Vector2(preferredWidth, 24f);
+                    label.rectTransform.sizeDelta = new Vector2(preferredWidth - 12f, CctvFeedLabels.Height);
+                    labelBacking.rectTransform.sizeDelta = new Vector2(preferredWidth, CctvFeedLabels.Height);
                 }
                 label.color = new Color(0.87f, 0.94f, 0.96f, 1f);
-                float labelWidth = labelBacking.rectTransform.sizeDelta.x;
-                Vector2 labelPos = isArea ? new Vector2(9f, 3f) : new Vector2(-half.x, half.y + 3f);
-                labelPos.x = Mathf.Clamp(labelPos.x, paneCenter.x - paneSize.x * 0.5f - position.x + 4f, paneCenter.x + paneSize.x * 0.5f - position.x - labelWidth - 4f);
-                labelPos.y = Mathf.Clamp(labelPos.y, paneCenter.y - paneSize.y * 0.5f - position.y + 40f,
-                    paneCenter.y + paneSize.y * 0.5f - position.y - 98f);
-                labelBacking.rectTransform.anchoredPosition = labelPos;
-                label.rectTransform.anchoredPosition = labelPos + new Vector2(6f, 0f);
                 for (int i = 0; i < area.Length; i++)
                 {
                     area[i].gameObject.SetActive(isArea);

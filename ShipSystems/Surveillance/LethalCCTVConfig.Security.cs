@@ -8,11 +8,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         private void BindSecurityAndTracking(ConfigFile cfg)
         {
+            cfg.Bind(DiagnosticsSection, "Security Defaults Revision", 1, "Internal marker for a one-time security settings upgrade. Leave this at 1. Your own setting.");
+
             AllCamerasPassive = cfg.BindSyncedEntry(
                 new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "All Cameras Passive"),
                 false,
                 new ConfigDescription(
-                    "When on, every camera stays passive on every moon: none watches for players and no camera alarm can go off, though the cameras still show on the ship monitor. Off by default. Host decides."));
+                    "Keeps every camera passive on every moon. The ship can still view the feeds. A failed mainframe login can still raise heat when security is active. Cancelling the login adds no heat. Host decides."));
 
             BreakableCameras = cfg.BindSyncedEntry(
                 new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Breakable Cameras"),
@@ -31,7 +33,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Close Lockdown Gates During Alarms"),
                 true,
                 new ConfigDescription(
-                    "When on, a security alarm closes gates over the main entrance and fire exits for as long as the alarm lasts. On by default; the mod brings its own gates, or uses Contracted's gates when that mod is installed. Host decides."));
+                    "Closes gates over the main entrance and fire exits while a siren response lasts. The three-second burst leaves the gates alone. The mod uses Contracted's gates when installed and supplies its own otherwise. Host decides."));
 
             ShowMainEntranceTrackingBox = cfg.BindSyncedEntry(
                 new ConfigDefinition(ShipMonitorSection, "Show Main Entrance Tracking Box"),

@@ -186,8 +186,11 @@ namespace Y4NGZCompany.Facility.Security.Drone
         // ventCost prices a vent by its index (lower wins, ties to the lower index); null is the straight line from position.
         // It is only called when step 5 is reached.
         public DroneFleetAction Dispatch(ulong targetClientId, FleetPoint position, int maxAlive, double now = 0d, string context = null,
-            Func<int, float> ventCost = null)
+            Func<int, float> ventCost = null, bool investigation = false)
         {
+            // Investigations redirect a single drone and never promise a queued launch.
+            if (investigation)
+                maxAlive = 1;
             if (TryLaunch(targetClientId, position, maxAlive, out DroneFleetAction launch))
             {
                 RemoveQueued(targetClientId);
@@ -202,7 +205,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
             if (idle >= 0)
                 return Retarget(idle, targetClientId, position);
 
-            DroneFleetAction queued = TryQueue(targetClientId, position, maxAlive, now, context);
+            DroneFleetAction queued = investigation ? default : TryQueue(targetClientId, position, maxAlive, now, context);
             if (queued.Kind == DroneFleetActionKind.Queued)
                 return queued;
 

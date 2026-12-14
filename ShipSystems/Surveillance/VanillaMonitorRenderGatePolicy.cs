@@ -17,10 +17,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             => insideViewFrustum && sqrDistanceToSurface <= MaxViewDistanceSqr;
 
         internal static bool AllowsRender(
-            bool gateEnabled, bool viewKnown, bool inTerminalMenu, bool operatorSeatFocused, bool anySurfaceViewed)
+            bool gateEnabled, bool viewKnown, bool inTerminalMenu, bool operatorSeatFocused, bool anySurfaceViewed,
+            bool displacedMap = false, bool externalView = false)
         {
             if (!gateEnabled) return true;                         // config off: vanilla unchanged
-            if (inTerminalMenu || operatorSeatFocused) return true; // direct consumers
+            if (inTerminalMenu || externalView) return true;
+            // CCTV uses its own radar. Seat focus alone does not consume the
+            // covered vanilla map, but an active bodycam still can.
+            if (operatorSeatFocused && !displacedMap) return true;
             if (!viewKnown) return true;                           // no view camera / no surface: fail open
             return anySurfaceViewed;
         }

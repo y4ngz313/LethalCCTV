@@ -210,7 +210,7 @@ namespace Y4NGZCompany.Facility.Security
             EnsureCodesConfiguredFromRuntimeStashes();
 
             var sb = new StringBuilder();
-            sb.Append("Company Stash Codes\n");
+            sb.Append("Storage Locker Codes\n");
             sb.Append("moon=").Append(StartOfRound.Instance?.currentLevel?.PlanetName ?? "<none>")
               .Append(" seed=").Append(StartOfRound.Instance != null ? StartOfRound.Instance.randomMapSeed.ToString() : "na")
               .Append(" codeSeed=").Append(_configuredSeed)
@@ -225,7 +225,7 @@ namespace Y4NGZCompany.Facility.Security
 
             if (_debugVaultCodes == null || _debugVaultCodes.Length == 0)
             {
-                sb.Append("No Company Stash codes configured for this generation.");
+                sb.Append("No Storage Locker codes configured for this generation.");
                 return sb.ToString();
             }
 
@@ -313,7 +313,7 @@ namespace Y4NGZCompany.Facility.Security
                     Code = code,
                     IsAssigned = assignedIndex >= 0,
                     StashIndex = assignedIndex,
-                    StashLabel = assignedIndex >= 0 ? $"Company Stash {assignedIndex + 1}" : "decoy"
+                    StashLabel = assignedIndex >= 0 ? $"Storage Locker {assignedIndex + 1}" : "decoy"
                 };
             }
 

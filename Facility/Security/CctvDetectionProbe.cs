@@ -8,13 +8,8 @@ namespace Y4NGZCompany.Facility.Security
         private const float DetectionRangeM = 28f;
         private const float DetectionHalfAngleDeg = 35f;
 
-        internal static bool TryFindVisiblePlayer(CctvSecurityCameraState camera, out PlayerControllerB player)
-        {
-            return TryFindVisiblePlayer(camera, out player, out _);
-        }
-
         /// <summary>
-        /// <paramref name="player"/> is the nearest visible crew member — the one the
+        /// <paramref name="player"/> is the nearest eligible visible crew member — the one the
         /// camera tracks and the alarm is attributed to. <paramref name="sawLocalPlayer"/>
         /// answers the separate question the personal spotting alert needs: was *this*
         /// client's player in the cone at all, even standing behind someone closer. The
@@ -22,12 +17,15 @@ namespace Y4NGZCompany.Facility.Security
         /// </summary>
         internal static bool TryFindVisiblePlayer(
             CctvSecurityCameraState camera,
+            float now,
+            bool canScan,
             out PlayerControllerB player,
             out bool sawLocalPlayer)
         {
             player = null;
             sawLocalPlayer = false;
-            if (camera == null || camera.Transform == null || !camera.IsSecurityActive || camera.IsBroken) return false;
+            var counted = camera.CountedPlayers;
+            if (!canScan && (counted == null || counted.Count == 0)) return false;
             PlayerControllerB[] players = StartOfRound.Instance?.allPlayerScripts;
             if (players == null) return false;
             PlayerControllerB local = StartOfRound.Instance.localPlayerController;
@@ -36,8 +34,31 @@ namespace Y4NGZCompany.Facility.Security
             for (int i = 0; i < players.Length; i++)
             {
                 PlayerControllerB candidate = players[i];
-                if (!IsValidPlayer(candidate)) continue;
-                if (!CanSeePlayer(camera.Transform, candidate, out float sqr)) continue;
+                if (candidate == null) continue;
+                if ((camera.ReplicatedExcludedSlots & CctvSecurityCameraState.SlotBit(candidate.playerClientId)) != 0)
+                    continue;
+                CctvSecurityCameraState.CountedSighting sighting = default;
+                bool blocked = counted != null && counted.TryGetValue(candidate.playerClientId, out sighting);
+                if (blocked && (!ReferenceEquals(sighting.Player, candidate) || sighting.ClientId != candidate.actualClientId))
+                {
+                    counted.Remove(candidate.playerClientId);
+                    blocked = false;
+                }
+                if (!canScan && !blocked) continue;
+                // Eligibility gates new scans only. A player entering the ship can genuinely
+                // leave this camera's view while ineligible for detection.
+                if (!blocked && !IsValidPlayer(candidate)) continue;
+                bool visible = CanSeePlayer(camera.Transform, candidate, out float sqr);
+                if (blocked)
+                {
+                    if (visible && sighting.LastMiss == 0f) continue;
+                    if (sighting.ObserveBreak(visible, now))
+                        counted.Remove(candidate.playerClientId);
+                    else
+                        counted[candidate.playerClientId] = sighting;
+                    continue;
+                }
+                if (!visible) continue;
                 if (candidate == local) sawLocalPlayer = true;
                 if (sqr >= bestSqr) continue;
                 bestSqr = sqr;
@@ -48,8 +69,7 @@ namespace Y4NGZCompany.Facility.Security
 
         private static bool IsValidPlayer(PlayerControllerB player)
         {
-            return player != null &&
-                   CctvDetectionEligibility.IsDetectable(
+            return CctvDetectionEligibility.IsDetectable(
                        player,
                        player.actualClientId,
                        player.isPlayerControlled,

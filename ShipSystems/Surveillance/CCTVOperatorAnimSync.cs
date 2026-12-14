@@ -6,56 +6,25 @@ using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
+using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    public sealed class CCTVOperatorAnimMessage
-    {
-        public byte Kind;
-        public int PlayerId;
-        public sbyte JoyX;
-        public sbyte JoyY;
-        public byte Arg;
-        public int Yaw;
-
-        internal static void Write(FastBufferWriter writer, CCTVOperatorAnimMessage message)
-        {
-            writer.WriteValueSafe(message.Kind);
-            writer.WriteValueSafe(message.PlayerId);
-            writer.WriteValueSafe(message.JoyX);
-            writer.WriteValueSafe(message.JoyY);
-            writer.WriteValueSafe(message.Arg);
-            writer.WriteValueSafe(message.Yaw);
-        }
-
-        internal static CCTVOperatorAnimMessage Read(FastBufferReader reader)
-        {
-            var message = new CCTVOperatorAnimMessage();
-            reader.ReadValueSafe(out message.Kind);
-            reader.ReadValueSafe(out message.PlayerId);
-            reader.ReadValueSafe(out message.JoyX);
-            reader.ReadValueSafe(out message.JoyY);
-            reader.ReadValueSafe(out message.Arg);
-            reader.ReadValueSafe(out message.Yaw);
-            return message;
-        }
-    }
-
     /// <summary>
     /// Network mirror for operator animation state. One-shot messages for
-    /// enter/exit/button/slot/control/radar; the joystick deflection is
-    /// quantized to sbyte and throttled to ~12 Hz while the operator is
-    /// actively steering a camera (never per-frame).
+    /// enter/exit/button/slot/control/radar; while the operator steers a camera
+    /// the joystick direction goes out through CctvJoystickSendGate (on a
+    /// change, else a heartbeat, never per-frame).
     /// Remote clients apply the messages to an OperatorAnimSession on that
     /// player so everyone sees the operator lean in and work the console.
     /// </summary>
     internal static class CCTVOperatorAnimSync
     {
         private const string CHANNEL = "y4ngz_cctv_anim_v1";
-        private const float JoystickSendInterval = 1f / 12f;
-        private const float JoystickHeartbeatSeconds = 1f;
         private const float JoystickDiagnosticInterval = 1f;
+        private const float MainframeTypingSendInterval = 0.10f;
+        private const float ReconcileRetrySeconds = 1.0f;
         internal const string MainframeDefaultStopTrigger = "SA_stopAnimation";
 
         private const byte KindEnter = 1;
@@ -67,20 +36,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const byte KindJoystick = 7;
         private const byte KindMainframeEnter = 8;
         private const byte KindMainframeExit = 9;
+        private const byte KindMainframeTyping = 10;
+
+        private sealed class RemoteMainframeSession
+        {
+            public int PlayerId;
+            public PlayerControllerB Player;
+            public ulong MainframeNetId;
+            public object OverlayHandle;
+            public float StartedAt;
+            public float TypingPulseUntil;
+            public float TypingWeight;
+            public bool WindingDown;
+            public float ExitStartedAt;
+        }
 
         private static CctvMessageChannel<CCTVOperatorAnimMessage> _message;
         private static readonly Dictionary<int, OperatorAnimSession> _remoteSessions =
             new Dictionary<int, OperatorAnimSession>();
-        private static readonly HashSet<int> _remoteMainframePlayers = new HashSet<int>();
+        private static readonly Dictionary<int, RemoteMainframeSession> _remoteMainframeSessions =
+            new Dictionary<int, RemoteMainframeSession>();
+        private static StationReconcileGate _cctvReconcileGate;
+        private static StationReconcileGate _mainframeReconcileGate;
         private static readonly List<int> _endedSessionIds = new List<int>();
+        private static readonly List<int> _endedMainframeIds = new List<int>();
         private static readonly Dictionary<int, float> _nextRemoteJoystickDiagnosticAt =
             new Dictionary<int, float>();
         private static readonly HashSet<int> _remoteJoystickDiagnosticLogged = new HashSet<int>();
-        private static float _nextJoystickSendAt;
-        private static float _nextJoystickHeartbeatAt;
         private static float _nextLocalJoystickDiagnosticAt;
-        private static sbyte _lastSentJoyX = sbyte.MaxValue;
-        private static sbyte _lastSentJoyY = sbyte.MaxValue;
+        private static float _nextMainframeTypingSendAt;
+        private static readonly CctvJoystickSendGate _joystickSendGate = new CctvJoystickSendGate();
         private static bool _localJoystickDiagnosticLogged;
 
         internal static void Initialize()
@@ -105,19 +90,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void Shutdown()
         {
-            foreach (KeyValuePair<int, OperatorAnimSession> pair in _remoteSessions)
-                pair.Value?.EndImmediate("sync-shutdown");
-            _remoteSessions.Clear();
-
-            foreach (int playerId in new List<int>(_remoteMainframePlayers))
-                ApplyRemoteMainframeExit(playerId, ResolvePlayer(playerId), "sync-shutdown");
-            _remoteMainframePlayers.Clear();
-
-            _nextRemoteJoystickDiagnosticAt.Clear();
-            _remoteJoystickDiagnosticLogged.Clear();
-
+            ClearAllRemoteSessions("sync-shutdown");
             _message?.Shutdown();
             _message = null;
+        }
+
+        internal static void ResetRound()
+        {
+            ClearAllRemoteSessions("round-reset");
+        }
+
+        private static void ClearAllRemoteSessions(string reason)
+        {
+            foreach (KeyValuePair<int, OperatorAnimSession> pair in _remoteSessions)
+                pair.Value?.EndImmediate(reason);
+            _remoteSessions.Clear();
+
+            foreach (KeyValuePair<int, RemoteMainframeSession> pair in _remoteMainframeSessions)
+                StopRemoteMainframeImmediate(pair.Value, reason, restoreFlags: true, requestStop: true);
+            _remoteMainframeSessions.Clear();
+
+            _cctvReconcileGate.Reset();
+            _mainframeReconcileGate.Reset();
+            _nextRemoteJoystickDiagnosticAt.Clear();
+            _remoteJoystickDiagnosticLogged.Clear();
+            _nextMainframeTypingSendAt = 0f;
         }
 
         internal static void TickRemoteHandsAfterCamera()
@@ -128,47 +125,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void Tick()
         {
-            if (_remoteSessions.Count == 0)
-                return;
-
-            _endedSessionIds.Clear();
-            foreach (KeyValuePair<int, OperatorAnimSession> pair in _remoteSessions)
+            ReconcileRemoteCctvSessions();
+            if (_remoteSessions.Count > 0)
             {
-                OperatorAnimSession session = pair.Value;
-                if (session == null)
+                _endedSessionIds.Clear();
+                foreach (KeyValuePair<int, OperatorAnimSession> pair in _remoteSessions)
                 {
-                    _endedSessionIds.Add(pair.Key);
-                    continue;
+                    OperatorAnimSession session = pair.Value;
+                    if (session == null)
+                    {
+                        _endedSessionIds.Add(pair.Key);
+                        continue;
+                    }
+                    session.Tick();
+                    if (!session.IsActive && !session.IsWindingDown)
+                        _endedSessionIds.Add(pair.Key);
                 }
-                session.Tick();
-                if (!session.IsActive && !session.IsWindingDown)
-                    _endedSessionIds.Add(pair.Key);
+                for (int i = 0; i < _endedSessionIds.Count; i++)
+                    _remoteSessions.Remove(_endedSessionIds[i]);
             }
-            for (int i = 0; i < _endedSessionIds.Count; i++)
-                _remoteSessions.Remove(_endedSessionIds[i]);
+
+            TickRemoteMainframeSessions();
         }
 
-        /// <summary>Throttled joystick deflection sync for the local operator.</summary>
+        /// <summary>The local operator's steering direction, sent when the send gate allows.</summary>
         internal static void TickLocalJoystickSend(OperatorAnimSession localSession)
         {
             if (_message == null || localSession == null || !localSession.IsActive)
                 return;
             if (!localSession.CameraControlActive)
                 return;
-            if (Time.unscaledTime < _nextJoystickSendAt)
+            if (!_joystickSendGate.TryTake(Time.unscaledTime, localSession.JoystickCommand, out sbyte x, out sbyte y))
                 return;
 
-            sbyte x = QuantizeAxis(localSession.JoystickCommand.x);
-            sbyte y = QuantizeAxis(localSession.JoystickCommand.y);
-            bool changed = x != _lastSentJoyX || y != _lastSentJoyY;
-            bool heartbeatDue = Time.unscaledTime >= _nextJoystickHeartbeatAt;
-            if (!changed && !heartbeatDue)
-                return;
-
-            _nextJoystickSendAt = Time.unscaledTime + JoystickSendInterval;
-            _nextJoystickHeartbeatAt = Time.unscaledTime + JoystickHeartbeatSeconds;
-            _lastSentJoyX = x;
-            _lastSentJoyY = y;
             Send(new CCTVOperatorAnimMessage
             {
                 Kind = KindJoystick,
@@ -180,8 +169,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void SendEnter(PlayerControllerB player, int activeSlot)
         {
-            _lastSentJoyX = sbyte.MaxValue;
-            _lastSentJoyY = sbyte.MaxValue;
+            _joystickSendGate.Reset();
             _localJoystickDiagnosticLogged = false;
             _nextLocalJoystickDiagnosticAt = 0f;
             Send(new CCTVOperatorAnimMessage { Kind = KindEnter, PlayerId = GetPlayerId(player), Arg = (byte)Mathf.Clamp(activeSlot, 0, 255) });
@@ -213,10 +201,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Send(new CCTVOperatorAnimMessage { Kind = KindRadarLook, PlayerId = GetPlayerId(player), Arg = looking ? (byte)1 : (byte)0 });
         }
 
-        internal static void SendMainframeEnter(PlayerControllerB player, short yaw)
+        internal static void SendMainframeEnter(PlayerControllerB player, short yaw, ulong mainframeNetId = 0UL)
         {
-            Send(new CCTVOperatorAnimMessage { Kind = KindMainframeEnter, PlayerId = GetPlayerId(player), Yaw = yaw });
+            _nextMainframeTypingSendAt = 0f;
+            Send(new CCTVOperatorAnimMessage
+            {
+                Kind = KindMainframeEnter,
+                PlayerId = GetPlayerId(player),
+                Yaw = yaw,
+                TargetNetworkId = mainframeNetId,
+            });
             ReportOperatorNoiseToBundy(player);
+        }
+
+        internal static void NotifyLocalMainframeKeystroke(PlayerControllerB player, ulong mainframeNetId = 0UL)
+        {
+            if (_message == null || player == null || Time.unscaledTime < _nextMainframeTypingSendAt)
+                return;
+
+            _nextMainframeTypingSendAt = Time.unscaledTime + MainframeTypingSendInterval;
+            Send(new CCTVOperatorAnimMessage
+            {
+                Kind = KindMainframeTyping,
+                PlayerId = GetPlayerId(player),
+                TargetNetworkId = mainframeNetId,
+            });
         }
 
         /// <summary>
@@ -236,9 +245,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 player.transform.position, Y4NGZCompany.Core.Compat.BundyWorldNoiseBridge.CctvStationUse, player);
         }
 
-        internal static void SendMainframeExit(PlayerControllerB player)
+        internal static void SendMainframeExit(PlayerControllerB player, ulong mainframeNetId = 0UL)
         {
-            Send(new CCTVOperatorAnimMessage { Kind = KindMainframeExit, PlayerId = GetPlayerId(player) });
+            Send(new CCTVOperatorAnimMessage
+            {
+                Kind = KindMainframeExit,
+                PlayerId = GetPlayerId(player),
+                TargetNetworkId = mainframeNetId,
+            });
         }
 
         private static void Send(CCTVOperatorAnimMessage message)
@@ -280,13 +294,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return sor.allPlayerScripts[playerId];
         }
 
-        private static sbyte QuantizeAxis(float value)
+        private static void OnServerReceived(CCTVOperatorAnimMessage data, ulong sender)
         {
-            return (sbyte)Mathf.RoundToInt(Mathf.Clamp(value, -1f, 1f) * 127f);
-        }
+            if (data == null)
+                return;
 
-        private static void OnServerReceived(CCTVOperatorAnimMessage data, ulong _)
-        {
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            bool requireAlive = data.Kind != KindExit && data.Kind != KindMainframeExit;
+            if (!CctvFeedSyncAuthority.IsSenderMatchingPlayer(players, data.PlayerId, sender, requireAliveAndControlled: requireAlive))
+                return;
+
             try
             {
                 _message?.SendClients(data);
@@ -320,9 +337,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             switch (data.Kind)
             {
                 case KindEnter:
+                    _cctvReconcileGate.NoteExplicitEnter(data.PlayerId);
                     ApplyRemoteEnter(data.PlayerId, player, data.Arg);
                     break;
                 case KindExit:
+                    _cctvReconcileGate.NoteRemoteExit(data.PlayerId, Time.unscaledTime);
                     if (_remoteSessions.TryGetValue(data.PlayerId, out OperatorAnimSession exiting))
                         exiting.BeginGracefulEnd("remote-exit");
                     _nextRemoteJoystickDiagnosticAt.Remove(data.PlayerId);
@@ -341,84 +360,416 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     GetRemoteSession(data.PlayerId)?.SetRadarLook(data.Arg != 0);
                     break;
                 case KindJoystick:
-                    GetRemoteSession(data.PlayerId)?.SetJoystickTargetAbsolute(
-                        new Vector2(data.JoyX / 127f, data.JoyY / 127f));
+                    GetRemoteSession(data.PlayerId)?.OnJoystickMoved(CctvJoystickSendGate.Decode(data.JoyX, data.JoyY));
                     break;
                 case KindMainframeEnter:
-                    ApplyRemoteMainframeEnter(data.PlayerId, player, data.Yaw);
+                    _mainframeReconcileGate.NoteExplicitEnter(data.PlayerId);
+                    ApplyRemoteMainframeEnter(data.PlayerId, player, data.TargetNetworkId);
                     break;
                 case KindMainframeExit:
-                    ApplyRemoteMainframeExit(data.PlayerId, player, "remote-exit");
+                    _mainframeReconcileGate.NoteRemoteExit(data.PlayerId, Time.unscaledTime);
+                    ApplyRemoteMainframeExit(data.PlayerId, player, "remote-exit", immediate: false);
+                    break;
+                case KindMainframeTyping:
+                    if (_remoteMainframeSessions.TryGetValue(data.PlayerId, out RemoteMainframeSession typingSession) &&
+                        !typingSession.WindingDown)
+                    {
+                        typingSession.TypingPulseUntil = Time.unscaledTime + 0.42f;
+                    }
                     break;
             }
         }
 
         private static void ApplyRemoteEnter(int playerId, PlayerControllerB player, int activeSlot)
         {
-            if (_remoteSessions.TryGetValue(playerId, out OperatorAnimSession existing))
+            if (player == null || player.isPlayerDead || !player.isPlayerControlled)
+                return;
+
+            if (CCTVOperatorStation.PlayerRootAnchor == null) CCTVOperatorStation.Ensure();
+            if (CCTVOperatorStation.PlayerRootAnchor == null)
             {
-                existing?.EndImmediate("remote-reenter");
+                _cctvReconcileGate.NoteStartFailed(playerId, Time.unscaledTime);
+                return;
+            }
+
+            if (_remoteSessions.TryGetValue(playerId, out OperatorAnimSession existing) && existing != null)
+            {
+                if (!StationReconcileGate.ShouldRestartOnExplicitEnter(
+                        hasExistingSession: true,
+                        existingIsActiveOrNotWindingDown: existing.IsActive))
+                {
+                    existing.SetActiveSlotQuiet(activeSlot);
+                    return;
+                }
+
+                existing.EndImmediate("remote-reenter");
                 _remoteSessions.Remove(playerId);
             }
             _nextRemoteJoystickDiagnosticAt.Remove(playerId);
             _remoteJoystickDiagnosticLogged.Remove(playerId);
 
+            PrepareRemotePlayerForStationEnter(player);
+
             var session = new OperatorAnimSession(player, isLocal: false);
             if (!session.Begin())
+            {
+                RestoreRemotePlayerFlagsLocal(player);
+                _cctvReconcileGate.NoteStartFailed(playerId, Time.unscaledTime);
                 return;
+            }
 
+            _cctvReconcileGate.NoteStartSucceeded(playerId);
             session.SetActiveSlotQuiet(activeSlot);
             _remoteSessions[playerId] = session;
             SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV] Remote operator anim session started for player #{playerId}.");
             ReportOperatorNoiseToBundy(player);
         }
 
-        private static void ApplyRemoteMainframeEnter(int playerId, PlayerControllerB player, int yaw)
+        private static void ReconcileRemoteCctvSessions()
+        {
+            int localPlayerId = GetLocalPlayerId();
+            bool shipLanded = CCTVMonitorFeedSync.IsShipLandedForCctv();
+            bool hasOperator = CCTVMonitorFeedSync.HasOperator;
+            int activeOperatorId = CCTVMonitorFeedSync.OperatorId;
+
+            if (_remoteSessions.Count > 0)
+            {
+                _endedSessionIds.Clear();
+                foreach (KeyValuePair<int, OperatorAnimSession> pair in _remoteSessions)
+                {
+                    int playerId = pair.Key;
+                    OperatorAnimSession session = pair.Value;
+                    PlayerControllerB player = session?.Player ?? ResolvePlayer(playerId);
+                    if (session == null || player == null || player.isPlayerDead || !player.isPlayerControlled || !shipLanded)
+                    {
+                        session?.EndImmediate("remote-reconcile-invalid");
+                        _endedSessionIds.Add(playerId);
+                        continue;
+                    }
+
+                    if (session.IsActive && (!hasOperator || activeOperatorId != playerId))
+                    {
+                        session.BeginGracefulEnd("feed-sync-reconcile");
+                    }
+                }
+                for (int i = 0; i < _endedSessionIds.Count; i++)
+                    _remoteSessions.Remove(_endedSessionIds[i]);
+            }
+
+            int candidateId = (shipLanded && hasOperator) ? activeOperatorId : -1;
+            bool hasSession = candidateId >= 0 && _remoteSessions.ContainsKey(candidateId);
+            if (_cctvReconcileGate.ShouldReconcileStart(candidateId, localPlayerId, hasSession, Time.unscaledTime))
+            {
+                PlayerControllerB remoteOperator = ResolvePlayer(candidateId);
+                if (remoteOperator != null && !remoteOperator.isPlayerDead && remoteOperator.isPlayerControlled)
+                {
+                    ApplyRemoteEnter(
+                        candidateId,
+                        remoteOperator,
+                        Mathf.Max(0, CCTVMonitorFeedSync.RemoteActiveSlot));
+                }
+            }
+        }
+
+        private static void ApplyRemoteMainframeEnter(int playerId, PlayerControllerB player, ulong targetNetId)
+        {
+            if (player == null || player.isPlayerDead || !player.isPlayerControlled)
+                return;
+
+            MainframeSupport mainframe = ResolveMainframe(targetNetId);
+            Transform anchor = ResolveMainframePlayerRootAnchor(mainframe);
+            if (anchor == null)
+            {
+                _mainframeReconcileGate.NoteStartFailed(playerId, Time.unscaledTime);
+                return;
+            }
+
+            if (_remoteMainframeSessions.TryGetValue(playerId, out RemoteMainframeSession existing) && existing != null)
+            {
+                bool activeOverlay = !existing.WindingDown && StationOverlayBridge.IsActive(existing.OverlayHandle);
+                if (!StationReconcileGate.ShouldRestartOnExplicitEnter(
+                        hasExistingSession: true,
+                        existingIsActiveOrNotWindingDown: activeOverlay))
+                {
+                    if (targetNetId != 0UL)
+                        existing.MainframeNetId = targetNetId;
+                    return;
+                }
+
+                StopRemoteMainframeImmediate(existing, "remote-reenter", restoreFlags: false, requestStop: true);
+                _remoteMainframeSessions.Remove(playerId);
+            }
+
+            float effectiveYaw = anchor.eulerAngles.y;
+            short clampedYaw = (short)Mathf.RoundToInt(Mathf.Repeat(effectiveYaw, 360f));
+
+            PrepareRemotePlayerForStationEnter(player);
+
+            if (!StationOverlayBridge.TryStartMainframeStation(player, anchor, out object handle, out string reason))
+            {
+                RestoreRemotePlayerFlagsLocal(player);
+                _mainframeReconcileGate.NoteStartFailed(playerId, Time.unscaledTime);
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][MainframeInteract] Remote mainframe StationOverlay start failed for player #{playerId}: {reason}.");
+                return;
+            }
+
+            _mainframeReconcileGate.NoteStartSucceeded(playerId);
+            var session = new RemoteMainframeSession
+            {
+                PlayerId = playerId,
+                Player = player,
+                MainframeNetId = mainframe != null ? mainframe.NetworkObjectId : targetNetId,
+                OverlayHandle = handle,
+                StartedAt = Time.unscaledTime,
+            };
+            _remoteMainframeSessions[playerId] = session;
+            StationOverlayBridge.BindHands(handle, player, anchor, false, true,
+                () => new StationPose(true, Time.unscaledTime - session.StartedAt,
+                    session.WindingDown ? Time.unscaledTime - session.ExitStartedAt : 0f));
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][MainframeInteract] Remote mainframe StationOverlay started for player #{playerId} yaw={clampedYaw} anchor={(anchor != null ? anchor.name : "<none>")}.");
+            ReportOperatorNoiseToBundy(player);
+        }
+
+        private static void ApplyRemoteMainframeExit(int playerId, PlayerControllerB player, string reason, bool immediate)
+        {
+            if (!_remoteMainframeSessions.TryGetValue(playerId, out RemoteMainframeSession session))
+            {
+                if (player != null)
+                    RestoreRemoteMainframePlayerFlags(player, playerId);
+                return;
+            }
+
+            if (!immediate && !session.WindingDown && session.OverlayHandle != null &&
+                StationOverlayBridge.TryBeginExit(session.OverlayHandle, out _))
+            {
+                session.WindingDown = true;
+                session.ExitStartedAt = Time.unscaledTime;
+                return;
+            }
+
+            StopRemoteMainframeImmediate(session, reason, restoreFlags: true, requestStop: true);
+            _remoteMainframeSessions.Remove(playerId);
+        }
+
+        private static void TickRemoteMainframeSessions()
+        {
+            int localPlayerId = GetLocalPlayerId();
+            if (_remoteMainframeSessions.Count > 0)
+            {
+                _endedMainframeIds.Clear();
+                foreach (KeyValuePair<int, RemoteMainframeSession> pair in _remoteMainframeSessions)
+                {
+                    int playerId = pair.Key;
+                    RemoteMainframeSession session = pair.Value;
+                    PlayerControllerB player = session?.Player ?? ResolvePlayer(playerId);
+                    if (session == null || player == null || player.isPlayerDead || !player.isPlayerControlled)
+                    {
+                        if (session != null)
+                            StopRemoteMainframeImmediate(session, "player-invalid", restoreFlags: true, requestStop: true);
+                        _endedMainframeIds.Add(playerId);
+                        continue;
+                    }
+
+                    if (session.WindingDown)
+                    {
+                        if (Time.unscaledTime - session.ExitStartedAt >= StationOverlayBridge.MainframeExitDurationSeconds ||
+                            !StationOverlayBridge.IsActive(session.OverlayHandle))
+                        {
+                            StopRemoteMainframeImmediate(session, "graceful-exit-complete", restoreFlags: true,
+                                requestStop: StationOverlayBridge.IsActive(session.OverlayHandle));
+                            _endedMainframeIds.Add(playerId);
+                        }
+                        continue;
+                    }
+
+                    if (!StationOverlayBridge.IsActive(session.OverlayHandle))
+                    {
+                        StopRemoteMainframeImmediate(session, "overlay-ended", restoreFlags: true, requestStop: false);
+                        _endedMainframeIds.Add(playerId);
+                        continue;
+                    }
+
+                    MainframeSupport mainframe = ResolveMainframe(session.MainframeNetId);
+                    if (mainframe != null && mainframe.IsSpawned &&
+                        Time.unscaledTime - session.StartedAt > 0.75f &&
+                        mainframe.OperatorPlayerId != playerId)
+                    {
+                        if (StationOverlayBridge.TryBeginExit(session.OverlayHandle, out _))
+                        {
+                            session.WindingDown = true;
+                            session.ExitStartedAt = Time.unscaledTime;
+                            continue;
+                        }
+
+                        StopRemoteMainframeImmediate(session, "occupancy-reconcile", restoreFlags: true, requestStop: true);
+                        _endedMainframeIds.Add(playerId);
+                        continue;
+                    }
+
+                    float idleBlend = StationOverlayBridge.BlendEntry(
+                        session.OverlayHandle, Time.unscaledTime - session.StartedAt, keyboard: true);
+
+                    float dt = Mathf.Max(Time.unscaledDeltaTime, 1f / 240f);
+                    float typingTarget = (idleBlend > 0.5f && Time.unscaledTime < session.TypingPulseUntil) ? 1f : 0f;
+                    float typingRate = typingTarget > session.TypingWeight ? 10f : 5f;
+                    session.TypingWeight = Mathf.MoveTowards(session.TypingWeight, typingTarget, dt * typingRate);
+                    StationOverlayBridge.TrySetLayerWeight(session.OverlayHandle, StationOverlayBridge.MainframeLayerTyping, session.TypingWeight);
+                }
+
+                for (int i = 0; i < _endedMainframeIds.Count; i++)
+                    _remoteMainframeSessions.Remove(_endedMainframeIds[i]);
+            }
+
+            MainframeSupport activeMainframe = MainframeSupport.Active;
+            int candidateOpId = -1;
+            if (activeMainframe != null && activeMainframe.IsPhysicalMainframe && activeMainframe.IsSpawned &&
+                activeMainframe.HasActiveOperator)
+            {
+                candidateOpId = activeMainframe.OperatorPlayerId;
+            }
+
+            bool hasMainframeSession = candidateOpId >= 0 && _remoteMainframeSessions.ContainsKey(candidateOpId);
+            if (_mainframeReconcileGate.ShouldReconcileStart(candidateOpId, localPlayerId, hasMainframeSession, Time.unscaledTime) &&
+                activeMainframe != null)
+            {
+                PlayerControllerB remoteOperator = ResolvePlayer(candidateOpId);
+                if (remoteOperator != null && !remoteOperator.isPlayerDead && remoteOperator.isPlayerControlled)
+                {
+                    ApplyRemoteMainframeEnter(candidateOpId, remoteOperator, activeMainframe.NetworkObjectId);
+                }
+            }
+        }
+
+        private static void StopRemoteMainframeImmediate(
+            RemoteMainframeSession session,
+            string reason,
+            bool restoreFlags,
+            bool requestStop)
+        {
+            if (session == null)
+                return;
+
+            if (requestStop && session.OverlayHandle != null)
+            {
+                StationOverlayBridge.TryStop(
+                    session.OverlayHandle,
+                    string.Equals(reason, "sync-shutdown", StringComparison.Ordinal) ? "Shutdown" : "Interrupted");
+            }
+            session.OverlayHandle = null;
+            session.WindingDown = false;
+
+            if (restoreFlags)
+            {
+                PlayerControllerB player = session.Player ?? ResolvePlayer(session.PlayerId);
+                if (player != null)
+                    RestoreRemoteMainframePlayerFlags(player, session.PlayerId);
+            }
+
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV][MainframeInteract] Remote mainframe StationOverlay exited for player #{session.PlayerId} reason='{reason ?? "unspecified"}'.");
+        }
+
+        private static void PrepareRemotePlayerForStationEnter(PlayerControllerB player)
         {
             if (player == null)
                 return;
 
-            ResolveVanillaTerminalAnimation(out string enterTrigger, out _);
-            short clampedYaw = (short)Mathf.RoundToInt(Mathf.Repeat(yaw, 360f));
-
             try
             {
-                player.UpdateSpecialAnimationValue(true, clampedYaw);
+                // Never call Crouch(false) or UpdateSpecialAnimationValue on a non-owned player:
+                // Crouch(false) broadcasts SyncCrouchingClientRpc without an ownership check, and
+                // UpdateSpecialAnimationValue triggers NGO's "Only the owner can invoke a ServerRpc" error.
+                player.isCrouching = false;
+                if (player.playerBodyAnimator != null)
+                    player.playerBodyAnimator.SetBool("crouching", false);
                 player.inSpecialInteractAnimation = true;
                 player.enteringSpecialAnimation = false;
+                player.disableSyncInAnimation = true;
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Remote mainframe enter failed for player #{playerId}: {ex.Message}");
+                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Remote station enter stance prep skipped: {ex.Message}");
             }
-
-            TryTriggerPlayerAnimator(player, enterTrigger);
-            _remoteMainframePlayers.Add(playerId);
-            SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV][MainframeInteract] Remote mainframe TypeOnTerminal stance entered for player #{playerId} yaw={clampedYaw}.");
-            ReportOperatorNoiseToBundy(player);
         }
 
-        private static void ApplyRemoteMainframeExit(int playerId, PlayerControllerB player, string reason)
+        private static void RestoreRemotePlayerFlagsLocal(PlayerControllerB player)
         {
-            if (player != null)
-            {
-                ResolveVanillaTerminalAnimation(out _, out string stopTrigger);
-                TryTriggerPlayerAnimator(player, stopTrigger);
+            if (player == null)
+                return;
 
-                try
+            try
+            {
+                player.inSpecialInteractAnimation = false;
+                player.enteringSpecialAnimation = false;
+                player.disableSyncInAnimation = false;
+            }
+            catch { }
+        }
+
+        private static void RestoreRemoteMainframePlayerFlags(PlayerControllerB player, int playerId)
+        {
+            try
+            {
+                player.inSpecialInteractAnimation = false;
+                player.enteringSpecialAnimation = false;
+                player.disableSyncInAnimation = false;
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV][MainframeInteract] Remote mainframe exit flag restore failed for player #{playerId}: {ex.Message}");
+            }
+        }
+
+        private static int GetLocalPlayerId()
+        {
+            PlayerControllerB localPlayer = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            return localPlayer != null ? (int)localPlayer.playerClientId : -1;
+        }
+
+        private static MainframeSupport ResolveMainframe(ulong targetNetId)
+        {
+            if (targetNetId != 0UL)
+            {
+                NetworkManager nm = NetworkManager.Singleton;
+                if (nm != null && nm.SpawnManager != null &&
+                    nm.SpawnManager.SpawnedObjects.TryGetValue(targetNetId, out NetworkObject netObj) &&
+                    netObj != null)
                 {
-                    player.UpdateSpecialAnimationValue(false, 0);
-                    player.inSpecialInteractAnimation = false;
-                    player.enteringSpecialAnimation = false;
-                }
-                catch (Exception ex)
-                {
-                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] Remote mainframe exit failed for player #{playerId}: {ex.Message}");
+                    MainframeSupport byId = netObj.GetComponent<MainframeSupport>();
+                    if (byId != null && byId.IsPhysicalMainframe)
+                        return byId;
                 }
             }
 
-            _remoteMainframePlayers.Remove(playerId);
-            SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV][MainframeInteract] Remote mainframe TypeOnTerminal stance exited for player #{playerId} reason='{reason ?? "unspecified"}'.");
+            MainframeSupport active = MainframeSupport.Active;
+            return active != null && active.IsPhysicalMainframe ? active : null;
+        }
+
+        private static Transform ResolveMainframePlayerRootAnchor(MainframeSupport mainframe)
+        {
+            return mainframe != null ? FindDeepChild(mainframe.transform, "MainframePlayerRootAnchor") : null;
+        }
+
+        private static Transform FindDeepChild(Transform parent, string targetName)
+        {
+            if (parent == null || string.IsNullOrEmpty(targetName))
+                return null;
+            for (int i = 0; i < parent.childCount; i++)
+            {
+                Transform child = parent.GetChild(i);
+                if (child == null) continue;
+                if (string.Equals(child.name, targetName, StringComparison.Ordinal))
+                    return child;
+                Transform nested = FindDeepChild(child, targetName);
+                if (nested != null)
+                    return nested;
+            }
+            return null;
         }
 
         internal static void ResolveVanillaTerminalAnimation(out string enterTrigger, out string stopTrigger)
@@ -475,6 +826,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void LogLocalSend(CCTVOperatorAnimMessage message, bool channelReady)
         {
+            if (message.Kind == KindMainframeTyping)
+                return;
             if (message.Kind == KindJoystick && !ShouldLogLocalJoystick(message))
                 return;
 
@@ -499,6 +852,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void LogRemoteReceive(CCTVOperatorAnimMessage message)
         {
+            if (message.Kind == KindMainframeTyping)
+                return;
             if (message.Kind == KindJoystick)
             {
                 bool seen = _remoteJoystickDiagnosticLogged.Contains(message.PlayerId);
@@ -521,8 +876,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (message.Kind == KindJoystick)
             {
-                return $"{KindName(message.Kind)} player=#{message.PlayerId} " +
-                       $"joy=({message.JoyX / 127f:F2},{message.JoyY / 127f:F2})";
+                Vector2 joy = CctvJoystickSendGate.Decode(message.JoyX, message.JoyY);
+                return $"{KindName(message.Kind)} player=#{message.PlayerId} joy=({joy.x:F2},{joy.y:F2})";
             }
 
             if (message.Kind == KindMainframeEnter)
@@ -544,6 +899,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case KindJoystick: return "Joystick";
                 case KindMainframeEnter: return "MainframeEnter";
                 case KindMainframeExit: return "MainframeExit";
+                case KindMainframeTyping: return "MainframeTyping";
                 default: return "Unknown(" + kind + ")";
             }
         }
@@ -551,16 +907,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
     /// <summary>
     /// Vanilla syncs animator parameters by index to other clients; while the
-    /// operator wears the CCTV controller those indices describe a different
-    /// parameter set, so the sync is suppressed and CCTVOperatorAnimSync owns
-    /// the remote animation instead.
+    /// operator is in a local CCTV or Mainframe station animation session,
+    /// CCTVOperatorAnimSync owns the remote animation instead.
     /// </summary>
     [HarmonyPatch(typeof(PlayerControllerB), "UpdatePlayerAnimationsToOtherClients")]
     internal static class CCTVOperatorAnimSyncSuppressPatch
     {
         private static bool Prefix(PlayerControllerB __instance)
         {
-            return !Y4NGZPlayerAnimationBridge.IsLocalSessionActive(__instance);
+            return !Y4NGZPlayerAnimationBridge.IsLocalSessionActive(__instance) &&
+                   !MainframeInteractionSession.IsLocalSessionActiveFor(__instance);
         }
     }
 }

@@ -36,7 +36,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_stationOverlayMode)
             {
                 if (!controllingCamera)
-                    _joystickPhase.SetRequested(Vector2.zero);
+                    _joystickSteering.Release();
                 return;
             }
             if (_interactionsApiMode)
@@ -51,7 +51,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         ? Y4NGZPlayerAnimationBridge.JoystickGrabTrigger
                         : Y4NGZPlayerAnimationBridge.JoystickReleaseTrigger);
                 if (!controllingCamera)
-                    _joystickPhase.SetRequested(Vector2.zero);
+                    _joystickSteering.Release();
             }
         }
 
@@ -69,23 +69,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        internal void OnJoystickMoved(Vector2 appliedDeltaDeg)
+        /// <summary>A cardinal steering direction: the local mouse's, or a remote operator's from the network.</summary>
+        internal void OnJoystickMoved(Vector2 direction)
         {
-            _lastJoystickMoveAt = Time.unscaledTime;
-            _joystickPhase.SetRequested(appliedDeltaDeg);
-        }
-
-        /// <summary>Remote feed: absolute -1..1 deflection from the network, no delta scaling.</summary>
-        internal void SetJoystickTargetAbsolute(Vector2 deflection, bool immediate = false)
-        {
-            _lastJoystickMoveAt = Time.unscaledTime;
-            Vector2 direction = CCTVJoystickPhaseDriver.QuantizeCardinal(new Vector2(
-                Mathf.Clamp(deflection.x, -1f, 1f),
-                Mathf.Clamp(deflection.y, -1f, 1f)));
-            if (immediate)
-                _joystickPhase.SetImmediate(direction);
-            else
-                _joystickPhase.SetRequested(direction);
+            _joystickSteering.Input(direction, Time.unscaledTime);
         }
 
         internal void PressButton(int buttonId, bool isStandUp)

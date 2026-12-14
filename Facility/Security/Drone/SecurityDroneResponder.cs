@@ -37,7 +37,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
         public bool Dispatch(in SecurityTripContext ctx)
         {
             return SecurityDroneFleetModel.SendsDrone(
-                SecurityDroneFleet.Dispatch(ctx.PlayerClientId, ctx.Position, $"origin={ctx.Origin} heat={ctx.HeatTier}/{ctx.CapTier}"));
+                SecurityDroneFleet.Dispatch(ctx.PlayerClientId, ctx.Position, $"origin={ctx.Origin} heat={ctx.HeatTier}/{ctx.CapTier}", ctx.Investigation));
         }
 
         public void RecallAll()

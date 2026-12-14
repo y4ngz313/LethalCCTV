@@ -44,8 +44,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         [InputAction(KeyboardControl.DownArrow, Name = "CCTV Navigate Down")]
         public InputAction PageNext { get; set; }
 
-        // PageUp/PageDown step the camera list; with the radar view held they move the
-        // radar floor tab instead and the arrows pick a camera by direction.
+        // Page keys step the feed list only while looking at the video.
         [InputAction("<Keyboard>/pageUp", Name = "CCTV Page Up")]
         public InputAction PageUpKey { get; set; }
 
@@ -67,5 +66,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         [InputAction("<Mouse>/scroll/down", Name = "CCTV Zoom Out")]
         public InputAction ZoomOut { get; set; }
+
+        // Cycles the radar zoom presets NEAR and NORMAL while seated.
+        [InputAction(KeyboardControl.Z, Name = "CCTV Radar Zoom Preset")]
+        public InputAction RadarZoomPreset { get; set; }
     }
 }

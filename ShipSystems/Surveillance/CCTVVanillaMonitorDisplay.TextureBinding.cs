@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
-using UnityEngine.Video;
 using TMPro;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Core.Compat;
@@ -156,10 +155,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// True while one of CCTV's bindings currently owns GeneralImprovements' map
-        /// screen (<c>BigMiddle/MScreen</c>). That surface is the one GI drives from
-        /// <c>ManualCameraRendererPatch.SwitchScreenOn</c> via <c>Monitors.UpdateMapMaterial</c>,
-        /// so owning it lets CCTV suppress vanilla's map-screen <c>ManualCameraRenderer.Update</c>
-        /// while CCTV is painting the visible surface.
+        /// screen (<c>BigMiddle/MScreen</c>). GI and vanilla continue to drive the shared map.
         /// </summary>
         internal static bool OwnsGeneralImprovementsMapScreen()
         {
@@ -239,38 +235,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return _generalImprovementsWallSeen && GeneralImprovementsMonitorCompat.IsLoaded;
         }
 
-        private static void PinLowerLeftVideoTexture()
-        {
-            // Under GI the vanilla lower-left screen is hidden and this RT feeds nothing the
-            // player can see; the blit is pure cost. GI also owns the visible map surface
-            // (BigMiddle/MScreen), which this must never touch.
-            if (_lowerLeftBinding.IsGeneralImprovementsScreen)
-                return;
-
-            VideoPlayer reel = StartOfRound.Instance != null ? StartOfRound.Instance.screenLevelVideoReel : null;
-            RenderTexture target = reel != null ? reel.targetTexture : null;
-            if (target == null || _leftRenderTexture == null)
-                return;
-
-            try
-            {
-                Graphics.Blit(_leftRenderTexture, target);
-                if (!_loggedPinningMapVideo)
-                {
-                    _loggedPinningMapVideo = true;
-                    SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV] Pinning vanilla lower-left MapScreenVideo texture to CCTV feed ({target.width}x{target.height}).");
-                }
-            }
-            catch (Exception ex)
-            {
-                if (LogGate.Once("LethalCCTV.Monitor.mapScreenVideoPin", LogScope.Round))
-                {
-                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Lower-left MapScreenVideo pin failed; the vanilla map video can show over the CCTV feed this round; check the Debug log for the exception.");
-                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Lower-left MapScreenVideo pin exception: {ex}");
-                }
-            }
-        }
-
         private static bool BindLeftMonitorTexture()
         {
             if (_leftRenderTexture == null)
@@ -307,7 +271,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (!_loggedLeftMissing)
                 {
                     _loggedLeftMissing = true;
-                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Lower-left CCTV monitor renderer Cube.001 not found; using UI overlay fallback only.");
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Lower-left CCTV monitor renderer Cube.001 not found; waiting to bind the screen.");
                 }
                 return false;
             }

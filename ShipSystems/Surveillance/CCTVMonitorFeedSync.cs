@@ -5,38 +5,10 @@ using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
+using Y4NGZCompany.Facility.Cameras;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
-    public sealed class CCTVFeedStateMessage
-    {
-        public byte Kind;
-        public int PlayerId;
-        public byte FeedMode;
-        public int OperatorId;
-        public int ActiveSlot = -1;
-
-        internal static void Write(FastBufferWriter writer, CCTVFeedStateMessage message)
-        {
-            writer.WriteValueSafe(message.Kind);
-            writer.WriteValueSafe(message.PlayerId);
-            writer.WriteValueSafe(message.FeedMode);
-            writer.WriteValueSafe(message.OperatorId);
-            writer.WriteValueSafe(message.ActiveSlot);
-        }
-
-        internal static CCTVFeedStateMessage Read(FastBufferReader reader)
-        {
-            var message = new CCTVFeedStateMessage();
-            reader.ReadValueSafe(out message.Kind);
-            reader.ReadValueSafe(out message.PlayerId);
-            reader.ReadValueSafe(out message.FeedMode);
-            reader.ReadValueSafe(out message.OperatorId);
-            reader.ReadValueSafe(out message.ActiveSlot);
-            return message;
-        }
-    }
-
     /// <summary>
     /// Shared monitor feed/power state (Vanilla, CCTV, Off) plus the operator
     /// occupancy lock, synced over a CCTV named-message channel with the same
@@ -67,12 +39,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         private const string CHANNEL = "y4ngz_cctv_feed_v1";
 
-        private const byte KindRequestClaim = 1;
-        private const byte KindRequestRelease = 2;
-        private const byte KindRequestToggle = 3;
-        private const byte KindState = 4;
-        private const byte KindRequestActiveSlot = 5;
-        private const byte KindRequestState = 6;
+        private const byte KindRequestClaim = CctvFeedSyncAuthority.KindRequestClaim;
+        private const byte KindRequestRelease = CctvFeedSyncAuthority.KindRequestRelease;
+        private const byte KindRequestToggle = CctvFeedSyncAuthority.KindRequestToggle;
+        private const byte KindState = CctvFeedSyncAuthority.KindState;
+        private const byte KindRequestActiveSlot = CctvFeedSyncAuthority.KindRequestActiveSlot;
+        private const byte KindRequestState = CctvFeedSyncAuthority.KindRequestState;
+        private const byte KindRequestFeedSelection = CctvFeedSyncAuthority.KindRequestFeedSelection;
+        private const byte KindOperatorAim = CctvFeedSyncAuthority.KindOperatorAim;
+
+        private const float OperatorAimSendInterval = 1f / 12f;
 
         // If the state broadcast for our claim never arrives (host without the
         // channel, packet loss), fail open into the pre-lock behaviour instead
@@ -109,9 +85,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _suppressReleaseRequest;
 
         // Server-authoritative state; meaningful on the host only.
-        private static CctvMonitorMode _serverMonitorMode = CctvMonitorMode.Vanilla;
-        private static int _serverOperatorId = -1;
-        private static int _serverActiveSlot = -1;
+        private static readonly CctvFeedSyncAuthority _serverAuthority = new CctvFeedSyncAuthority();
 
         // Server late-join replay and client readiness/purchase latches.
         private static NetworkManager _subscribedNetwork;
@@ -142,7 +116,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // round, orbit reset, or a claim whose operator has not reported one).
         private static int _remoteActiveSlot = -1;
         internal static int RemoteActiveSlot => _remoteActiveSlot;
+        private static byte _remoteFeedKind = (byte)SurveillanceFeedKind.Facility;
+        private static int _remoteFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+        private static short _remoteYawQuantized;
+        private static short _remotePitchQuantized;
+        private static ushort _remoteZoomFovQuantized;
         private static int _lastSentActiveSlot = -1;
+        private static byte _lastSentFeedKind = byte.MaxValue;
+        private static int _lastSentFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+        private static short _lastSentYawQuantized = short.MaxValue;
+        private static short _lastSentPitchQuantized = short.MaxValue;
+        private static ushort _lastSentZoomFovQuantized = ushort.MaxValue;
+        private static float _nextOperatorAimSendAt;
 
         internal static bool IsLocalOperator
         {
@@ -200,6 +185,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             NetworkManager network = NetworkManager.Singleton;
             SyncLateJoinReplays(network);
             SyncClientStateAndPurchase(network);
+            MonitorFocus.TickLocalOperatorAimSync(forceFlush: false);
+            // Reassert only the lens. The host sweep owns the physical aim
+            // between received poses, including while a sender is stalled.
+            var bound = MonitorFocus.GetActiveCamera();
+            if (bound != null && bound.IsInteriorFeed && IsObserverTarget(bound))
+                RestoreObserverFov(bound);
 
             if (_claimPlayer == null) return;
             if (Time.unscaledTime < _claimTimeoutAt) return;
@@ -335,6 +326,129 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
+        internal static void NotifyLocalFeedSelectionChanged(
+            int slot,
+            SurveillanceFeedKind feedKind,
+            int feedTargetId,
+            float yawOffsetDeg,
+            float pitchOffsetDeg,
+            float zoomFovDeg, bool forceSelection = false)
+        {
+            if (!IsLocalOperator)
+                return;
+
+            byte encodedKind = (byte)feedKind;
+            short yawQ = CCTVFeedStateMessage.QuantizeAngle(yawOffsetDeg);
+            short pitchQ = CCTVFeedStateMessage.QuantizeAngle(pitchOffsetDeg);
+            ushort fovQ = CCTVFeedStateMessage.QuantizeFov(zoomFovDeg);
+
+            if (!forceSelection && slot == _lastSentActiveSlot &&
+                encodedKind == _lastSentFeedKind &&
+                feedTargetId == _lastSentFeedTargetId &&
+                yawQ == _lastSentYawQuantized &&
+                pitchQ == _lastSentPitchQuantized &&
+                fovQ == _lastSentZoomFovQuantized)
+            {
+                return;
+            }
+
+            _lastSentActiveSlot = slot;
+            _lastSentFeedKind = encodedKind;
+            _lastSentFeedTargetId = feedTargetId;
+            _lastSentYawQuantized = yawQ;
+            _lastSentPitchQuantized = pitchQ;
+            _lastSentZoomFovQuantized = fovQ;
+            _nextOperatorAimSendAt = Time.unscaledTime + OperatorAimSendInterval;
+
+            if (_message == null)
+            {
+                _remoteActiveSlot = slot;
+                _remoteFeedKind = encodedKind;
+                _remoteFeedTargetId = feedTargetId;
+                _remoteYawQuantized = yawQ;
+                _remotePitchQuantized = pitchQ;
+                _remoteZoomFovQuantized = fovQ;
+                return;
+            }
+
+            try
+            {
+                _message.SendServer(new CCTVFeedStateMessage
+                {
+                    Kind = KindRequestFeedSelection,
+                    PlayerId = _operatorId,
+                    ActiveSlot = slot,
+                    FeedKind = encodedKind,
+                    FeedTargetId = feedTargetId,
+                    YawQuantized = yawQ,
+                    PitchQuantized = pitchQ,
+                    ZoomFovQuantized = fovQ,
+                });
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Feed-selection sync stayed local: {ex.Message}");
+            }
+        }
+
+        internal static void TickLocalAimSend(
+            int cameraIndex,
+            float yawOffsetDeg,
+            float pitchOffsetDeg,
+            float zoomFovDeg,
+            bool forceFlush)
+        {
+            if (!IsLocalOperator) return;
+            if (!forceFlush && Time.unscaledTime < _nextOperatorAimSendAt)
+                return;
+            if (_message == null)
+            {
+                NotifyLocalFeedSelectionChanged(0, SurveillanceFeedKind.Facility, cameraIndex,
+                    yawOffsetDeg, pitchOffsetDeg, zoomFovDeg);
+                return;
+            }
+
+            byte encodedKind = (byte)SurveillanceFeedKind.Facility;
+            short yawQ = CCTVFeedStateMessage.QuantizeAngle(yawOffsetDeg);
+            short pitchQ = CCTVFeedStateMessage.QuantizeAngle(pitchOffsetDeg);
+            ushort fovQ = CCTVFeedStateMessage.QuantizeFov(zoomFovDeg);
+
+            if (!forceFlush && encodedKind == _lastSentFeedKind &&
+                cameraIndex == _lastSentFeedTargetId &&
+                yawQ == _lastSentYawQuantized &&
+                pitchQ == _lastSentPitchQuantized &&
+                fovQ == _lastSentZoomFovQuantized)
+            {
+                return;
+            }
+
+            _lastSentFeedKind = encodedKind;
+            _lastSentFeedTargetId = cameraIndex;
+            _lastSentYawQuantized = yawQ;
+            _lastSentPitchQuantized = pitchQ;
+            _lastSentZoomFovQuantized = fovQ;
+            _nextOperatorAimSendAt = Time.unscaledTime + OperatorAimSendInterval;
+
+            try
+            {
+                _message.SendServer(new CCTVFeedStateMessage
+                {
+                    Kind = KindOperatorAim,
+                    PlayerId = _operatorId,
+                    ActiveSlot = 0,
+                    FeedKind = encodedKind,
+                    FeedTargetId = cameraIndex,
+                    YawQuantized = yawQ,
+                    PitchQuantized = pitchQ,
+                    ZoomFovQuantized = fovQ,
+                });
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Operator aim sync stayed local: {ex.Message}");
+            }
+        }
+
         /// <summary>
         /// Red bezel button: cycle Vanilla -&gt; CCTV -&gt; Off -&gt; Vanilla when landed,
         /// or Vanilla &lt;-&gt; Off in orbit, while unoccupied.
@@ -364,9 +478,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             bool isDisconnect = string.Equals(reason, "disconnect", StringComparison.Ordinal);
             CctvDeviceCommands.Reset();
-            _serverMonitorMode = CctvMonitorMode.Vanilla;
-            _serverOperatorId = -1;
-            _serverActiveSlot = -1;
+            _serverAuthority.Reset();
+            _remoteFeedKind = (byte)SurveillanceFeedKind.Facility;
+            _remoteFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+            _remoteYawQuantized = 0;
+            _remotePitchQuantized = 0;
+            _remoteZoomFovQuantized = 0;
+            ResetLocalSentFeedTracking();
+            MonitorFocus.ResetFeedSelectionForOrbit();
             ClearPendingClaim();
             if (isDisconnect)
             {
@@ -393,11 +512,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 bool changed = _monitorMode != CctvMonitorMode.Off || _operatorId >= 0;
                 _monitorMode = CctvMonitorMode.Off;
                 _operatorId = -1;
-                _lastSentActiveSlot = -1;
+                ResetLocalSentFeedTracking();
                 if (CctvNetworkRole.IsServer())
                 {
-                    _serverMonitorMode = CctvMonitorMode.Off;
-                    _serverOperatorId = -1;
+                    _serverAuthority.MonitorMode = CctvMonitorMode.Off;
+                    _serverAuthority.ClearOperatorAndRevertBodycam();
                 }
 
                 ClearPendingClaim();
@@ -430,12 +549,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CctvMonitorMode reconciled = CctvBezelButtonPolicy.ReconcileExternalPower(_monitorMode, on);
             if (CctvNetworkRole.IsServer())
             {
-                CctvMonitorMode serverReconciled = CctvBezelButtonPolicy.ReconcileExternalPower(_serverMonitorMode, on);
-                if (serverReconciled != _serverMonitorMode)
+                CctvMonitorMode serverReconciled = CctvBezelButtonPolicy.ReconcileExternalPower(_serverAuthority.MonitorMode, on);
+                if (serverReconciled != _serverAuthority.MonitorMode)
                 {
-                    _serverMonitorMode = serverReconciled;
-                    if (_serverMonitorMode == CctvMonitorMode.Off)
-                        _serverOperatorId = -1;
+                    _serverAuthority.MonitorMode = serverReconciled;
+                    if (_serverAuthority.MonitorMode == CctvMonitorMode.Off)
+                        _serverAuthority.ClearOperatorAndRevertBodycam();
                 }
             }
 
@@ -446,7 +565,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_monitorMode == CctvMonitorMode.Off)
             {
                 _operatorId = -1;
-                _lastSentActiveSlot = -1;
+                ResetLocalSentFeedTracking();
                 ClearPendingClaim();
                 ForceExitLocalFocusSuppressed("external-power-off");
                 bool previousApplying = _applyingMonitorPower;
@@ -567,60 +686,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnServerReceived(CCTVFeedStateMessage data, ulong sender)
         {
-            if (data == null) return;
+            StartOfRound sor = StartOfRound.Instance;
+            PlayerControllerB[] players = sor != null ? sor.allPlayerScripts : null;
+            CctvFeedServerAction action = _serverAuthority.ProcessServerMessage(
+                data,
+                sender,
+                players,
+                CCTVTerminalUnlockable.IsPurchased(),
+                IsShipLandedForCctv());
 
-            switch (data.Kind)
+            switch (action)
             {
-                case KindRequestClaim:
-                    if (_serverOperatorId < 0 || _serverOperatorId == data.PlayerId)
+                case CctvFeedServerAction.BroadcastState:
+                    BroadcastState();
+                    break;
+                case CctvFeedServerAction.RelayAim:
+                    try { _message?.SendClients(data); }
+                    catch (Exception ex)
                     {
-                        _serverOperatorId = data.PlayerId;
-                        _serverMonitorMode = CctvMonitorMode.Cctv;
-                        // New operator: forget the previous one's slot until the
-                        // fresh operator reports its own via KindRequestActiveSlot.
-                        _serverActiveSlot = -1;
+                        SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Operator aim relay failed: {ex.Message}");
                     }
                     break;
-                case KindRequestRelease:
-                    if (_serverOperatorId != data.PlayerId)
-                        return;
-                    // Mode AND slot stay as-is. The wall keeps
-                    // showing the camera the last operator left on it, and the
-                    // throttle keeps that one camera rendering at the unmanned
-                    // idle rate instead of freezing on its final frame.
-                    _serverOperatorId = -1;
-                    break;
-                case KindRequestToggle:
-                    if (_serverOperatorId >= 0 || !CCTVTerminalUnlockable.IsPurchased())
-                        return;
-                    _serverMonitorMode = CctvBezelButtonPolicy.NextMonitorMode(
-                        _serverMonitorMode, IsShipLandedForCctv());
-                    break;
-                case KindRequestActiveSlot:
-                    if (_serverOperatorId != data.PlayerId || _serverActiveSlot == data.ActiveSlot)
-                        return;
-                    _serverActiveSlot = data.ActiveSlot;
-                    break;
-                case KindRequestState:
+                case CctvFeedServerAction.SendSnapshotToSender:
                     SendStateToClient(sender);
-                    return;
-                default:
-                    return;
+                    break;
             }
-
-            BroadcastState();
         }
 
         private static CCTVFeedStateMessage BuildServerStateMessage()
         {
-            return new CCTVFeedStateMessage
-            {
-                Kind = KindState,
-                PlayerId = -1,
-                FeedMode = (byte)_serverMonitorMode,
-                OperatorId = _serverOperatorId,
-                ActiveSlot = _serverActiveSlot,
-            };
+            return _serverAuthority.BuildStateMessage();
         }
 
         private static void BroadcastState()
@@ -637,7 +732,35 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnClientReceived(CCTVFeedStateMessage data)
         {
-            if (data == null || data.Kind != KindState) return;
+            if (data == null)
+                return;
+
+            if (data.Kind == KindOperatorAim)
+            {
+                if (!HasOperator || data.PlayerId != _operatorId || !IsFeedCctv) return;
+                _remoteFeedKind = data.FeedKind;
+                _remoteFeedTargetId = data.FeedTargetId;
+                _remoteYawQuantized = data.YawQuantized;
+                _remotePitchQuantized = data.PitchQuantized;
+                _remoteZoomFovQuantized = data.ZoomFovQuantized;
+                if (!MonitorFocus.IsFocused && !IsLocalOperator)
+                {
+                    var active = MonitorFocus.GetActiveCamera();
+                    if (active == null || active.CameraIndex != data.FeedTargetId)
+                        ApplyRemoteFeedStateToObserverIfApplicable();
+                    else ApplyObserverLens(active, received: true);
+                }
+                return;
+            }
+
+            if (data.Kind != KindState)
+                return;
+
+            _remoteFeedKind = data.FeedKind;
+            _remoteFeedTargetId = data.FeedTargetId;
+            _remoteYawQuantized = data.YawQuantized;
+            _remotePitchQuantized = data.PitchQuantized;
+            _remoteZoomFovQuantized = data.ZoomFovQuantized;
             ApplyState(
                 CctvBezelButtonPolicy.DecodeWireMode(data.FeedMode),
                 data.OperatorId,
@@ -666,10 +789,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // resets (orbit, new claim, local reset) clear the slot; consumers
             // that need "is somebody seated" must read HasOperator instead.
             if (operatorId < 0)
-                _lastSentActiveSlot = -1;
+            {
+                ResetLocalSentFeedTracking();
+                if (_remoteFeedKind == (byte)SurveillanceFeedKind.Bodycam)
+                {
+                    _remoteFeedKind = (byte)SurveillanceFeedKind.Facility;
+                    _remoteFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+                }
+                if (!MonitorFocus.IsFocused)
+                    MonitorFocus.ResetBodycamOnUnmannedExit();
+            }
+            else if (mode != CctvMonitorMode.Cctv && !MonitorFocus.IsFocused)
+            {
+                MonitorFocus.ResetBodycamOnUnmannedExit();
+            }
 
             if (modeChanged || operatorChanged)
             {
+                CctvFeedFraming.Clear();
                 CCTVVanillaMonitorButtons.InvalidateButtonState();
                 SurveillanceBootstrap.Log?.LogInfo(
                     $"[LethalCCTV] Monitor feed state applied ({reason}): mode={FormatMode(mode)} operator={(operatorId < 0 ? "none" : "#" + operatorId)}.");
@@ -734,10 +871,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (allowPowerOn)
                         SetMapScreenPowerIfNeeded(on: true);
                     CCTVVanillaMonitorDisplay.SetCctvModeActive(true, announce: false);
+                    ApplyRemoteFeedStateToObserverIfApplicable();
                     CCTVVanillaMonitorDisplay.PrimeMonitorOwnershipNow(renderNow: false);
                 }
                 else
                 {
+                    if (_monitorMode == CctvMonitorMode.Cctv)
+                        ApplyRemoteFeedStateToObserverIfApplicable();
                     // Release CCTV bindings and disable reassertion FIRST so vanilla and GI
                     // SwitchScreenOn(false) never see CCTV's runtime material or get overwritten.
                     CCTVVanillaMonitorDisplay.SetCctvModeActive(false, announce: false);
@@ -934,26 +1074,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (_serverOperatorId < 0)
-                return;
-
             StartOfRound sor = StartOfRound.Instance;
             PlayerControllerB[] players = sor != null ? sor.allPlayerScripts : null;
-            if (players == null)
-                return;
-
-            for (int i = 0; i < players.Length; i++)
-            {
-                PlayerControllerB candidate = players[i];
-                if (candidate != null &&
-                    candidate.actualClientId == clientId &&
-                    (int)candidate.playerClientId == _serverOperatorId)
-                {
-                    _serverOperatorId = -1;
-                    BroadcastState();
-                    break;
-                }
-            }
+            if (_serverAuthority.HandleClientDisconnected(clientId, players))
+                BroadcastState();
         }
 
         private static void ResolvePendingClaim()
@@ -985,16 +1109,90 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _claimTimeoutAt = 0f;
         }
 
+        private static void ApplyRemoteFeedStateToObserverIfApplicable()
+        {
+            if (MonitorFocus.IsFocused || IsLocalOperator)
+                return;
+            if (_remoteFeedTargetId == CCTVFeedStateMessage.UnsetTargetId)
+                return;
+
+            SurveillanceFeedKind kind = _remoteFeedKind == (byte)SurveillanceFeedKind.Bodycam
+                ? SurveillanceFeedKind.Bodycam
+                : SurveillanceFeedKind.Facility;
+            MonitorFocus.ApplyRemoteObserverFeedState(kind, _remoteFeedTargetId);
+        }
+
+        internal static bool IsObserverTarget(CCTVCamera camera) =>
+            IsFeedCctv && !MonitorFocus.IsFocused && !IsLocalOperator &&
+            _remoteFeedKind == (byte)SurveillanceFeedKind.Facility &&
+            _remoteFeedTargetId != CCTVFeedStateMessage.UnsetTargetId && camera != null &&
+            !camera.IsDynamicFeed && camera.CameraIndex == _remoteFeedTargetId;
+
+        internal static void ApplyObserverLens(CCTVCamera target, bool received = false, bool selection = false)
+        {
+            if (!IsObserverTarget(target) || target.Cam == null) return;
+            float yaw = CCTVFeedStateMessage.DequantizeAngle(_remoteYawQuantized);
+            float pitch = CCTVFeedStateMessage.DequantizeAngle(_remotePitchQuantized);
+            bool moved = target.AllowsOperatorRotation &&
+                (Mathf.Abs(target.YawOffsetDeg - yaw) > 0.005f || Mathf.Abs(target.PitchOffsetDeg - pitch) > 0.005f);
+            if (moved)
+            {
+                target.YawOffsetDeg = yaw;
+                target.PitchOffsetDeg = pitch;
+                target.ApplyOffsets(observerSnapshot: true);
+            }
+            if (target.AllowsOperatorRotation && received && (selection || moved))
+                CctvCameraSweepMotor.NotifyManualControl(target);
+
+            bool lensChanged = RestoreObserverFov(target);
+            if (selection || lensChanged || (received && moved))
+            {
+                QuadCameraAssignment.RequestWakeAllSlots();
+                CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
+                if (target.IsInteriorFeed)
+                    CCTVVanillaMonitorDisplay.RequestObserverRefresh(target, selection || lensChanged);
+            }
+        }
+
+        private static bool RestoreObserverFov(CCTVCamera target)
+        {
+            if (target.Cam == null) return false;
+            float before = target.Cam.fieldOfView;
+            if (_remoteZoomFovQuantized != 0)
+                CctvFeedFraming.Show(target, CCTVFeedStateMessage.DequantizeFov(_remoteZoomFovQuantized));
+            else CctvFeedFraming.Clear();
+            return Mathf.Abs(before - target.Cam.fieldOfView) > 0.005f;
+        }
+
+        private static void ResetLocalSentFeedTracking()
+        {
+            if (!IsFeedCctv)
+            {
+                _remoteZoomFovQuantized = 0;
+                CctvFeedFraming.Clear();
+            }
+            _lastSentActiveSlot = -1;
+            _lastSentFeedKind = byte.MaxValue;
+            _lastSentFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+            _lastSentYawQuantized = short.MaxValue;
+            _lastSentPitchQuantized = short.MaxValue;
+            _lastSentZoomFovQuantized = ushort.MaxValue;
+            _nextOperatorAimSendAt = 0f;
+        }
+
         private static void ResetLocal(string reason)
         {
-            _serverMonitorMode = CctvMonitorMode.Vanilla;
-            _serverOperatorId = -1;
-            _serverActiveSlot = -1;
+            _serverAuthority.Reset();
             ClearPendingClaim();
             _monitorMode = CctvMonitorMode.Vanilla;
             _operatorId = -1;
             _remoteActiveSlot = -1;
-            _lastSentActiveSlot = -1;
+            _remoteFeedKind = (byte)SurveillanceFeedKind.Facility;
+            _remoteFeedTargetId = CCTVFeedStateMessage.UnsetTargetId;
+            _remoteYawQuantized = 0;
+            _remotePitchQuantized = 0;
+            _remoteZoomFovQuantized = 0;
+            ResetLocalSentFeedTracking();
             _applyingMonitorPower = false;
             _suppressReleaseRequest = false;
             _pulledStateForMapScreen = null;

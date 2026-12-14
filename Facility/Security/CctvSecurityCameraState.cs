@@ -1,9 +1,14 @@
+using System.Collections.Generic;
+using GameNetcodeStuff;
 using UnityEngine;
 
 namespace Y4NGZCompany.Facility.Security
 {
     public sealed class CctvSecurityCameraState
     {
+        public const float InitialSightingGraceSeconds = 0.5f;
+        public const float DetectionDecayPerSecond = 1.5f;
+
         public readonly int CameraIndex;
         public readonly Component CameraComponent;
         public readonly Transform Transform;
@@ -13,12 +18,13 @@ namespace Y4NGZCompany.Facility.Security
         public bool IsSecurityActive;
         public bool IsBroken;
         public bool IsSuspicious;
+        public float SightingGraceElapsedSeconds;
         public float DetectionProgressSeconds;
         public float LastDetectionAt;
         public float LastSelectedAt;
-        public GameNetcodeStuff.PlayerControllerB TrackedPlayer;
+        public PlayerControllerB TrackedPlayer;
         public bool PresentationIsSuspicious;
-        public GameNetcodeStuff.PlayerControllerB PresentationTrackedPlayer;
+        public PlayerControllerB PresentationTrackedPlayer;
 
         // The host's sighting of this camera, server time, 0 for none. The host writes them in the
         // detection sweep; a client copies them from the MainframeSupport sighting list every tick.
@@ -35,6 +41,51 @@ namespace Y4NGZCompany.Facility.Security
         // nothing. It outlives the lock when the camera leaves the active set, so a camera that
         // rejoins before it ends gets that same lock back.
         public float TripCooldownUntil;
+
+        // Host only. A slot may be reused by a new controller or a new connection on the same
+        // controller. Conversely, several controllers can share an actual client id.
+        internal struct CountedSighting
+        {
+            internal PlayerControllerB Player;
+            internal ulong ClientId;
+            private float _missingSince;
+            internal float LastMiss;
+
+            // Require a second of consecutive misses. A skipped sweep, hitch or paused
+            // rotation cannot turn two isolated misses into one long absence.
+            internal bool ObserveBreak(bool visible, float now)
+            {
+                if (LastMiss == 0f || now - LastMiss > 0.25f)
+                    _missingSince = now;
+                LastMiss = visible ? 0f : now;
+                return !visible && now - _missingSince >= 1f;
+            }
+        }
+
+        internal Dictionary<ulong, CountedSighting> CountedPlayers;
+        internal ulong ReplicatedExcludedSlots;
+
+        internal static ulong SlotBit(ulong slot) => slot < 64 ? 1UL << (int)slot : 0UL;
+
+        internal ulong ScanExclusions()
+        {
+            if (SightingOnsetAt <= 0f || CountedPlayers == null) return 0;
+            ulong slots = 0;
+            foreach (var counted in CountedPlayers)
+                slots |= SlotBit(counted.Key);
+            return slots;
+        }
+
+        internal void RecordTrip(PlayerControllerB player)
+        {
+            CountedPlayers ??= new Dictionary<ulong, CountedSighting>();
+            CountedPlayers[player.playerClientId] = new CountedSighting { Player = player, ClientId = player.actualClientId };
+        }
+
+        // Host only, server time, 0 for none: short local re-spot pause after an uncounted trip
+        // (ReportCameraDetectionServer returned false), preventing an endless 1-tick blink loop
+        // without locking the lens red.
+        public float RespotCooldownUntil;
 
         // Whether this client's sweep saw the *local* player in the cone, which is
         // not the same question as "is the local player the tracked player":
@@ -67,7 +118,7 @@ namespace Y4NGZCompany.Facility.Security
         /// </summary>
         public bool IsDetectionLive => IsSecurityActive && !CctvSecurityDirector.IsDetectionSuppressed;
         public bool IsSuspiciousForPresentation => PresentationIsSuspicious || IsSuspicious;
-        public GameNetcodeStuff.PlayerControllerB TrackedPlayerForPresentation => PresentationTrackedPlayer ?? TrackedPlayer;
+        public PlayerControllerB TrackedPlayerForPresentation => PresentationTrackedPlayer ?? TrackedPlayer;
         public bool IsSpottingLocalPlayerForPresentation => PresentationSeesLocalPlayer && IsSuspiciousForPresentation;
 
         public CctvSecurityCameraState(int cameraIndex, Component cameraComponent, Transform transform, string label)
@@ -89,13 +140,34 @@ namespace Y4NGZCompany.Facility.Security
         internal void ClearAuthoritativeSuspicion()
         {
             IsSuspicious = false;
+            SightingGraceElapsedSeconds = 0f;
             DetectionProgressSeconds = 0f;
             TrackedPlayer = null;
             SightingOnsetAt = 0f;
         }
 
+        internal void DecayDetectionOutOfSight(float elapsedSeconds)
+        {
+            IsSuspicious = false;
+            TrackedPlayer = null;
+            SightingOnsetAt = 0f;
+
+            float decay = Mathf.Max(0f, elapsedSeconds) * DetectionDecayPerSecond;
+            if (DetectionProgressSeconds > 0f)
+            {
+                DetectionProgressSeconds = Mathf.Max(0f, DetectionProgressSeconds - decay);
+                if (DetectionProgressSeconds <= 0f)
+                    SightingGraceElapsedSeconds = 0f;
+            }
+            else if (SightingGraceElapsedSeconds > 0f)
+            {
+                SightingGraceElapsedSeconds = Mathf.Max(0f, SightingGraceElapsedSeconds - decay);
+            }
+        }
+
         internal void ClearSighting()
         {
+            ReplicatedExcludedSlots = 0;
             SightingOnsetAt = 0f;
             SightingWindowSeconds = 0f;
             SightingLockUntil = 0f;
@@ -110,7 +182,7 @@ namespace Y4NGZCompany.Facility.Security
         }
 
         internal void SetPresentationSuspicion(
-            GameNetcodeStuff.PlayerControllerB player,
+            PlayerControllerB player,
             bool seesLocalPlayer)
         {
             PresentationIsSuspicious = player != null;
@@ -127,7 +199,10 @@ namespace Y4NGZCompany.Facility.Security
             if (SightingLockUntil > serverNow)
                 return 1f;
             if (SightingOnsetAt > 0f && SightingWindowSeconds > 0f)
-                return Mathf.Clamp01((serverNow - SightingOnsetAt) / SightingWindowSeconds);
+            {
+                float scanElapsed = serverNow - SightingOnsetAt - InitialSightingGraceSeconds;
+                return scanElapsed > 0f ? Mathf.Clamp01(scanElapsed / SightingWindowSeconds) : 0f;
+            }
             return 0f;
         }
 
@@ -143,6 +218,7 @@ namespace Y4NGZCompany.Facility.Security
         internal void MarkBroken()
         {
             IsBroken = true;
+            CountedPlayers = null;
             ClearActive();
             ClearSighting();
         }

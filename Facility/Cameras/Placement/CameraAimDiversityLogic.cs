@@ -56,10 +56,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         internal const int DiversityMaxPenalisedNeighbours = 2;
         internal const float DoorwayCoverageBonus = 150f;
 
-        // Half horizontal FOV of a feed: 75 degree vertical FOV at a 4:3 aspect.
-        internal static readonly float FeedHalfHorizontalFovDeg =
-            (float)(Math.Atan(Math.Tan(37.5 * Math.PI / 180.0) * 4.0 / 3.0) * 180.0 / Math.PI);
-
         internal const string DoorwayHeaderAimProfile = "hallway-doorway-header";
 
         // Reviewed records keep the mount mode, the packed corner id
@@ -140,15 +136,13 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             AimVector candidatePos,
             AimVector candidateFwd,
             PlacementMountClass candidateMount,
-            bool hasAimDoorway,
-            AimVector aimDoorwayPos,
+            int newApproaches,
             IReadOnlyList<PlacedAimPose> placed,
-            float weight)
+            float weight, int overlaps = 0)
         {
             if (weight <= 0f) return 0f;
 
             int similar = 0;
-            bool doorwayCovered = false;
             int count = placed != null ? placed.Count : 0;
             for (int i = 0; i < count; i++)
             {
@@ -159,15 +153,26 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 {
                     similar++;
                 }
-
-                if (hasAimDoorway && !doorwayCovered && Covers(p, aimDoorwayPos))
-                    doorwayCovered = true;
             }
 
             float delta = -DiversityPenaltyPerNeighbour * Math.Min(DiversityMaxPenalisedNeighbours, similar);
-            if (hasAimDoorway && !doorwayCovered)
-                delta += DoorwayCoverageBonus;
+            delta += (Math.Min(3, newApproaches) - Math.Min(2, overlaps)) * DoorwayCoverageBonus;
             return weight * delta;
+        }
+
+        // At 12 m a standing operator fills roughly 9% of a 75 degree feed.
+        // Preserve distant views as fallbacks. Never reward the original room aim.
+        internal const float UsefulSupportScore = 70f;
+
+        internal static float SupportScore(float distance, bool interaction, bool chest, bool head,
+            bool approach, int nearWalls, float facing, int clearShoulders)
+        {
+            if (!interaction || !chest || distance < 1f) return float.NegativeInfinity;
+            // The projected width of the fixture face falls with the cosine of
+            // the viewing angle. A grazing ray can see a point but no usable face.
+            return 100f - Math.Abs(distance - 5f) * 4f - nearWalls * 3f
+                - Math.Max(0f, 0.65f - facing) * 85f - (2 - clearShoulders) * 12f
+                - (head ? 0f : 25f) - (approach ? 0f : 35f);
         }
 
         // Unordered pairs of placed poses that share a neighbourhood and aim within
@@ -188,16 +193,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 }
             }
             return pairs;
-        }
-
-        // A placed feed covers a point within the neighbourhood that lies inside its half
-        // horizontal FOV cone.
-        internal static bool Covers(in PlacedAimPose pose, AimVector point)
-        {
-            if (!WithinNeighbourhood(pose.Position, point)) return false;
-            var toPoint = new AimVector(
-                point.X - pose.Position.X, point.Y - pose.Position.Y, point.Z - pose.Position.Z);
-            return AngleDeg(pose.Forward, toPoint) <= FeedHalfHorizontalFovDeg;
         }
 
         // Angle between two directions in degrees; 180 when either is zero length.

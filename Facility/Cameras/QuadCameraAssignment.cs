@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using DunGen;
+using LethalCCTV.Api;
 using Y4NGZCompany.ShipSystems.Surveillance;
 using UnityEngine;
 using UnityEngine.Rendering.HighDefinition;
@@ -74,10 +75,9 @@ namespace Y4NGZCompany.Facility.Cameras
         // that order is consumed (they drain into its Assign) or discarded (dropped with it).
         private static readonly List<CCTVCamera> _preparedWindowCameras = new List<CCTVCamera>();
         private static IReadOnlyList<CCTVCamera> _preparedOrder;
-        // #1741: live dynamic feeds (RegisterDynamicFeed), insertion-ordered. The source of truth for the
-        // dynamic bucket: Unassign and base Assign clear the supplementary set but not this one.
+        // #1741: live dynamic feeds (RegisterDynamicFeed). The source of truth for the dynamic bucket:
+        // Unassign and base Assign clear the supplementary set but not this one.
         private static readonly DynamicFeedRegistry<CCTVCamera> _dynamicFeeds = new DynamicFeedRegistry<CCTVCamera>();
-        private const string DynamicFeedFallbackLabel = "FEED";
         private const string DynamicPlacementSource = "dynamic";
 
         // Phase 1.5a — paging state. CurrentPage is zero-indexed; the indicator displays
@@ -97,6 +97,31 @@ namespace Y4NGZCompany.Facility.Cameras
         // the holder).
         internal static CCTVCamera GetBoundCamera(int slot) =>
             (slot >= 0 && slot < SLOT_COUNT) ? _boundCameras[slot] : null;
+
+        internal static bool IsCameraBoundToAnySlot(CCTVCamera holder)
+        {
+            if (holder == null) return false;
+            for (int slot = 0; slot < SLOT_COUNT; slot++)
+            {
+                if (ReferenceEquals(_boundCameras[slot], holder))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static IReadOnlyList<CCTVCamera> OrderCamerasSpatiallyForMainframe(IReadOnlyList<CCTVCamera> source) =>
+            BuildSpatialPageOrder(source, logOrder: false);
+
+        internal static int GetFacilityCullingMask() =>
+            _cachedCullingMask != 0 ? _cachedCullingMask : (_cachedCullingMask = ResolveCullingMask());
+
+        internal static float GetFacilityFarClipPlane(CCTVCamera holder) =>
+            Mathf.Max(ResolveInteriorFarClipPlane(), holder != null && holder.SafetyEnvelope != null ? holder.SafetyEnvelope.RequiredDistance : 0f);
+
+        internal static float GetFacilityFieldOfView() =>
+            SurveillanceBootstrap.Config != null
+                ? Mathf.Min(SurveillanceBootstrap.Config.FieldOfView.Value, Placement.CameraPlacementSafety.VerticalFov)
+                : Placement.CameraPlacementSafety.VerticalFov;
 
         internal static void Assign(IReadOnlyList<CCTVCamera> spawnedCameras) => Assign(spawnedCameras, null, 0);
 
@@ -348,13 +373,15 @@ namespace Y4NGZCompany.Facility.Cameras
 
         /// <summary>
         /// The one test for "this camera's feed shows SIGNAL LOST instead of a picture": a broken
-        /// camera, or an interior facility camera while a security shutdown holds (#1741). The
-        /// slot binding and the station's signal-lost plate both read it.
+        /// camera, an interior facility camera while a security shutdown holds (#1741), or a moving
+        /// feed its owner marked lost (<see cref="MovingCameraFeeds.SetSignalLost"/>). The slot binding
+        /// and the station's signal-lost plate both read it.
         /// </summary>
         internal static bool IsFeedSignalLost(CCTVCamera camera)
         {
             return camera != null &&
-                   (camera.IsSecurityBroken || Y4NGZCompany.Facility.Security.SecurityShutdownService.JamsFeed(camera));
+                   (camera.IsSecurityBroken || Y4NGZCompany.Facility.Security.SecurityShutdownService.JamsFeed(camera) ||
+                    (camera.MovingFeed != null && camera.MovingFeed.SignalLost));
         }
 
         /// <summary>
@@ -366,6 +393,13 @@ namespace Y4NGZCompany.Facility.Cameras
             if (slot < 0 || slot >= SLOT_COUNT) return null;
             CCTVCamera camera = _boundCameras[slot] != null ? _boundCameras[slot] : _lastLabelCameras[slot];
             return IsFeedSignalLost(camera) ? camera : null;
+        }
+
+        /// <summary>Whether <paramref name="slot"/> shows <paramref name="camera"/>, live or bound offline.</summary>
+        internal static bool ShowsCamera(int slot, CCTVCamera camera)
+        {
+            return slot >= 0 && slot < SLOT_COUNT && !ReferenceEquals(camera, null) &&
+                   (ReferenceEquals(_boundCameras[slot], camera) || ReferenceEquals(_lastLabelCameras[slot], camera));
         }
 
         /// <summary>
@@ -517,11 +551,12 @@ namespace Y4NGZCompany.Facility.Cameras
             QuadMonitor.UpdatePageIndicator(0, 0);
         }
 
-        // Post-spawn hook used by InteriorSupportCameraInjector to force a
-        // camera into a tile (currently the rooms that own the global
-        // support fixtures: mainframe, alarm box, mini-vaults).
-        // Re-builds the spatial page order including the new camera so it
-        // shows up on the wall monitor and the radar schematic.
+        // A retarget alone can move a base camera into the support bucket.
+        internal static void ApplySupportOrder(List<CCTVCamera> added)
+        {
+            ReassignKeepingPage(BuildCombinedCameraList(_spawnedCameras, added));
+        }
+
         internal static void RegisterSupplementaryCamera(CCTVCamera camera)
         {
             if (camera == null) return;
@@ -556,7 +591,7 @@ namespace Y4NGZCompany.Facility.Cameras
             if (!_supplementaryCameras.Contains(camera))
                 _supplementaryCameras.Add(camera);
 
-            Assign(BuildCombinedCameraList(_spawnedCameras, _supplementaryCameras));
+            ReassignKeepingPage(BuildCombinedCameraList(_spawnedCameras, _supplementaryCameras));
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV] RegisterSupplementaryCamera assigned camera='{DescribeCamera(camera)}' orderIndex={IndexOfCamera(camera)} total={TotalCameraCount}.");
         }
@@ -586,24 +621,26 @@ namespace Y4NGZCompany.Facility.Cameras
 
             // A re-Assign re-orders every page and resets the page; only a camera the order holds needs one.
             if (assigned)
-                Assign(remaining);
+                ReassignKeepingPage(remaining);
         }
 
         /// <summary>
-        /// #1741: adds a runtime feed (a drone lens) to the station's page order on this peer. The feed
-        /// pages after the EXT and support cameras and before the ordinary interior cameras, in
-        /// registration order among dynamic feeds, labelled <paramref name="label"/>. The caller owns
+        /// #1741: adds a runtime feed (a drone lens, a moving feed's camera) to the station's page order on
+        /// this peer. The feed pages after the EXT and support cameras and before the ordinary interior
+        /// cameras, in label order among dynamic feeds (<see cref="DynamicFeedOrder.CompareByLabel"/>), so
+        /// every peer and a late joiner list them alike, labelled <paramref name="label"/>. The caller owns
         /// <paramref name="cam"/> and its GameObject: it keeps the camera disabled (the station enables and
         /// binds it to the screen's render texture while it is on screen) and keeps its FOV and near clip,
         /// which the station does not overwrite. A <see cref="CCTVCamera"/> holder is added to the camera's
-        /// GameObject; it is never in the security registry and gets no scan node, hitbox or operator
-        /// rotation. Registering or disposing while the station is assigned re-orders the pages and keeps
-        /// the operator on the feed they are watching (or clamps to a valid page); before an assignment
-        /// the feed waits for the next one. Disposing is idempotent, removes the feed and destroys only
-        /// the holder component. A null or destroyed camera, or one already registered, returns a no-op
-        /// handle and logs a warning. The API is deliberately minimal: its styling is restyled later.
+        /// GameObject, carrying <paramref name="movingFeed"/> (the left-monitor style and readouts of a
+        /// <see cref="MovingCameraFeeds"/> feed, null for any other); it is never in the security registry
+        /// and gets no scan node, hitbox or operator rotation. Registering or disposing while the station is
+        /// assigned re-orders the pages and keeps the operator on the feed they are watching (or clamps to a
+        /// valid page); before an assignment the feed waits for the next one. Disposing is idempotent,
+        /// removes the feed and destroys only the holder component. A null or destroyed camera, or one
+        /// already registered, returns a no-op handle and logs a warning.
         /// </summary>
-        internal static System.IDisposable RegisterDynamicFeed(string label, Camera cam)
+        internal static System.IDisposable RegisterDynamicFeed(string label, Camera cam, MovingFeedState movingFeed = null)
         {
             if (cam == null)
             {
@@ -622,7 +659,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
             }
 
-            string resolvedLabel = string.IsNullOrWhiteSpace(label) ? DynamicFeedFallbackLabel : label.Trim();
+            string resolvedLabel = MovingFeedRules.ResolveLabel(label);
             CCTVCamera holder = cam.gameObject.AddComponent<CCTVCamera>();
             holder.CameraIndex = DynamicFeedOrder.CameraIndexFor(resolvedLabel, IsDynamicCameraIndexInUse);
             holder.DisplayLabel = resolvedLabel;
@@ -633,6 +670,8 @@ namespace Y4NGZCompany.Facility.Cameras
             holder.AllowsOperatorRotation = false;
             holder.PlacementSource = DynamicPlacementSource;
             holder.PlacementTier = DynamicPlacementSource;
+            // Before the re-assign below, so the first bind already knows the feed's style.
+            holder.MovingFeed = movingFeed;
 
             System.IDisposable handle = _dynamicFeeds.Add(holder, () => OnDynamicFeedRemoved(holder));
             // Queued like a supplementary camera while no assignment is settled (or one is prepared and its
@@ -781,7 +820,7 @@ namespace Y4NGZCompany.Facility.Cameras
             return result;
         }
 
-        private static IReadOnlyList<CCTVCamera> BuildSpatialPageOrder(IReadOnlyList<CCTVCamera> source)
+        private static IReadOnlyList<CCTVCamera> BuildSpatialPageOrder(IReadOnlyList<CCTVCamera> source, bool logOrder = true)
         {
             var supportInterior = new List<CCTVCamera>(source != null ? source.Count : 0);
             var interior = new List<CCTVCamera>(source != null ? source.Count : 0);
@@ -815,25 +854,21 @@ namespace Y4NGZCompany.Facility.Cameras
             // #1525 S7b: ship hull feeds trail the facility pages by label, then CameraIndex (derived from the
             // label), so every peer pages them alike; the floor grouping would otherwise file the ship
             // (outside, no tile) as one more floor somewhere among the dungeon's.
-            shipHull.Sort(CompareShipHullFeeds);
+            shipHull.Sort(CompareByLabel);
             // #1741: the EXT feed outside the main entrance is the first page, ahead of the support cameras.
-            exteriorEntrance.Sort(CompareShipHullFeeds);
-            // #1741: dynamic feeds keep registration order (a drone appears after the ones already flying).
-            dynamicFeeds.Sort(CompareDynamicFeedInsertion);
+            exteriorEntrance.Sort(CompareByLabel);
+            // Dynamic feeds page by label too, so peers that registered them in different orders (and a
+            // late joiner) agree, and a DRONE n pages before a T05 UNIT n.
+            dynamicFeeds.Sort(CompareByLabel);
 
             List<CCTVCamera> combined = DynamicFeedOrder.Compose(exteriorEntrance, supportInterior, dynamicFeeds, ordered, shipHull);
-            LogSpatialPageOrder(combined);
+            if (logOrder)
+                LogSpatialPageOrder(combined);
             return combined;
         }
 
-        private static int CompareDynamicFeedInsertion(CCTVCamera a, CCTVCamera b) =>
-            _dynamicFeeds.IndexOf(a).CompareTo(_dynamicFeeds.IndexOf(b));
-
-        private static int CompareShipHullFeeds(CCTVCamera a, CCTVCamera b)
-        {
-            int cmp = string.CompareOrdinal(a.ResolvedLabel, b.ResolvedLabel);
-            return cmp != 0 ? cmp : a.CameraIndex.CompareTo(b.CameraIndex);
-        }
+        private static int CompareByLabel(CCTVCamera a, CCTVCamera b) =>
+            DynamicFeedOrder.CompareByLabel(a.ResolvedLabel, a.CameraIndex, b.ResolvedLabel, b.CameraIndex);
 
         private static bool IsSupportCamera(CCTVCamera camera)
         {
@@ -1171,7 +1206,7 @@ namespace Y4NGZCompany.Facility.Cameras
             // A dynamic feed keeps the FOV its owner set (the drone lens); the per-feed config FOV is for the facility cameras.
             if (SurveillanceBootstrap.Config != null && !holder.IsDynamicFeed)
             {
-                cam.fieldOfView = Mathf.Min(SurveillanceBootstrap.Config.FieldOfView.Value, Placement.CameraPlacementSafety.VerticalFov);
+                cam.fieldOfView = MonitorFocus.ResolveFeedFov(holder);
             }
             cam.clearFlags = CameraClearFlags.Color;
             cam.backgroundColor = Color.black;
@@ -1209,6 +1244,7 @@ namespace Y4NGZCompany.Facility.Cameras
             QuadMonitor.BindRTToSlot(slot);
 
             _boundCameras[slot] = holder;
+            CCTVMonitorFeedSync.ApplyObserverLens(holder, selection: true);
         }
 
         private static float ResolveCameraFps()

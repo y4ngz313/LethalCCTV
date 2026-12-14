@@ -3,6 +3,7 @@ using GameNetcodeStuff;
 using Y4NGZCompany.Facility.Security;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.ShipSystems.Surveillance;
 
 namespace Y4NGZCompany.Facility.Cameras
 {
@@ -82,8 +83,19 @@ namespace Y4NGZCompany.Facility.Cameras
         private static bool IsPlayerVisibleOnFeed(CCTVCamera camera, PlayerControllerB player)
         {
             if (camera == null || player == null || camera.Cam == null) return false;
-            Vector3 viewport = camera.Cam.WorldToViewportPoint(player.transform.position + Vector3.up * 0.8f);
-            return viewport.z > 0f && viewport.x >= 0f && viewport.x <= 1f && viewport.y >= 0f && viewport.y <= 1f;
+            Vector3 point = player.transform.position + Vector3.up * 0.8f;
+            if (!CctvFeedFraming.HasViewerZoom(camera))
+            {
+                Vector3 viewport = camera.Cam.WorldToViewportPoint(point);
+                return viewport.z > 0f && viewport.x >= 0f && viewport.x <= 1f && viewport.y >= 0f && viewport.y <= 1f;
+            }
+            // The sweep sees the physical lens regardless of the operator's wall zoom.
+            Transform pose = camera.Cam.transform;
+            Vector3 local = Quaternion.Inverse(pose.rotation) * (point - pose.position);
+            float fov = CctvFeedFraming.WideFov(camera);
+            float halfHeight = local.z * Mathf.Tan(fov * Mathf.Deg2Rad * 0.5f);
+            return local.z > 0f && Mathf.Abs(local.x) <= halfHeight * Placement.CameraPlacementSafety.Aspect &&
+                   Mathf.Abs(local.y) <= halfHeight;
         }
     }
 }

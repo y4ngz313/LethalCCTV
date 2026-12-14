@@ -32,10 +32,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal const int CctvLayerButtonTap = 6;
         internal const int CctvLayerRadarGlance = 7;
 
-        internal const float CctvEnterDurationSeconds = 1.25f;
-        internal const float CctvPressContactSeconds = 0.46f;
-        internal const float CctvButtonTapDurationSeconds = 0.54f;
-        internal const float CctvExitDurationSeconds = 0.42f;
+        internal const float CctvEnterDurationSeconds = 1.00f;
+        internal const float CctvPressContactSeconds = 0.37f;
+        internal const float CctvButtonTapDurationSeconds = StationPose.TapDuration;
+        internal const float CctvExitDurationSeconds = 0.45f;
 
         // Mainframe layer indices matching the Clips[] array passed to TryStartMainframeStation
         internal const int MainframeLayerEnter = 0;
@@ -62,6 +62,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static MethodInfo _tryStop;
         private static MethodInfo _isActive;
         private static MethodInfo _trySetLayerWeight;
+        private static MethodInfo _trySetLayerTime;
+        private static MethodInfo _trySetPlaybackSpeed;
         private static MethodInfo _tryRestartLayer;
 
         private static bool _bundleLoadAttempted;
@@ -86,6 +88,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static bool IsAvailable => EnsureApi() && EnsureBundleLoaded() && _cctvEnter != null && _cctvIdle != null && _cctvExit != null;
         internal static bool IsMainframeAvailable => EnsureApi() && EnsureBundleLoaded() && _mfEnter != null && _mfIdle != null && _mfExit != null;
+        internal static float CctvEnterClipLengthSeconds => _cctvEnter != null && _cctvEnter.length > 0.01f ? _cctvEnter.length : 1.25f;
+        internal static float CctvExitClipLengthSeconds => _cctvExit != null && _cctvExit.length > 0.01f ? _cctvExit.length : 0.42f;
 
         internal static void Shutdown()
         {
@@ -154,7 +158,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SetProp(station, "UncrouchPlayer", true);
                 SetProp(station, "HideHeldItem", true);
                 SetProp(station, "ExitClip", _cctvExit);
-                SetProp(station, "ExitBlendInSeconds", 0.08f);
+                SetProp(station, "ExitBlendInSeconds", 0.02f);
                 SetProp(station, "ExitFadeOutSeconds", 0.18f);
 
                 object options = Activator.CreateInstance(_playClipOptionsType);
@@ -240,7 +244,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SetProp(station, "UncrouchPlayer", true);
                 SetProp(station, "HideHeldItem", true);
                 SetProp(station, "ExitClip", _mfExit);
-                SetProp(station, "ExitBlendInSeconds", 0.08f);
+                SetProp(station, "ExitBlendInSeconds", 0.02f);
                 SetProp(station, "ExitFadeOutSeconds", 0.18f);
 
                 object options = Activator.CreateInstance(_playClipOptionsType);
@@ -278,6 +282,39 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
+        internal static void BindHands(object handle, PlayerControllerB player, Transform anchor,
+            bool local, bool keyboard, Func<StationPose> sample)
+        {
+            if (anchor == null || player.playerBodyAnimator == null) return;
+            try
+            {
+                MethodInfo bind = _apiType.GetMethod("TrySetInteractionPostAnimationCallback",
+                    BindingFlags.Public | BindingFlags.Static);
+                if (bind == null) return;
+                Type callback = bind.GetParameters()[1].ParameterType;
+                MethodInfo apply = typeof(StationHands).GetMethod(nameof(StationHands.Apply))
+                    .MakeGenericMethod(callback.GetGenericArguments()[0]);
+                var hands = new StationHands(player, anchor, local, keyboard, sample);
+                if (!(bool)bind.Invoke(null, new[] { handle, Delegate.CreateDelegate(callback, hands, apply) }))
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][StationOverlay] Hand callback declined.");
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][StationOverlay] Hand callback unavailable: {ex.Message}");
+            }
+        }
+
+        internal static float BlendEntry(object handle, float elapsed, bool keyboard)
+        {
+            float duration = keyboard ? MainframeEnterDurationSeconds : CctvEnterDurationSeconds;
+            float idle = StationPose.IdleWeight(elapsed, duration, keyboard ? 0.13f : 0.11f);
+            // Override layers compose in order. Fading both exposes up to 25% of
+            // the standing pose (including the camera) halfway through the blend.
+            TrySetLayerWeight(handle, keyboard ? MainframeLayerIdle : CctvLayerIdle, idle);
+            TrySetLayerWeight(handle, keyboard ? MainframeLayerEnter : CctvLayerEnter, idle < 1f ? 1f : 0f);
+            return idle;
+        }
+
         internal static bool IsActive(object handle)
         {
             if (handle == null || !EnsureApi() || _isActive == null)
@@ -296,6 +333,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             try
             {
                 return (bool)_trySetLayerWeight.Invoke(null, new object[] { handle, layerIndex, Mathf.Clamp01(weight) });
+            }
+            catch { return false; }
+        }
+
+        internal static bool TrySetLayerTime(object handle, int layerIndex, float clipSeconds)
+        {
+            if (handle == null || !EnsureApi() || _trySetLayerTime == null)
+                return false;
+            try
+            {
+                return (bool)_trySetLayerTime.Invoke(null, new object[] { handle, Mathf.Max(0f, clipSeconds), layerIndex });
+            }
+            catch { return false; }
+        }
+
+        internal static bool TrySetPlaybackSpeed(object handle, float speed)
+        {
+            if (handle == null || !EnsureApi() || _trySetPlaybackSpeed == null)
+                return false;
+            try
+            {
+                return (bool)_trySetPlaybackSpeed.Invoke(null, new object[] { handle, Mathf.Max(0.05f, speed) });
             }
             catch { return false; }
         }
@@ -398,6 +457,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 flags,
                 null,
                 new[] { _handleType, typeof(int), typeof(float) },
+                null);
+            _trySetLayerTime = _apiType.GetMethod(
+                "TrySetOverlayClipTime",
+                flags,
+                null,
+                new[] { _handleType, typeof(float), typeof(int) },
+                null);
+            _trySetPlaybackSpeed = _apiType.GetMethod(
+                "TrySetInteractionPlaybackSpeed",
+                flags,
+                null,
+                new[] { _handleType, typeof(float) },
                 null);
             _tryRestartLayer = _apiType.GetMethod(
                 "TryRestartOverlayLayer",

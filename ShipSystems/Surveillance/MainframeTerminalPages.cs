@@ -81,6 +81,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private TMP_InputField _field;
         private TMP_Text _text;
         private Scrollbar _scrollbar;
+        private MainframeCameraFeedViewer _cameraViewer;
 
         private string _body = string.Empty;
         private string _typed = string.Empty;
@@ -105,6 +106,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private MainframeTerminalInputState _input;
         private bool _speaking;
         private string _pendingExit;
+        private bool _layoutVerifiedActive;
 
         internal MainframeTerminalPages(
             RectTransform canvas,
@@ -124,6 +126,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BuildRoot(canvas);
             if (!TryClonePresentation(out string reason))
                 BuildStandIn(reason);
+            _cameraViewer = new MainframeCameraFeedViewer(_screen);
 
             if (_mainframe != null)
             {
@@ -154,6 +157,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             EndSession();
+            _cameraViewer?.Dispose();
+            _cameraViewer = null;
             if (_root != null)
                 UnityEngine.Object.Destroy(_root.gameObject);
             _root = null;
@@ -199,6 +204,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _camera = null;
             _input.PointerTalk = false;
             SetSpeaking(false);
+            _cameraViewer?.Deactivate();
             _flow.EndSession();
             _typed = string.Empty;
             _lastSoundedPage = null;
@@ -223,11 +229,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_field == null)
                 return;
 
-            _flow.Tick(Time.unscaledTime, IsHacked(), IsLockedOut());
+            EnsureLayoutWhenActive();
+            float now = Time.unscaledTime;
+            _flow.Tick(now, IsHacked(), IsLockedOut());
+            if (_cameraViewer != null && (_flow.Page == MainframeTerminalPage.Cameras || _session))
+            {
+                _cameraViewer.RefreshCameras(_flow);
+                _cameraViewer.SyncSelectionInfo(_flow.CameraIndex);
+            }
             if (_session)
                 PollSession();
 
             Render(force: false);
+            _cameraViewer?.Tick(
+                _flow.Page == MainframeTerminalPage.Cameras,
+                _flow.CameraIndex,
+                _flow.CameraRevision,
+                now);
             AdvanceTypewriter();
             SettleScroll();
 
@@ -275,7 +293,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogError($"[LethalCCTV][MainframeTerminal] Could not build the {kind} board: {ex.Message}");
                 return;
             }
-
             _flow.OnActionBegan(kind, token, board, difficulty, _mainframe.IsLocalActionSession(token));
             bool playedActionCue = false;
             if (_session && _audio != null)
@@ -347,17 +364,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _field.MoveTextEnd(false);
 
             Keyboard keyboard = Keyboard.current;
-            if (keyboard != null)
+            if (keyboard != null || _flow.Page == MainframeTerminalPage.Cameras)
             {
                 int delta = 0;
-                if (keyboard.upArrowKey.wasPressedThisFrame || keyboard.leftArrowKey.wasPressedThisFrame)
-                    delta = -1;
-                else if (keyboard.downArrowKey.wasPressedThisFrame || keyboard.rightArrowKey.wasPressedThisFrame)
-                    delta = 1;
+                if (_flow.Page == MainframeTerminalPage.Cameras && _cameraViewer != null)
+                {
+                    delta = _cameraViewer.PollHorizontalCycleDelta(keyboard);
+                }
+
+                if (delta == 0 && keyboard != null)
+                {
+                    if (keyboard.upArrowKey.wasPressedThisFrame || keyboard.leftArrowKey.wasPressedThisFrame)
+                        delta = -1;
+                    else if (keyboard.downArrowKey.wasPressedThisFrame || keyboard.rightArrowKey.wasPressedThisFrame)
+                        delta = 1;
+                }
 
                 if (delta != 0)
                 {
                     _flow.MoveSelection(delta);
+                    _cameraViewer?.SyncSelectionInfo(_flow.CameraIndex);
                     _keystroke?.Invoke(delta < 0 ? 2 : 3, 0.82f);
                     _audio?.PlayNavigate();
                     Render(force: true);
@@ -365,7 +391,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 // The field reports Enter through onEndEdit while it has focus. Without focus (no
                 // EventSystem, or the frame focus came back) the key is read here instead.
-                if (!_field.isFocused
+                if (keyboard != null
+                    && !_field.isFocused
                     && (keyboard.enterKey.wasPressedThisFrame || keyboard.numpadEnterKey.wasPressedThisFrame))
                     SubmitTyped();
             }
@@ -588,6 +615,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (pageChanged)
             {
                 _renderedVersion = _flow.PageVersion;
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV][MainframeTerminal] page={_flow.Page} session={_session} hacked={_flow.Hacked}.");
                 _typed = string.Empty;
                 StartTypewriter();
                 if (_session && _audio != null && MainframeAudioPolicy.ShouldPlayTransition(_lastSoundedPage, _flow.Page, suppressTransitionSound))
@@ -664,6 +693,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _difficulties[i] = _mainframe != null ? _mainframe.GetDifficulty(kind) : MainframeActionDifficulty.Hard;
             }
 
+            _cameraViewer?.SyncSelectionInfo(_flow.CameraIndex);
             SecurityProfile profile = CctvSecurityState.Current;
             return new MainframeTerminalSnapshot
             {
@@ -671,6 +701,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     ? StartOfRound.Instance.currentLevel.PlanetName
                     : null,
                 InteractKey = BindingLabel.Of(_interactAction ??= BindingLabel.Vanilla("Interact")),
+                TalkKey = BindingLabel.Of(MonitorFocus.GetFocusAction(MonitorFocus.FocusAction.WalkiePushToTalk)),
                 SecurityKnown = profile.Known,
                 SecurityActive = profile.Active,
                 SecurityShutdown = profile.Shutdown,
@@ -682,6 +713,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 LockoutSeconds = _mainframe != null ? _mainframe.LockoutRemaining : 0f,
                 PaLive = Y4NGZCompany.Facility.Cameras.CctvIntercomPa.IsLocalTransmitting,
                 PaSpeakers = Y4NGZCompany.Facility.Cameras.CctvIntercomPa.SpeakerCount,
+                CameraCount = _cameraViewer != null ? _cameraViewer.CameraCount : _flow.CameraCount,
+                CameraIndex = _flow.CameraIndex,
+                CameraLabel = _cameraViewer != null ? _cameraViewer.CurrentCameraLabel : string.Empty,
+                CameraRoom = _cameraViewer != null ? _cameraViewer.CurrentCameraRoom : string.Empty,
+                CameraSignalLost = _cameraViewer != null && _cameraViewer.CurrentCameraSignalLost,
                 Actions = _states,
                 Difficulties = _difficulties,
                 Codes = _mainframe != null ? _mainframe.StashCodes : null
@@ -730,6 +766,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void BuildRoot(RectTransform canvas)
         {
+            if (canvas != null)
+            {
+                if (!canvas.gameObject.activeSelf)
+                    canvas.gameObject.SetActive(true);
+                if (canvas.sizeDelta.x <= 0f || canvas.sizeDelta.y <= 0f)
+                    canvas.sizeDelta = new Vector2(VirtualWidth, VirtualHeight);
+            }
+
             var root = new GameObject("MainframeTerminal", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
             _root = root.GetComponent<RectTransform>();
             _root.SetParent(canvas, false);
@@ -740,6 +784,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Image back = root.GetComponent<Image>();
             back.color = ScreenBlack;
             back.raycastTarget = false;
+            root.SetActive(true);
         }
 
         private bool TryClonePresentation(out string reason)
@@ -797,10 +842,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
                 clone.transform.SetParent(_root, false);
                 _screen = (RectTransform)clone.transform;
+                _screen.gameObject.SetActive(true);
                 PlaceScreen(_screen);
-                NormaliseTerminalLayout(_screen, field, scrollbarTransform as RectTransform, fromShipTerminal: true);
                 _scrollbar = scrollbarTransform != null ? scrollbarTransform.GetComponent<Scrollbar>() : null;
                 ConfigureField(field);
+                NormaliseTerminalLayout(_screen, field, scrollbarTransform as RectTransform, fromShipTerminal: true);
+                _layoutVerifiedActive = _screen.gameObject.activeInHierarchy;
                 IsClone = true;
 
                 if (!_presentationLogged)
@@ -868,8 +915,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             field.caretBlinkRate = 4f;
             field.selectionColor = VanillaSelection;
             ConfigureField(field);
-            NormaliseTerminalLayout(_screen, field, null, fromShipTerminal: false);
             screen.SetActive(true);
+            NormaliseTerminalLayout(_screen, field, null, fromShipTerminal: false);
+            _layoutVerifiedActive = _screen.gameObject.activeInHierarchy;
             IsClone = false;
 
             if (!_presentationLogged)
@@ -892,21 +940,56 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             screen.localScale = Vector3.one;
         }
 
+        private void EnsureLayoutWhenActive()
+        {
+            if (_layoutVerifiedActive || _screen == null || _field == null || !_screen.gameObject.activeInHierarchy)
+                return;
+
+            _layoutVerifiedActive = true;
+            NormaliseTerminalLayout(
+                _screen,
+                _field,
+                _scrollbar != null ? _scrollbar.transform as RectTransform : null,
+                fromShipTerminal: IsClone,
+                logLayout: false);
+            Render(force: true);
+        }
+
         /// <summary>Lays the terminal text (and the clone's scrollbar) out on the 640x480 screen from the
         /// vanilla proportions alone, for the clone and the stand-in alike: no rect, scale, font size or
         /// spacing the live ship terminal carried (another mod's included) survives. Logs the inherited
         /// and the new layout once per screen.</summary>
-        private static void NormaliseTerminalLayout(RectTransform root, TMP_InputField field, RectTransform scrollbar, bool fromShipTerminal)
+        private static void NormaliseTerminalLayout(
+            RectTransform root,
+            TMP_InputField field,
+            RectTransform scrollbar,
+            bool fromShipTerminal,
+            bool logLayout = true)
         {
+            if (!root.gameObject.activeSelf)
+                root.gameObject.SetActive(true);
+            if (root.sizeDelta.x <= 0f || root.sizeDelta.y <= 0f)
+                PlaceScreen(root);
+
             TMP_Text text = field.textComponent;
             RectTransform fieldRect = (RectTransform)field.transform;
             RectTransform viewport = (RectTransform)fieldRect.parent;
-            string inherited = fromShipTerminal ? DescribeTerminalLayout(root, field) : "none";
+            RectTransform area = field.textViewport;
+            if (!fieldRect.gameObject.activeSelf)
+                fieldRect.gameObject.SetActive(true);
+            if (area != null && !area.gameObject.activeSelf)
+                area.gameObject.SetActive(true);
+            if (text != null && !text.gameObject.activeSelf)
+                text.gameObject.SetActive(true);
+
+            string inherited = logLayout && fromShipTerminal ? DescribeTerminalLayout(root, field) : "none";
 
             // MainContainer, Scroll View and the Viewport cover the whole screen; the ScrollRect still
             // narrows the Viewport by its scrollbar while the text overflows.
             for (Transform node = viewport; node != null && node != root; node = node.parent)
             {
+                if (!node.gameObject.activeSelf)
+                    node.gameObject.SetActive(true);
                 var rect = (RectTransform)node;
                 Reset(rect, Vector2.zero, Vector2.one, node == viewport ? new Vector2(0f, 1f) : new Vector2(0.5f, 0.5f));
                 rect.sizeDelta = Vector2.zero;
@@ -915,17 +998,34 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // The vanilla scrollbar rect, moved in to the vanilla face position on the screen.
             if (scrollbar != null)
             {
+                if (!scrollbar.gameObject.activeSelf)
+                    scrollbar.gameObject.SetActive(true);
                 Reset(scrollbar, new Vector2(1f, 0f), Vector2.one, Vector2.one);
                 scrollbar.sizeDelta = new Vector2(20f, -17f);
                 scrollbar.anchoredPosition = new Vector2(ScrollbarOffsetX, 0f);
             }
 
-            SpanWidthFromTop(fieldRect, new Vector2(0f, 1f));
-            RectTransform area = field.textViewport;
+            // #2125: flush stretched rects before reading RectTransform.rect on a screen cloned from an
+            // unopened (inactive) ship terminal, and fall back to known 640x480 virtual dimensions if an
+            // ancestor is not active in hierarchy yet so the field/viewport never collapses to 0x0 black.
+            if (root.gameObject.activeInHierarchy)
+            {
+                Canvas.ForceUpdateCanvases();
+                LayoutRebuilder.ForceRebuildLayoutImmediate(root);
+            }
+
+            SpanWidthFromTop(fieldRect, new Vector2(0f, 1f), VirtualHeight);
             Reset(area, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f));
             area.offsetMin = new Vector2(TextInsetLeft, TextInsetBottom);
             area.offsetMax = new Vector2(-TextInsetRight, -TextInsetTop);
-            SpanWidthFromTop(text.rectTransform, new Vector2(0.5f, 1f));
+
+            if (root.gameObject.activeInHierarchy)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(fieldRect);
+
+            SpanWidthFromTop(
+                text.rectTransform,
+                new Vector2(0.5f, 1f),
+                Mathf.Max(1f, VirtualHeight - TextInsetTop - TextInsetBottom));
 
             text.enableAutoSizing = false;
             text.fontStyle = FontStyles.Normal;
@@ -940,9 +1040,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // Vanilla's margin is zero; a ship-terminal session restyle must not come along.
             text.margin = Vector4.zero;
 
-            SurveillanceBootstrap.Log?.LogInfo(FormattableString.Invariant(
-                $"[LethalCCTV][MainframeTerminal] Terminal layout (root units): source={(fromShipTerminal ? "clone" : "stand-in")} ") +
-                FormattableString.Invariant($"root={root.rect.width:0}x{root.rect.height:0} inherited {inherited} -> {DescribeTerminalLayout(root, field)}"));
+            if (root.gameObject.activeInHierarchy)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(root);
+
+            if (logLayout)
+            {
+                Rect rootRect = root.rect;
+                float rootW = rootRect.width > 0.5f ? rootRect.width : VirtualWidth;
+                float rootH = rootRect.height > 0.5f ? rootRect.height : VirtualHeight;
+                SurveillanceBootstrap.Log?.LogInfo(FormattableString.Invariant(
+                    $"[LethalCCTV][MainframeTerminal] Terminal layout (root units): source={(fromShipTerminal ? "clone" : "stand-in")} ") +
+                    FormattableString.Invariant($"root={rootW:0}x{rootH:0} inherited {inherited} -> {DescribeTerminalLayout(root, field)}"));
+            }
 
             static void Reset(RectTransform rect, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot)
             {
@@ -958,7 +1067,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // gets the vanilla fit and sets the height to the text on the next layout pass; until then it
             // is the parent's height, the box the log reports. Without one (the stand-in) the rect fills
             // its parent.
-            static void SpanWidthFromTop(RectTransform rect, Vector2 pivot)
+            static void SpanWidthFromTop(RectTransform rect, Vector2 pivot, float fallbackParentHeight)
             {
                 ContentSizeFitter fitter = rect.GetComponent<ContentSizeFitter>();
                 bool fitted = fitter != null;
@@ -970,7 +1079,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
 
                 Reset(rect, fitted ? new Vector2(0f, 1f) : Vector2.zero, Vector2.one, pivot);
-                rect.sizeDelta = new Vector2(0f, fitted ? ((RectTransform)rect.parent).rect.height : 0f);
+                float parentHeight = rect.parent is RectTransform parentRect ? parentRect.rect.height : 0f;
+                if (parentHeight <= 0.5f)
+                    parentHeight = fallbackParentHeight;
+                rect.sizeDelta = new Vector2(0f, fitted ? parentHeight : 0f);
             }
         }
 
@@ -1174,6 +1286,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             root.gameObject.SetActive(true);
+            TMP_InputField input = field != null ? field.GetComponent<TMP_InputField>() : null;
+            if (input != null)
+            {
+                if (input.textViewport != null)
+                    input.textViewport.gameObject.SetActive(true);
+                if (input.textComponent != null)
+                    input.textComponent.gameObject.SetActive(true);
+            }
+            for (Transform sbNode = scrollbar; sbNode != null && sbNode != root; sbNode = sbNode.parent)
+                sbNode.gameObject.SetActive(true);
             return hidden.ToString();
         }
 

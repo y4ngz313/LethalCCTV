@@ -157,7 +157,7 @@ namespace Y4NGZCompany.Bootstrap
             var filter = new TileExclusionFilter(Config);
             CameraSpawner = new DungeonCameraSpawner(Config, filter);
             CameraSpawner.CamerasReady += OnCamerasReady;
-            CameraSpawner.PassSuperseded += StopCamerasReadyFollowUps;
+            CameraSpawner.PassSuperseded += SupersedeCameraPass;
 
             // The camera prop bundle is read here, at boot. Props are built by the camera
             // pass's staged slices, which must never pay the ~60 ms bundle read; a later
@@ -174,6 +174,7 @@ namespace Y4NGZCompany.Bootstrap
             MonitorFocus.Initialize();
             Y4NGZPlayerAnimationBridge.Initialize();
             CCTVMonitorFeedSync.Initialize();
+            SupportCameraSync.Initialize();
             CctvDeviceCommands.Initialize();
             CctvOutlineManager.Initialize();
             if (Config.ReconLoggingEnabled.Value)
@@ -209,6 +210,7 @@ namespace Y4NGZCompany.Bootstrap
             TryPatch(typeof(CCTVMonitorModeShipLeavePatch));
             TryPatch(typeof(CCTVMonitorOwnershipManualCameraRendererUpdatePatch));
             TryPatch(typeof(CCTVMonitorOwnershipStartOfRoundLateUpdatePatch));
+            TryPatch(typeof(Y4NGZCompany.ShipSystems.Surveillance.BodycamRecLandingPatch));
             // This plugin resets its own round state.
             TryPatch(typeof(CctvRoundLifecyclePatches));
             TryPatch(typeof(CctvInteriorSupportTickPatch));
@@ -226,6 +228,11 @@ namespace Y4NGZCompany.Bootstrap
             // operator 2D and the local operator's push-to-talk mic open.
             TryPatch(typeof(Y4NGZCompany.Facility.Cameras.CctvIntercomPaTapPatch));
             TryPatch(typeof(Y4NGZCompany.Facility.Cameras.CctvIntercomPaVoicePatches));
+            // CCTV station feed sound: its voice tap shares the PA tap's Dissonance target and is
+            // skipped with it; the one-shot mirror is inert unless the feed sound runs.
+            TryPatch(typeof(CctvFeedVoiceTapPatch));
+            TryPatch(typeof(CctvFeedOneShotPatch));
+            TryPatch(typeof(CctvFeedSoundVoicePatch));
             // Core builds the gates and installs the two entrance patches; Contracted's assets win when it is installed.
             CctvLockdownAssets.Register();
             // Security shutdown guards (doors, power, breaker); inert unless a shutdown holds.
@@ -269,8 +276,13 @@ namespace Y4NGZCompany.Bootstrap
         {
             try
             {
-                _harmony.PatchAll(patchType);
-                Log.LogInfo($"[LethalCCTV] Harmony patch applied: {patchType.Name}");
+                // PatchAll(Type) without the result: a class whose Prepare declined patches nothing.
+                System.Collections.Generic.List<System.Reflection.MethodInfo> patched =
+                    _harmony.CreateClassProcessor(patchType, allowUnannotatedType: true).Patch();
+                if (patched != null && patched.Count > 0)
+                    Log.LogInfo($"[LethalCCTV] Harmony patch applied: {patchType.Name}");
+                else
+                    Log.LogInfo($"[LethalCCTV] Harmony patch not applied: {patchType.Name} patched no method.");
             }
             catch (System.Exception ex)
             {
@@ -319,6 +331,18 @@ namespace Y4NGZCompany.Bootstrap
         /// <summary>Also the spawner's PassSuperseded handler. A camera pass that starts or
         /// is cancelled ends the previous pass's follow-ups, which would otherwise bind the next
         /// pass's holders (the shared camera list) before that pass is ready.</summary>
+        private void SupersedeCameraPass()
+        {
+            StopCamerasReadyFollowUps();
+            SupportCameraSync.BeforeRebuild();
+        }
+
+        internal static void ResetCameraPass()
+        {
+            Instance?.StopCamerasReadyFollowUps();
+            SupportCameraSync.Reset();
+        }
+
         private void StopCamerasReadyFollowUps()
         {
             if (_camerasReadyCoroutine == null) return;
@@ -377,6 +401,7 @@ namespace Y4NGZCompany.Bootstrap
             // returns, so a support injector parked on it resumes no earlier than the
             // following frame - strictly after Cameras.Clear().
             CctvSecurityCameraRegistry.RegisterCameras(cameras);
+            SupportCameraSync.BaseReady(cameras);
             SecurityRegistryReadyForRound = true;
             long t7 = System.Diagnostics.Stopwatch.GetTimestamp();
 
@@ -558,7 +583,10 @@ namespace Y4NGZCompany.Bootstrap
             {
                 ReportSlowPass(TicksToMilliseconds(System.Diagnostics.Stopwatch.GetTimestamp() - passStart));
                 if (Config != null && Config.CameraTraceEnabled != null && Config.CameraTraceEnabled.Value)
+                {
                     CctvCameraTrace.Tick();
+                    CctvFeedSwitchTrace.Tick();
+                }
             }
         }
 
@@ -674,6 +702,7 @@ namespace Y4NGZCompany.Bootstrap
         private System.Action _stepSweepMotorTickAll;
         private System.Action _stepRenderSchedulerPump;
         private System.Action _stepShipCameraFeedsTick;
+        private System.Action _stepMovingCameraFeedsTick;
         private bool _focusedThisFrame;
 
         // The unpurchased teardown is latched: it runs once per unpurchased transition
@@ -694,6 +723,7 @@ namespace Y4NGZCompany.Bootstrap
             _stepSweepMotorTickAll = TickCameraSweepMotors;
             _stepRenderSchedulerPump = CctvRenderScheduler.Pump;
             _stepShipCameraFeedsTick = ShipCameraFeeds.Tick;
+            _stepMovingCameraFeedsTick = MovingCameraFeeds.Tick;
         }
 
         // Re-subscribe every frame (reference-compare no-op when unchanged):
@@ -756,6 +786,7 @@ namespace Y4NGZCompany.Bootstrap
             CctvRenderScheduler.CancelAll();
             CCTVVanillaMonitorDisplay.Shutdown();
             CCTVFocusControlsOverlay.Shutdown();
+            CctvFeedSound.Shutdown();
         }
 
         private void LateUpdateCore()
@@ -809,6 +840,7 @@ namespace Y4NGZCompany.Bootstrap
             // Both run regardless of purchase state: the buttons module owns the
             // power-toggle removal and the pre-purchase hover tips, and the feed
             // sync resolves claim timeouts.
+            RunLateUpdateStep("SupportCameraSync.Tick", SupportCameraSync.Tick);
             RunLateUpdateStep("CCTVMonitorFeedSync.Tick", CCTVMonitorFeedSync.Tick);
             RunLateUpdateStep("CCTVVanillaMonitorButtons.Tick", CCTVVanillaMonitorButtons.Tick);
             RunLateUpdateStep("CCTVAccessButton.Tick", CCTVAccessButton.Tick);
@@ -841,11 +873,14 @@ namespace Y4NGZCompany.Bootstrap
             if (RadarOverlay.PrewarmPending)
                 RunLateUpdateStep("RadarOverlay.StepPrewarm", RadarOverlay.StepPrewarm);
             RunLateUpdateStep("CCTVVanillaMonitorDisplay.Tick", CCTVVanillaMonitorDisplay.Tick);
+            RunLateUpdateStep("CctvFeedSound.Tick", CctvFeedSound.Tick);
             RunLateUpdateStep("ClearFeedsWhenShipPhaseBegins", _stepClearFeedsWhenShipPhaseBegins);
             // Re-attach ship hull feeds the round dropped. After the ship-phase clear, so the
             // frame that enters orbit sees the Unassign and does not re-queue them.
             if (ShipCameraFeeds.HasFeeds)
                 RunLateUpdateStep("ShipCameraFeeds.Tick", _stepShipCameraFeedsTick);
+            if (MovingCameraFeeds.HasFeeds)
+                RunLateUpdateStep("MovingCameraFeeds.Tick", _stepMovingCameraFeedsTick);
             RunLateUpdateStep("MonitorFocus.IsFocused", _stepReadFocusState);
             bool focused = _focusedThisFrame;
 
@@ -1103,7 +1138,7 @@ namespace Y4NGZCompany.Bootstrap
             if (CameraSpawner != null)
             {
                 CameraSpawner.CamerasReady -= OnCamerasReady;
-                CameraSpawner.PassSuperseded -= StopCamerasReadyFollowUps;
+                CameraSpawner.PassSuperseded -= SupersedeCameraPass;
                 // Nothing drives a staged prop pass once this host is gone.
                 CameraSpawner.CancelStagedPropPass("shutdown");
                 CameraSpawner.Unsubscribe();
@@ -1116,9 +1151,11 @@ namespace Y4NGZCompany.Bootstrap
             _harmony?.UnpatchSelf();
             RadarOverlay.Shutdown();
             CCTVWalkieTalkieBridge.Shutdown();
+            CctvFeedSound.Shutdown();
             CCTVMarkerManager.Shutdown();
             Y4NGZPlayerAnimationBridge.Shutdown();
             CCTVVanillaMonitorButtons.Shutdown();
+            SupportCameraSync.Shutdown();
             CCTVMonitorFeedSync.Shutdown();
             CctvDeviceCommands.Shutdown();
             CCTVOperatorStation.Shutdown();
@@ -1129,6 +1166,7 @@ namespace Y4NGZCompany.Bootstrap
             // The mainframe session's HUD hold is not MonitorFocus's; let it go with the plugin.
             MainframeInteractionSession.Shutdown();
             CctvCameraTrace.Shutdown();
+            CctvFeedSwitchTrace.Shutdown();
             // Belt-and-braces: MonitorFocus.Shutdown already routes through
             // ForceExit -> RestoreLocalPlayerObstructors, which restores the
             // phone. This also clears the compat's once-per-reason log gate so a

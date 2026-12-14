@@ -239,6 +239,7 @@ namespace Y4NGZCompany.Facility.Cameras
             var eligibleScores = new List<float>();
             var eligibleConflicts = new List<bool>();
             bool crossInstanceDedup = _config.CrossInstanceDedup.Value;
+            var approaches = new List<(Vector3 point, bool covered)>();
             float aimDiversityWeight = _config.AimDiversityWeight.Value;
             int dedupAlternate = 0;
             int dedupKeptBest = 0;
@@ -483,6 +484,25 @@ namespace Y4NGZCompany.Facility.Cameras
                 string chosenTier = candidateTier;
                 if (candidates != null)
                 {
+                    approaches.Clear();
+                    if (aimDiversityWeight > 0f && candidates.Count > 1 && !promotedPick)
+                    {
+                        var points = CameraPlacementSafety.Approaches(tile);
+                        if (points != null)
+                        foreach (Vector3 point in points)
+                        {
+                            bool covered = false;
+                            foreach (AcceptedPose prior in acceptedPoses)
+                            {
+                                if ((prior.Pos - point).sqrMagnitude > CameraAimDiversityLogic.DiversityRadiusM * CameraAimDiversityLogic.DiversityRadiusM) continue;
+                                if (!CameraPlacementSafety.SeesApproach(prior.Pos,
+                                        Quaternion.Inverse(Quaternion.LookRotation(prior.Fwd)), point)) continue;
+                                covered = true;
+                                break;
+                            }
+                            approaches.Add((point, covered));
+                        }
+                    }
                     eligibleIndices.Clear();
                     eligibleScores.Clear();
                     eligibleConflicts.Clear();
@@ -511,10 +531,17 @@ namespace Y4NGZCompany.Facility.Cameras
                             {
                                 SurfaceMount.Candidate candidate = candidates[ci];
                                 PlacementMountClass mount = MountClassOf(candidate);
+                                int newApproaches = 0, overlaps = 0;
+                                Quaternion inverse = Quaternion.Inverse(candidate.WorldRot);
+                                foreach (var approach in approaches)
+                                {
+                                    if (!CameraPlacementSafety.SeesApproach(candidate.WorldPos, inverse, approach.point)) continue;
+                                    if (approach.covered) overlaps++;
+                                    else newApproaches++;
+                                }
                                 adjustedScore += CameraAimDiversityLogic.DiversityDelta(
                                     ToAim(candidate.WorldPos), ToAim(candidate.Forward), mount,
-                                    candidate.HasAimDoorway, ToAim(candidate.AimDoorwayWorldPos),
-                                    placedAims, aimDiversityWeight);
+                                    newApproaches, placedAims, aimDiversityWeight, overlaps);
                                 if (dedupActive)
                                 {
                                     conflicts = CameraAimDiversityLogic.ConflictsWithSameNameInstance(

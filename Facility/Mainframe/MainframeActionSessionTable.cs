@@ -76,7 +76,7 @@ namespace Y4NGZCompany.Facility.Mainframe
         public const float IdleTimeoutSeconds = 120f;
         public const string NoTerminalDetail = "NO TERMINAL";
         public const string InUseDetail = "IN USE";
-        public const string NoLockedStashesDetail = "NO LOCKED STASHES";
+        public const string NoLockedStashesDetail = "NO LOCKED LOCKERS";
         public const string UnknownActionDetail = "UNKNOWN ACTION";
 
         private const int MaxWordLength = 32;

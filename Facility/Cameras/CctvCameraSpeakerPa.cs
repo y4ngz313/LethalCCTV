@@ -44,6 +44,9 @@ namespace Y4NGZCompany.Facility.Cameras
         private static volatile CctvPaSession _session;
         private static int _tapFrames;
         private static volatile float _tapPeak;
+        // The listener's Intercom Volume, refreshed on the main thread at a PA start and once a
+        // second while it plays; every speaker reads it once per block on the audio thread.
+        private static volatile float _speakerGain = CctvCameraSpeakerPolicy.DefaultVolume;
 
         // 0 not checked yet, 1 installed, 2 unavailable. Patches apply at plugin load, before any PA.
         private static int _tapState;
@@ -61,6 +64,9 @@ namespace Y4NGZCompany.Facility.Cameras
         /// <summary>The local player is the live PA operator.</summary>
         internal static bool IsLocalTransmitting => _localTransmitting;
 
+        /// <summary>The live PA operator's player index, or -1 when no PA is live.</summary>
+        internal static int OperatorId => _operatorId;
+
         /// <summary>Registered facility speakers on this client, mainframe included.</summary>
         internal static int SpeakerCount
         {
@@ -72,6 +78,8 @@ namespace Y4NGZCompany.Facility.Cameras
         }
 
         internal static CctvPaSession Session => _session;
+
+        internal static float SpeakerGain => _speakerGain;
 
         /// <summary>The live remote operator's voice mixer group, or null (speakers use SFX).</summary>
         internal static AudioMixerGroup SpeakerVoiceGroup => _speakerVoiceGroup;
@@ -116,23 +124,27 @@ namespace Y4NGZCompany.Facility.Cameras
             _operatorSeen = false;
             _localTransmitting = isLocal;
             _nextLiveLog = Time.unscaledTime + LiveLogIntervalSeconds;
+            // The live line counts this start only, not a previous operator's tail.
+            Interlocked.Exchange(ref _tapFrames, 0);
+            _tapPeak = 0f;
+            CctvCameraSpeaker.TakeRendering();
 
             if (!CctvCameraSpeakerPolicy.ShouldPlay(live: true, operatorIsLocal: isLocal, tapInstalled: TapInstalled))
             {
                 if (!isLocal)
                     WarnTapUnavailable();
-                LogTransition("start");
+                LogTransition("start", isLocal ? "local" : "none");
                 return true;
             }
 
-            Interlocked.Exchange(ref _tapFrames, 0);
-            _tapPeak = 0f;
+            RefreshSpeakerGain();
             _speakerVoiceGroup = ResolveVoiceGroup(player);
             EnsureMainframeSpeaker();
-            PublishSession(PrepareTapTarget(player), AudioSettings.outputSampleRate);
+            object tapTarget = PrepareTapTarget(player);
+            PublishSession(tapTarget, AudioSettings.outputSampleRate);
             _remoteArmed = true;
             CctvCameraSpeaker.SetAllLive(true, _speakerVoiceGroup);
-            LogTransition("start");
+            LogTransition("start", DescribeTapTarget(tapTarget));
             return true;
         }
 
@@ -206,6 +218,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             _nextLiveLog = now + LiveLogIntervalSeconds;
             RefreshSampleRate();
+            RefreshSpeakerGain();
             int frames = Interlocked.Exchange(ref _tapFrames, 0);
             float peak = _tapPeak;
             _tapPeak = 0f;
@@ -225,7 +238,7 @@ namespace Y4NGZCompany.Facility.Cameras
             _remoteArmed = false;
             _speakerVoiceGroup = null;
             CctvCameraSpeaker.SetAllLive(false, null);
-            LogTransition("stop");
+            LogTransition("stop", null);
             _localTransmitting = false;
             _operatorId = -1;
             _operator = null;
@@ -239,7 +252,7 @@ namespace Y4NGZCompany.Facility.Cameras
             }
             catch (Exception ex)
             {
-                SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] PA voice restore skipped: {ex.Message}");
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] PA voice restore skipped: {ex.Message}");
             }
         }
 
@@ -260,6 +273,11 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             AudioSettings.GetDSPBufferSize(out int blockFrames, out int _);
             _session = new CctvPaSession(sampleRate > 0 ? sampleRate : FallbackSampleRate, tapTarget, blockFrames);
+        }
+
+        private static void RefreshSpeakerGain()
+        {
+            _speakerGain = CctvModuleConfig.IntercomVolume?.Value ?? CctvCameraSpeakerPolicy.DefaultVolume;
         }
 
         // A device change mid-hold moves the output rate under the filter's coefficients.
@@ -382,11 +400,19 @@ namespace Y4NGZCompany.Facility.Cameras
                 _mainframeSpeaker = CctvCameraSpeaker.AttachTo(mainframe.transform);
         }
 
-        private static void LogTransition(string phase)
+        private static void LogTransition(string phase, string tapTarget)
         {
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV] PA {phase} operator={_operatorId} local={_localTransmitting} " +
-                $"speakers={CctvCameraSpeaker.Count} tap={(TapInstalled ? "installed" : "unavailable")}");
+                $"speakers={CctvCameraSpeaker.Count} tap={(TapInstalled ? "installed" : "unavailable")}" +
+                (tapTarget != null ? $" tapTarget={tapTarget}" : string.Empty));
+        }
+
+        // A null target means the operator has no voice source yet: the speakers play silence
+        // until vanilla's voice refresh hands one over (OnVoiceEffectsUpdated).
+        private static string DescribeTapTarget(object target)
+        {
+            return target is Component component && component != null ? component.gameObject.name : "null";
         }
 
         private static void WarnTapUnavailable()
@@ -422,7 +448,13 @@ namespace Y4NGZCompany.Facility.Cameras
 
         internal static Type PlaybackType => _target != null ? _target.DeclaringType : null;
 
-        internal static bool IsInstalled()
+        internal static bool IsInstalled() => HasPostfix(typeof(CctvIntercomPaTapPatch));
+
+        /// <summary>Dissonance's playback filter, resolved once by name; null when it is missing.</summary>
+        internal static MethodBase ResolveTarget() => _target ?? (_target = Resolve());
+
+        /// <summary>True when <paramref name="patchType"/> holds an applied postfix on the playback filter.</summary>
+        internal static bool HasPostfix(Type patchType)
         {
             if (_target == null)
                 return false;
@@ -431,7 +463,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 return false;
             foreach (Patch patch in info.Postfixes)
             {
-                if (patch.PatchMethod != null && patch.PatchMethod.DeclaringType == typeof(CctvIntercomPaTapPatch))
+                if (patch.PatchMethod != null && patch.PatchMethod.DeclaringType == patchType)
                     return true;
             }
             return false;
@@ -440,7 +472,7 @@ namespace Y4NGZCompany.Facility.Cameras
         [HarmonyPrepare]
         private static bool Prepare()
         {
-            _target = Resolve();
+            ResolveTarget();
             if (_target == null)
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] PA tap skipped: {PlaybackTypeName}.{FilterMethodName} not found.");
             return _target != null;
@@ -449,7 +481,7 @@ namespace Y4NGZCompany.Facility.Cameras
         [HarmonyTargetMethod]
         private static MethodBase TargetMethod()
         {
-            return _target ?? Resolve();
+            return ResolveTarget();
         }
 
         // Audio thread: one volatile read of the session, a reference compare, then only its objects.

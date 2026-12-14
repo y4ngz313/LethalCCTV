@@ -18,9 +18,9 @@ namespace Y4NGZCompany.Facility.Cameras
         private const string BlinkAudioDirectory = "Audio";
         private const string BlinkAudioFileName = "freesoundsxx-button-press-beep-269718.mp3";
         private const string ActivePulseAudioFileName = "analog_computer_beep_1.ogg";
-        // The tone of a lock with no drone alert: the beep the active pulse also plays, at
-        // CctvLensSightingModel.LockTonePitch.
-        private const string LockToneAudioFileName = "analog_computer_beep_1.ogg";
+        // Distinct confirmed-detection cue for non-siren locks without a drone dispatch (separate
+        // from the 12s idle pulse and scan tick).
+        private const string LockToneAudioFileName = "retro_computer_beep_mx_2.ogg";
         // Plays instead of the lock tone at a lock whose trip sent a drone.
         private const string DroneAlertAudioFileName = "cctv_drone_dispatch.wav";
         private const float DroneAlertVolume = 1f;
@@ -153,6 +153,8 @@ namespace Y4NGZCompany.Facility.Cameras
         private MaterialPropertyBlock _properties;
         private Light _tipLight;
         private AudioSource _audioSource;
+        private AudioSource _lockAlertSource;
+        private AudioSource _auxOneShotSource;
         private AudioSource _activeLoopSource;
         private AudioClip _activePulseClip;
         private AudioClip _activeLoopClip;
@@ -437,11 +439,12 @@ namespace Y4NGZCompany.Facility.Cameras
                     CctvLensSightingModel.ScanTickLayers);
         }
 
-        // The scan tripped and locked this camera: solid red until the grace ends, with one sound
-        // at the lock. A drone alert opens with its white burst; a plain lock plays the lock tone.
+        // The scan tripped and locked this camera: solid red until the lock ends, with one distinct
+        // sound + confirmation flash on every non-siren lock (3-flash white burst + drone dispatch cue
+        // when a drone was sent, or 2-flash white confirmation + lock tone when no drone was sent).
         private void TickLocked(in CctvLensSightingModel.Frame sighting)
         {
-            bool white = sighting.AlertFlashWhite;
+            bool white = sighting.AlertFlashWhite || sighting.LockConfirmFlash;
             SetLens(white ? AlertFlashColor : AlarmRedColor, 1f, StrobeGlowPeakIntensity, StrobeGlowRangeM,
                 white ? AlertLensLitColor : AlarmLensLitColor);
             if (sighting.PlayDroneAlert)
@@ -640,11 +643,11 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (_holder == null || _holder.IsSecurityBroken || _holder.SecurityRemotelyDisabled)
                 return;
-            if (_rotationClip == null || _audioSource == null)
+            if (_rotationClip == null)
                 return;
 
-            ConfigureOneShotSource(RotationSfxVolume, BlinkSfxMinDistance, RotationSfxMaxDistanceM, 1f);
-            _audioSource.PlayOneShot(_rotationClip, 1f);
+            EnsureAuxOneShotSource();
+            _auxOneShotSource.PlayOneShot(_rotationClip, RotationSfxVolume);
         }
 
         private bool ActiveLoopWanted()
@@ -700,39 +703,73 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private void PlayActivePulseSfx()
         {
-            if (_activePulseClip == null || _audioSource == null)
+            if (_activePulseClip == null)
                 return;
 
-            ConfigureOneShotSource(BlinkSfxVolume, BlinkSfxMinDistance, BlinkSfxMaxDistance, 1f);
-            _audioSource.PlayOneShot(_activePulseClip, 1f);
+            EnsureAuxOneShotSource();
+            _auxOneShotSource.PlayOneShot(_activePulseClip, BlinkSfxVolume);
         }
 
-        // #1741 Y1: the lock-on tone, as loud and far-reaching as a scan tick.
+        // Confirmed-detection lock cue on a dedicated fixed-spatialization AudioSource so neither
+        // the final scan tick nor idle/rotation beeps can clobber or be clobbered by its pitch/range.
         private void PlayLockTone()
         {
-            if (_lockToneClip == null || _audioSource == null)
+            AudioClip clip = _lockToneClip != null ? _lockToneClip : _activePulseClip;
+            if (clip == null)
                 return;
 
-            ConfigureOneShotSource(DetectTickVolume, DetectTickMinDistanceM, DetectTickMaxDistanceM,
-                CctvLensSightingModel.LockTonePitch);
-            _audioSource.PlayOneShot(_lockToneClip, 1f);
+            EnsureLockAlertSource();
+            _lockAlertSource.pitch = CctvLensSightingModel.LockTonePitch;
+            _lockAlertSource.PlayOneShot(clip, DetectTickVolume);
         }
 
         private void PlayDroneAlert()
         {
-            if (_droneAlertClip == null || _audioSource == null)
+            if (_droneAlertClip == null)
                 return;
 
-            ConfigureOneShotSource(DroneAlertVolume, DroneAlertMinDistanceM, DroneAlertMaxDistanceM, DroneAlertPitch);
-            _audioSource.PlayOneShot(_droneAlertClip, 1f);
+            EnsureLockAlertSource();
+            _lockAlertSource.pitch = DroneAlertPitch;
+            _lockAlertSource.PlayOneShot(_droneAlertClip, DroneAlertVolume);
         }
 
-        private void ConfigureOneShotSource(float volume, float minDistance, float maxDistance, float pitch)
+        private void EnsureLockAlertSource()
         {
-            _audioSource.volume = volume;
-            _audioSource.minDistance = minDistance;
-            _audioSource.maxDistance = maxDistance;
-            _audioSource.pitch = pitch;
+            if (_lockAlertSource != null)
+                return;
+
+            GameObject lockObject = new GameObject("SecurityLockAlertAudio");
+            lockObject.transform.SetParent(transform, worldPositionStays: false);
+            _lockAlertSource = lockObject.AddComponent<AudioSource>();
+            _lockAlertSource.playOnAwake = false;
+            _lockAlertSource.loop = false;
+            _lockAlertSource.spatialBlend = 1f;
+            _lockAlertSource.volume = 1f;
+            _lockAlertSource.minDistance = DroneAlertMinDistanceM;
+            _lockAlertSource.maxDistance = DroneAlertMaxDistanceM;
+            _lockAlertSource.rolloffMode = AudioRolloffMode.Linear;
+            _lockAlertSource.dopplerLevel = 0f;
+            _lockAlertSource.priority = 152;
+        }
+
+        private void EnsureAuxOneShotSource()
+        {
+            if (_auxOneShotSource != null)
+                return;
+
+            GameObject auxObject = new GameObject("SecurityAuxOneShotAudio");
+            auxObject.transform.SetParent(transform, worldPositionStays: false);
+            _auxOneShotSource = auxObject.AddComponent<AudioSource>();
+            _auxOneShotSource.playOnAwake = false;
+            _auxOneShotSource.loop = false;
+            _auxOneShotSource.spatialBlend = 1f;
+            _auxOneShotSource.volume = 1f;
+            _auxOneShotSource.minDistance = BlinkSfxMinDistance;
+            _auxOneShotSource.maxDistance = RotationSfxMaxDistanceM;
+            _auxOneShotSource.rolloffMode = AudioRolloffMode.Linear;
+            _auxOneShotSource.dopplerLevel = 0f;
+            _auxOneShotSource.pitch = 1f;
+            _auxOneShotSource.priority = 162;
         }
         private void EnsureTipLight()
         {
@@ -773,17 +810,12 @@ namespace Y4NGZCompany.Facility.Cameras
             _audioSource.playOnAwake = false;
             _audioSource.loop = false;
             _audioSource.spatialBlend = 1f;
-            _audioSource.volume = BlinkSfxVolume;
-            _audioSource.minDistance = 0.75f;
-            _audioSource.maxDistance = BlinkSfxMaxDistance;
+            _audioSource.volume = DetectTickVolume;
+            _audioSource.minDistance = DetectTickMinDistanceM;
+            _audioSource.maxDistance = DetectTickMaxDistanceM;
             _audioSource.rolloffMode = AudioRolloffMode.Linear;
             _audioSource.dopplerLevel = 0f;
-            _audioSource.priority = 160;
-        }
-
-        private void PlayBlinkSfx(float pitch, float volumeScale)
-        {
-            PlayBlinkSfx(pitch, volumeScale, BlinkSfxVolume, BlinkSfxMaxDistance, BlinkSfxMinDistance, 1);
+            _audioSource.priority = 156;
         }
 
         private void PlayBlinkSfx(float pitch, float volumeScale, float sourceVolume, float maxDistanceM, float minDistanceM, int layers)
@@ -792,12 +824,11 @@ namespace Y4NGZCompany.Facility.Cameras
             if (_audioSource == null || _blinkClip == null)
                 return;
 
-            _audioSource.volume = sourceVolume;
-            _audioSource.maxDistance = maxDistanceM;
-            _audioSource.minDistance = minDistanceM;
+            // Dedicated scan-tick source: keep spatialization fixed so voices already ringing never shift range.
             _audioSource.pitch = pitch * UnityEngine.Random.Range(0.97f, 1.03f);
+            float scaledVolume = Mathf.Clamp01(sourceVolume * volumeScale);
             for (int i = 0; i < Mathf.Max(1, layers); i++)
-                _audioSource.PlayOneShot(_blinkClip, volumeScale);
+                _audioSource.PlayOneShot(_blinkClip, scaledVolume);
         }
 
         private void EnsureBlinkClipLoading()

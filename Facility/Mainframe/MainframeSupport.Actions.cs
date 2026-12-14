@@ -80,10 +80,27 @@ namespace Y4NGZCompany.Facility.Mainframe
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private readonly NetworkVariable<bool> _entranceBeaconOn = new NetworkVariable<bool>(false,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+        private readonly NetworkVariable<int> _operatorPlayerId = new NetworkVariable<int>(-1,
+            NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
 
         private MainframeActionSessionTable _sessions;
         private uint _localSessionToken;
         private float _ownerRangeCheckAt;
+        private float _operatorRangeCheckAt;
+
+        public int OperatorPlayerId => _operatorPlayerId.Value;
+        public bool HasActiveOperator => IsValidOperatorOccupant(_operatorPlayerId.Value, out _);
+
+        public bool IsOccupiedByOther(PlayerControllerB player)
+        {
+            if (!IsValidOperatorOccupant(_operatorPlayerId.Value, out _))
+                return false;
+
+            return player == null || _operatorPlayerId.Value != (int)player.playerClientId;
+        }
+
+        public event Action<bool, int> OperatorClaimResolved;
+        public event Action<int> OperatorChanged;
 
         private readonly List<ulong> _stashCodeIds = new List<ulong>(8);
         private readonly List<string> _stashCodeValues = new List<string>(8);
@@ -165,6 +182,24 @@ namespace Y4NGZCompany.Facility.Mainframe
                 CancelActionServerRpc((int)kind, token);
         }
 
+        public void RequestOperatorClaim()
+        {
+            if (IsSpawned)
+                RequestOperatorClaimServerRpc();
+        }
+
+        public void ReleaseOperatorClaim()
+        {
+            if (IsSpawned)
+                ReleaseOperatorClaimServerRpc();
+        }
+
+        internal void ResetRoundOperatorServer()
+        {
+            if (IsServer && _operatorPlayerId.Value != -1)
+                _operatorPlayerId.Value = -1;
+        }
+
         public event Action<MainframeAction, uint, int, MainframeActionDifficulty> ActionBegan;
         public event Action<MainframeAction, uint, int, int, string> ActionAttempt;
         public event Action<MainframeAction, uint, int, MainframeBracketEffect, int> BracketUsed;
@@ -182,6 +217,7 @@ namespace Y4NGZCompany.Facility.Mainframe
         partial void OnActionsNetworkSpawn()
         {
             _lockoutEndTime.OnValueChanged += OnLockoutEndTimeChanged;
+            _operatorPlayerId.OnValueChanged += OnOperatorPlayerIdChanged;
             if (!IsServer)
                 return;
 
@@ -193,11 +229,20 @@ namespace Y4NGZCompany.Facility.Mainframe
         partial void OnActionsNetworkDespawn()
         {
             _lockoutEndTime.OnValueChanged -= OnLockoutEndTimeChanged;
+            _operatorPlayerId.OnValueChanged -= OnOperatorPlayerIdChanged;
             if (NetworkManager != null)
                 NetworkManager.OnClientDisconnectCallback -= OnActionClientDisconnected;
+            if (IsServer)
+                _operatorPlayerId.Value = -1;
             _sessions?.Close();
             _localSessionToken = 0u;
             MainframeActionEffects.ReleaseMainframe(this);
+        }
+
+        private void OnOperatorPlayerIdChanged(int previousValue, int newValue)
+        {
+            try { OperatorChanged?.Invoke(newValue); }
+            catch (Exception ex) { LogListenerFailure(nameof(OperatorChanged), ex); }
         }
 
         private void Update()
@@ -205,11 +250,85 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (!IsSpawned || !IsPhysicalMainframe)
                 return;
 
-            if (IsServer && _sessions != null && _sessions.HasLiveSession)
-                TickLiveSessionServer();
+            if (IsServer)
+            {
+                TickOperatorOccupantServer();
+                if (_sessions != null && _sessions.HasLiveSession)
+                    TickLiveSessionServer();
+            }
 
             if (Active == this)
                 MainframeActionEffects.TickPresentation(this, _entranceBeaconOn.Value);
+        }
+
+        private void TickOperatorOccupantServer()
+        {
+            if (_operatorPlayerId.Value < 0)
+                return;
+
+            float now = Time.unscaledTime;
+            if (now < _operatorRangeCheckAt)
+                return;
+
+            _operatorRangeCheckAt = now + OwnerRangeCheckSeconds;
+            if (IsLockedOut || !IsValidOperatorOccupant(_operatorPlayerId.Value, out _))
+                _operatorPlayerId.Value = -1;
+        }
+
+        [ServerRpc(RequireOwnership = false)]
+        public void RequestOperatorClaimServerRpc(ServerRpcParams rpcParams = default)
+        {
+            if (!IsServer || !IsPhysicalMainframe)
+                return;
+
+            ulong sender = rpcParams.Receive.SenderClientId;
+            PlayerControllerB candidate = FindPlayerBySender(sender);
+            if (candidate == null || candidate.isPlayerDead || !candidate.isPlayerControlled ||
+                IsLockedOut || Vector3.Distance(candidate.transform.position, transform.position) > LegacyHackRange)
+            {
+                OperatorClaimResultClientRpc(false, _operatorPlayerId.Value, TargetClient(sender));
+                return;
+            }
+
+            int candidateId = (int)candidate.playerClientId;
+            int currentId = _operatorPlayerId.Value;
+            if (currentId >= 0 && currentId != candidateId)
+            {
+                if (IsValidOperatorOccupant(currentId, out _))
+                {
+                    OperatorClaimResultClientRpc(false, currentId, TargetClient(sender));
+                    return;
+                }
+            }
+
+            _operatorPlayerId.Value = candidateId;
+            _operatorRangeCheckAt = Time.unscaledTime + OwnerRangeCheckSeconds;
+            OperatorClaimResultClientRpc(true, candidateId, TargetClient(sender));
+        }
+
+        [ServerRpc(RequireOwnership = false)]
+        public void ReleaseOperatorClaimServerRpc(ServerRpcParams rpcParams = default)
+        {
+            if (!IsServer)
+                return;
+
+            ulong sender = rpcParams.Receive.SenderClientId;
+            PlayerControllerB senderPlayer = FindPlayerBySender(sender);
+            if (senderPlayer != null && _operatorPlayerId.Value == (int)senderPlayer.playerClientId)
+            {
+                _operatorPlayerId.Value = -1;
+            }
+            else if (_operatorPlayerId.Value >= 0 && !IsValidOperatorOccupant(_operatorPlayerId.Value, out _))
+            {
+                _operatorPlayerId.Value = -1;
+            }
+        }
+
+        [ClientRpc]
+        private void OperatorClaimResultClientRpc(bool granted, int operatorPlayerId, ClientRpcParams clientRpcParams = default)
+        {
+            try { OperatorClaimResolved?.Invoke(granted, operatorPlayerId); }
+            catch (Exception ex) { LogListenerFailure(nameof(OperatorClaimResolved), ex); }
         }
 
         // Host: a live session also ends without input from its owner. 120 s idle closes it TIMED OUT;
@@ -257,6 +376,16 @@ namespace Y4NGZCompany.Facility.Mainframe
                 CctvModuleConfig.Log?.LogInfo(
                     $"{ActionLogPrefix} MAINFRAME_ACTION_REFUSED kind={DescribeKind(kind)} sender={sender} reason='{OutOfRangeText}' distance={distance:0.0}.");
                 ActionCompletedClientRpc(kind, 0u, false, OutOfRangeText, TargetClient(sender));
+                return;
+            }
+
+            if (_operatorPlayerId.Value >= 0 &&
+                IsValidOperatorOccupant(_operatorPlayerId.Value, out PlayerControllerB occupant) &&
+                occupant.actualClientId != sender)
+            {
+                CctvModuleConfig.Log?.LogInfo(
+                    $"{ActionLogPrefix} MAINFRAME_ACTION_REFUSED kind={DescribeKind(kind)} sender={sender} reason='{MainframeActionSessionTable.InUseDetail}' occupant={_operatorPlayerId.Value}.");
+                ActionCompletedClientRpc(kind, 0u, false, MainframeActionSessionTable.InUseDetail, TargetClient(sender));
                 return;
             }
 
@@ -406,6 +535,12 @@ namespace Y4NGZCompany.Facility.Mainframe
             catch (Exception ex) { LogListenerFailure(nameof(ActionCompleted), ex); }
         }
 
+        [ClientRpc]
+        private void PulseUnlockedLockersClientRpc(ulong[] unlockedNetworkObjectIds, ClientRpcParams clientRpcParams = default)
+        {
+            MainframeActionEffects.PulseUnlockedLockerOutlines(this, unlockedNetworkObjectIds);
+        }
+
         partial void HandleLegacyHackResultServer(ServerRpcParams rpcParams)
         {
             ulong sender = rpcParams.Receive.SenderClientId;
@@ -442,8 +577,11 @@ namespace Y4NGZCompany.Facility.Mainframe
                     result = AccessGrantedText;
                     break;
                 case MainframeAction.OpenStashes:
-                    int opened = CompanyStashController.UnlockAllFromMainframeServer();
-                    result = $"STASHES OPENED {opened}";
+                    var unlockedLockerIds = new List<ulong>(8);
+                    int opened = CompanyStashController.UnlockAllFromMainframeServer(unlockedLockerIds);
+                    result = $"LOCKERS OPENED {opened}";
+                    if (opened > 0)
+                        PulseUnlockedLockersClientRpc(unlockedLockerIds.ToArray());
                     break;
                 case MainframeAction.SecurityOff:
                     SecurityTripDirector.ApplySecurityOffServer();
@@ -507,9 +645,21 @@ namespace Y4NGZCompany.Facility.Mainframe
             ActionCompletedClientRpc((int)kind, token, false, resultText);
         }
 
-        private void OnActionClientDisconnected(ulong clientId)
+        public void OnActionClientDisconnected(ulong clientId)
         {
-            if (IsServer && _sessions != null && _sessions.HasLiveSession && _sessions.OwnerClientId == clientId)
+            if (!IsServer)
+                return;
+
+            if (_operatorPlayerId.Value >= 0)
+            {
+                if (!IsValidOperatorOccupant(_operatorPlayerId.Value, out PlayerControllerB occupant) ||
+                    occupant.actualClientId == clientId)
+                {
+                    _operatorPlayerId.Value = -1;
+                }
+            }
+
+            if (_sessions != null && _sessions.HasLiveSession && _sessions.OwnerClientId == clientId)
                 CloseLiveSessionServer(TimedOutText, "owner-disconnected");
         }
 
@@ -679,6 +829,41 @@ namespace Y4NGZCompany.Facility.Mainframe
 
             distance = Vector3.Distance(player.transform.position, transform.position);
             return distance <= LegacyHackRange;
+        }
+
+        private bool IsValidOperatorOccupant(int operatorId, out PlayerControllerB occupant)
+        {
+            occupant = FindPlayerById(operatorId);
+            if (occupant == null || occupant.isPlayerDead || !occupant.isPlayerControlled)
+                return false;
+
+            return Vector3.Distance(occupant.transform.position, transform.position) <= LegacyHackRange + 0.5f;
+        }
+
+        private static PlayerControllerB FindPlayerById(int playerId)
+        {
+            if (playerId < 0)
+                return null;
+
+            PlayerControllerB[] players = StartOfRound.Instance != null ? StartOfRound.Instance.allPlayerScripts : null;
+            if (players == null)
+                return null;
+
+            if (playerId < players.Length)
+            {
+                PlayerControllerB direct = players[playerId];
+                if (direct != null && (int)direct.playerClientId == playerId)
+                    return direct;
+            }
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB candidate = players[i];
+                if (candidate != null && (int)candidate.playerClientId == playerId)
+                    return candidate;
+            }
+
+            return null;
         }
 
         private static PlayerControllerB FindPlayerBySender(ulong senderClientId)

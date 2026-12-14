@@ -168,12 +168,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return _apiLeverPalmLocalOffset;
 
             _apiLeverPalmOffsetResolved = true;
-            _apiLeverPalmLocalOffset = ApiLeverFallbackLocalPalmOffset;
-            _apiLeverPalmOffsetSource = "fallback";
+            _apiLeverPalmLocalOffset = MeasureLeftPalm(_manualLeftArmIk?.Tip, out _apiLeverPalmOffsetSource);
+            return _apiLeverPalmLocalOffset;
+        }
 
-            Transform hand = _manualLeftArmIk != null ? _manualLeftArmIk.Tip : null;
-            if (hand == null)
-                return _apiLeverPalmLocalOffset;
+        internal static Vector3 MeasureLeftPalm(Transform hand, out string source)
+        {
+            source = "fallback";
+            if (hand == null) return ApiLeverFallbackLocalPalmOffset;
 
             Vector3 knuckleCenter = Vector3.zero;
             int knuckleCount = 0;
@@ -189,7 +191,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             if (knuckleCount < 2)
-                return _apiLeverPalmLocalOffset;
+                return ApiLeverFallbackLocalPalmOffset;
 
             knuckleCenter /= knuckleCount;
             Vector3 palmCenter = Vector3.Lerp(
@@ -200,11 +202,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Quaternion.Inverse(hand.rotation) * (palmCenter - hand.position);
             float span = candidate.magnitude;
             if (span < 0.035f || span > 0.14f)
-                return _apiLeverPalmLocalOffset;
+                return ApiLeverFallbackLocalPalmOffset;
 
-            _apiLeverPalmLocalOffset = candidate;
-            _apiLeverPalmOffsetSource = $"finger-roots:{knuckleCount}";
-            return _apiLeverPalmLocalOffset;
+            source = $"finger-roots:{knuckleCount}";
+            return candidate;
         }
 
         private void ArmApiLeverContactPostSolveSample(

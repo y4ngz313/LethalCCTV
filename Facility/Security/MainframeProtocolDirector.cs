@@ -68,7 +68,7 @@ namespace Y4NGZCompany.Facility.Security
         private static void UpdateAlarmLockdown()
         {
             bool alarmGatesEnabled = SurveillanceBootstrap.Config?.AlarmLockdownGates?.Value ?? true;
-            bool alarmActive = alarmGatesEnabled && CctvSecurityDirector.IsTimedAlarmActive;
+            bool alarmActive = alarmGatesEnabled && CctvSecurityDirector.IsDisruptiveAlarmActive;
             if (alarmActive)
             {
                 bool firstEdge = !_alarmLockdownEngaged;

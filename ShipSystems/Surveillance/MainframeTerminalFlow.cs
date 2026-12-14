@@ -14,6 +14,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         Lockout,
         Codes,
         Intercom,
+        Cameras,
         Help
     }
 
@@ -178,6 +179,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal const string LoginLinkId = "login";
         internal const string BackLinkId = "back";
         internal const string TalkLinkId = "talk";
+        internal const string CameraPrevLinkId = "cam_prev";
+        internal const string CameraNextLinkId = "cam_next";
 
         private readonly IMainframeTerminalPort _port;
         private float _bootUntil;
@@ -214,6 +217,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal string LockoutText { get; private set; }
         internal bool Hacked => _hacked;
         internal bool LockedOut => _lockedOut;
+        internal int CameraIndex { get; private set; }
+        internal int CameraCount { get; private set; }
+        internal int CameraRevision { get; private set; }
+
+        internal void SetCameraCount(int count, int retainedIndex = -1)
+        {
+            CameraCount = count < 0 ? 0 : count;
+            CameraIndex = MainframeCameraFeedModel.ClampIndex(retainedIndex >= 0 ? retainedIndex : CameraIndex, CameraCount);
+        }
+
+        internal bool CycleCamera(int delta)
+        {
+            if (!SessionActive || Page != MainframeTerminalPage.Cameras || delta == 0)
+                return false;
+
+            CameraIndex = MainframeCameraFeedModel.CycleIndex(CameraIndex, CameraCount, delta);
+            CameraRevision++;
+            Notice = null;
+            return CameraCount > 0;
+        }
 
         internal void BeginSession(float now, bool hacked, bool lockedOut)
         {
@@ -222,6 +245,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SessionActive = true;
             PendingBegin = false;
             MenuRow = 1;
+            CameraIndex = 0;
+            CameraRevision = 0;
 
             // Another player's game is on the screen: show it, read-only, rather than a boot
             // banner that would hide what the terminal is doing.
@@ -304,7 +329,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (Page == MainframeTerminalPage.Locked
                     || Page == MainframeTerminalPage.Menu
                     || Page == MainframeTerminalPage.Codes
-                    || Page == MainframeTerminalPage.Intercom)
+                    || Page == MainframeTerminalPage.Intercom
+                    || Page == MainframeTerminalPage.Cameras)
                     ShowHome();
             }
         }
@@ -317,6 +343,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             bool rowsEnabled = _hacked && (Page == MainframeTerminalPage.Menu
                                            || Page == MainframeTerminalPage.Codes
                                            || Page == MainframeTerminalPage.Intercom
+                                           || Page == MainframeTerminalPage.Cameras
                                            || Page == MainframeTerminalPage.Result
                                            || (Page == MainframeTerminalPage.Help && HelpReturnPage == MainframeTerminalPage.Menu));
             IReadOnlyList<string> words = Page == MainframeTerminalPage.Game && Game != null ? Game.Board.Words : null;
@@ -337,6 +364,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             else if (Page == MainframeTerminalPage.Game && Game != null && Game.Owned)
             {
                 Game.MoveSelection(delta);
+            }
+            else if (Page == MainframeTerminalPage.Cameras)
+            {
+                CycleCamera(delta);
             }
         }
 
@@ -365,6 +396,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 Handle(new MainframeTerminalCommand(MainframeTerminalCommandKind.Back), now);
                 return;
+            }
+
+            if (Page == MainframeTerminalPage.Cameras)
+            {
+                if (linkId == CameraPrevLinkId)
+                {
+                    CycleCamera(-1);
+                    return;
+                }
+                if (linkId == CameraNextLinkId)
+                {
+                    CycleCamera(1);
+                    return;
+                }
             }
 
             if (linkId == LoginLinkId || SelectLink(linkId))
@@ -704,6 +749,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return;
                 case MainframeTerminalMenu.IntercomRow:
                     SetPage(MainframeTerminalPage.Intercom);
+                    return;
+                case MainframeTerminalMenu.CamerasRow:
+                    CameraRevision++;
+                    SetPage(MainframeTerminalPage.Cameras);
                     return;
             }
         }

@@ -1,5 +1,6 @@
 using System;
 using GameNetcodeStuff;
+using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
@@ -21,6 +22,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const string HackAction = "Hack mainframe";
         private const string UseAction = "Use mainframe";
         private const string LockoutPrompt = "MAINFRAME LOCKOUT";
+        private const string InUsePrompt = "MAINFRAME IN USE";
+        private const float ClaimTimeoutSeconds = 1.0f;
 
         private MainframeSupport _mainframe;
         private MainframeScreenController _screen;
@@ -45,6 +48,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private PlayerControllerB _lastPlayer;
         private MainframeInteractionSession _session;
         private bool _missingAnchorLogged;
+        private MainframeClientClaimTracker _claimTracker;
+        private PlayerControllerB _claimPlayer;
+        private MainframeSupport _subscribedMainframe;
 
         private void OnEnable()
         {
@@ -54,6 +60,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private void Update()
         {
+            if (_claimTracker.TickTimeout(Time.unscaledTime, out bool releaseOnTimeout))
+            {
+                _claimPlayer = null;
+                if (releaseOnTimeout)
+                    _mainframe?.ReleaseOperatorClaim();
+            }
+
             if (_session != null && _session.IsActive)
             {
                 ClearPromptState();
@@ -110,6 +123,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (_mainframe == null)
                 _mainframe = GetComponent<MainframeSupport>() ?? GetComponentInParent<MainframeSupport>();
+            AttachMainframeEvents(_mainframe);
             if (_screen == null)
                 _screen = GetComponent<MainframeScreenController>() ?? GetComponentInChildren<MainframeScreenController>(true);
             if (_screenCenter == null)
@@ -176,6 +190,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (_mainframe != null && _mainframe.IsLockedOut)
                 return LockoutPrompt;
+            if (_mainframe != null && _mainframe.IsOccupiedByOther(_lastPlayer))
+                return InUsePrompt;
 
             string verb = _mainframe != null && _mainframe.IsHacked ? UseAction : HackAction;
             string token = BindingLabel.Token(_interactAction);
@@ -204,14 +220,127 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (_session != null && _session.IsActive)
+            if (_mainframe.IsOccupiedByOther(player))
+            {
+                HUDManager.Instance?.DisplayTip("MAINFRAME", "Terminal in use.", isWarning: true);
+                MainframeAudio.Current?.PlayLockedOut();
+                return;
+            }
+
+            if ((_session != null && _session.IsActive) || _claimTracker.IsClaimPending)
                 return;
 
             if (!EnsureInitialized() || _session == null)
                 return;
 
+            bool networked = _mainframe.IsSpawned &&
+                NetworkManager.Singleton != null &&
+                NetworkManager.Singleton.IsListening;
+            if (!networked)
+            {
+                if (!_session.Begin(player))
+                    SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Mainframe interaction session refused to start.");
+                return;
+            }
+
+            _claimPlayer = player;
+            _claimTracker.BeginClaim((int)player.playerClientId, Time.unscaledTime, ClaimTimeoutSeconds);
+            _mainframe.RequestOperatorClaim();
+        }
+
+        private void OnOperatorClaimResolved(bool granted, int operatorPlayerId)
+        {
+            PlayerControllerB player = _claimPlayer ?? ResolveLocalPlayer();
+            _claimPlayer = null;
+            int localPlayerId = player != null ? (int)player.playerClientId : -1;
+            bool hasActiveSession = _session != null && _session.IsActive;
+
+            _claimTracker.ResolveClaimResult(
+                granted,
+                operatorPlayerId,
+                localPlayerId,
+                hasActiveSession,
+                out bool shouldStartSession,
+                out bool shouldSendRelease);
+
+            if (shouldSendRelease)
+            {
+                _mainframe?.ReleaseOperatorClaim();
+                return;
+            }
+
+            if (!granted)
+            {
+                HUDManager.Instance?.DisplayTip("MAINFRAME", "Terminal in use.", isWarning: true);
+                MainframeAudio.Current?.PlayLockedOut();
+                return;
+            }
+
+            if (!shouldStartSession)
+                return;
+
+            if (player == null || player.isPlayerDead || !player.isPlayerControlled ||
+                _mainframe == null || _mainframe.IsLockedOut)
+            {
+                _mainframe?.ReleaseOperatorClaim();
+                return;
+            }
+
             if (!_session.Begin(player))
-                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Mainframe interaction session refused to start.");
+            {
+                _mainframe.ReleaseOperatorClaim();
+                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Mainframe interaction session refused to start after claim.");
+            }
+        }
+
+        private void OnMainframeOperatorChanged(int newOperatorId)
+        {
+            PlayerControllerB local = ResolveLocalPlayer();
+            int localPlayerId = local != null ? (int)local.playerClientId : -1;
+            bool hasActiveSession = _session != null && _session.IsActive;
+            _claimTracker.ResolveReplicatedOperatorChange(
+                newOperatorId,
+                localPlayerId,
+                hasActiveSession,
+                out bool shouldSendRelease);
+            if (shouldSendRelease)
+                _mainframe?.ReleaseOperatorClaim();
+        }
+
+        private static PlayerControllerB ResolveLocalPlayer()
+        {
+            return GameNetworkManager.Instance != null ? GameNetworkManager.Instance.localPlayerController : null;
+        }
+
+        private void AttachMainframeEvents(MainframeSupport target)
+        {
+            if (ReferenceEquals(_subscribedMainframe, target))
+                return;
+
+            DetachMainframeEvents();
+            if (target == null)
+                return;
+
+            target.OperatorClaimResolved += OnOperatorClaimResolved;
+            target.OperatorChanged += OnMainframeOperatorChanged;
+            _subscribedMainframe = target;
+        }
+
+        private void DetachMainframeEvents()
+        {
+            if (_subscribedMainframe == null)
+                return;
+
+            _subscribedMainframe.OperatorClaimResolved -= OnOperatorClaimResolved;
+            _subscribedMainframe.OperatorChanged -= OnMainframeOperatorChanged;
+            _subscribedMainframe = null;
+        }
+
+        private void CancelPendingClaim(bool releaseServerClaim)
+        {
+            _claimPlayer = null;
+            if (_claimTracker.Cancel(out bool hadPending) && hadPending && releaseServerClaim)
+                _mainframe?.ReleaseOperatorClaim();
         }
 
         // InputSystem.actions is the one asset for the whole session, so the action is kept once found.
@@ -377,12 +506,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private void OnDisable()
         {
             ClearPromptState();
+            CancelPendingClaim(releaseServerClaim: true);
+            DetachMainframeEvents();
             StopActiveSession("controller-disabled");
         }
 
         private void OnDestroy()
         {
             ClearPromptState();
+            CancelPendingClaim(releaseServerClaim: true);
+            DetachMainframeEvents();
             StopActiveSession("controller-destroyed");
         }
 

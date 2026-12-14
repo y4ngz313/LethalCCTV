@@ -112,13 +112,11 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
-        /// <summary>Every peer: whether a held shutdown swaps this camera's feed for signal lost.</summary>
+        /// <summary>Every peer: whether a held shutdown swaps this camera's feed for signal lost (<see cref="CctvFeedJamRule"/>).</summary>
         internal static bool JamsFeed(CCTVCamera camera)
         {
-            // Interior facility cameras sit on a dungeon tile; the exterior entrance camera, ship
-            // hull feeds and tile-less dynamic feeds (drone cameras) stay live.
-            return camera != null && CctvSecurityState.Current.Shutdown && camera.OwningTile != null &&
-                   !camera.IsExteriorEntranceFeed && !camera.IsShipHullFeed;
+            return camera != null && CctvFeedJamRule.Jams(CctvSecurityState.Current.Shutdown, camera.OwningTile != null,
+                camera.IsExteriorEntranceFeed, camera.IsShipHullFeed);
         }
 
         /// <summary>Host: tracks the facility power through every vanilla <c>RoundManager.SwitchPower</c> that runs.</summary>

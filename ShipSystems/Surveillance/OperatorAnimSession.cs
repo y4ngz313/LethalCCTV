@@ -79,13 +79,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private bool _active;
         private bool _cameraControlActive;
         private Vector2 _joystickSmoothed;
-        private readonly CCTVJoystickPhaseDriver _joystickPhase = new CCTVJoystickPhaseDriver();
+        private readonly CctvJoystickSteering _joystickSteering;
         // The lever contact point belongs to the rendered palm, not to the
         // wrist target. Resolve the palm center from the live finger-root
         // geometry in hand-local orientation space, then aim the wrist so
         // that anatomical point lands on top of the live grip. The fallback
         // matches the roughly 8 cm wrist-to-palm span of the FP rig.
-        private const float ApiLeverGripPalmOffsetMeters = 0.023f;
+        internal const float ApiLeverGripPalmOffsetMeters = 0.023f;
         private const float ApiLeverPalmKnuckleFraction = 0.58f;
         private static readonly Vector3 ApiLeverFallbackLocalPalmOffset =
             new Vector3(0f, 0.08f, 0f);
@@ -101,7 +101,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private Vector3 _apiLeverContactSampleDesiredPalm;
         private Vector3 _apiLeverContactSampleWristTarget;
         private Vector3 _apiLeverContactSampleLocalPalmOffset;
-        private float _lastJoystickMoveAt;
         private bool _windingDown;
         private int _operatorFullBodyLayer = -1;
         private int _firstPersonArmsLayer = -1;
@@ -165,12 +164,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal bool UsesDedicatedLocalViewmodel =>
             _interactionsApiMode && _interactionsApiUsesDedicatedViewmodel;
         internal bool CameraControlActive => _cameraControlActive;
-        internal Vector2 JoystickCommand => _joystickPhase.Requested;
+        internal Vector2 JoystickCommand => _joystickSteering.Requested;
 
         internal OperatorAnimSession(PlayerControllerB player, bool isLocal)
         {
             Player = player;
             _isLocal = isLocal;
+            _joystickSteering = new CctvJoystickSteering(isLocal, CCTVOperatorStation.JoystickIdleAfterSeconds);
         }
     }
 }

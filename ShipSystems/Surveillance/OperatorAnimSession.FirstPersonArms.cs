@@ -63,19 +63,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_windingDown)
                 return;
 
-            // Crossfade Layer 0 (Enter, 1.25s) -> Layer 1 (Idle) cleanly over 1.14..1.25s after joystick grip settles
-            const float fadeStart = 1.14f;
-            float idleBlend = elapsed <= fadeStart
-                ? 0f
-                : Mathf.Clamp01((elapsed - fadeStart) / Mathf.Max(0.01f, StationOverlayBridge.CctvEnterDurationSeconds - fadeStart));
-            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerEnter, 1f - idleBlend);
-            StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerIdle, idleBlend);
+            // Pace Layer 0 (authored CCTV_Station_Enter clip) across the A9 1.00s enter window and
+            // crossfade Layer 0 -> Layer 1 (Idle) cleanly over the final 0.11s once the grip settles.
+            float enterDuration = StationOverlayBridge.CctvEnterDurationSeconds;
+            if (elapsed <= enterDuration + 0.05f)
+            {
+                float enterClipSeconds = Mathf.Min(
+                    StationOverlayBridge.CctvEnterClipLengthSeconds,
+                    elapsed * (StationOverlayBridge.CctvEnterClipLengthSeconds / Mathf.Max(0.01f, enterDuration)));
+                StationOverlayBridge.TrySetLayerTime(
+                    _interactionsApiHandle,
+                    StationOverlayBridge.CctvLayerEnter,
+                    enterClipSeconds);
+            }
+            float idleBlend = StationOverlayBridge.BlendEntry(_interactionsApiHandle, elapsed, keyboard: false);
 
             // Smooth joystick steering -> 4 cardinal overlay layers + physical console lever
             float dt = Mathf.Max(Time.unscaledDeltaTime, 1f / 240f);
-            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > CCTVOperatorStation.JoystickIdleAfterSeconds)
-                _joystickPhase.SetRequested(Vector2.zero);
-            _joystickSmoothed = _joystickPhase.Tick(dt);
+            _joystickSmoothed = _joystickSteering.Tick(_cameraControlActive, Time.unscaledTime, dt);
             CCTVOperatorStation.ApplySessionJoystick(Player, _joystickSmoothed);
 
             float joyEnable = idleBlend;
@@ -84,7 +89,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyYPos, joyEnable * Mathf.Clamp01(_joystickSmoothed.y));
             StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerJoyYNeg, joyEnable * Mathf.Clamp01(-_joystickSmoothed.y));
 
-            // Right-hand button tap one-shot overlay (Layer 6)
+            // Access-button tap one-shot overlay (Layer 6): the left hand leaves the stick to press it
             float tapWeight = Time.unscaledTime < _stationButtonTapUntil ? 1f : 0f;
             StationOverlayBridge.TrySetLayerWeight(_interactionsApiHandle, StationOverlayBridge.CctvLayerButtonTap, tapWeight);
 
@@ -151,9 +156,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (!_cameraControlActive || Time.unscaledTime - _lastJoystickMoveAt > CCTVOperatorStation.JoystickIdleAfterSeconds)
-                _joystickPhase.SetRequested(Vector2.zero);
-            _joystickSmoothed = _joystickPhase.Tick(Mathf.Max(Time.unscaledDeltaTime, 1f / 240f));
+            _joystickSmoothed = _joystickSteering.Tick(
+                _cameraControlActive, Time.unscaledTime, Mathf.Max(Time.unscaledDeltaTime, 1f / 240f));
             // The world-body path drives the CCTV controller on
             // playerBodyAnimator directly, so no API float passthrough is
             // needed: write the joystick floats here and let the controller's
@@ -860,15 +864,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         : poleDirection;
                 }
 
-                float upperSq = chain.UpperLength * chain.UpperLength;
-                float lowerSq = chain.LowerLength * chain.LowerLength;
-                float shoulderCos = Mathf.Clamp(
-                    (upperSq + solveDistance * solveDistance - lowerSq) /
-                    (2f * chain.UpperLength * solveDistance),
-                    -1f,
-                    1f);
-                float elbowAlong = chain.UpperLength * shoulderCos;
-                float elbowHeight = Mathf.Sqrt(Mathf.Max(0f, upperSq - elbowAlong * elbowAlong));
+                StationPose.ElbowCircle(chain.UpperLength, chain.LowerLength, solveDistance,
+                    out float elbowAlong, out float elbowHeight);
                 Vector3 desiredMidPosition = rootPosition +
                     aimDirection * elbowAlong + poleDirection * elbowHeight;
 

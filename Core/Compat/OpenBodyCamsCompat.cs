@@ -14,10 +14,11 @@ namespace Y4NGZCompany.Core.Compat
     //
     // LethalCCTV owns the integration whenever both plugins are installed:
     // - OpenBodyCams must not draw to the ship monitor or sell a second receiver.
-    // - Purchasing LethalCCTV's CCTV Terminal unlocks one focus feed per connected player.
+    // - Purchasing LethalCCTV's CCTV Terminal unlocks one focus feed per connected player, alive or dead.
     // - Player bodycams lead the unified feed roster; facility CCTV cameras follow them.
     // - CCTV is one vanilla store ship unlockable; Ship Systems has no separate Bodycams entitlement.
-    // - Focus audio follows OpenBodyCams' selected target through LethalCCTV's one listener proxy.
+    // - The selected wearer's feed sound plays from the CCTV station speaker; a dead player's feed
+    //   draws nothing and carries no sound.
     public static class OpenBodyCamsCompat
     {
         public const string PLUGIN_GUID = "Zaggy1024.OpenBodyCams";
@@ -33,6 +34,7 @@ namespace Y4NGZCompany.Core.Compat
             internal GameObject Host;
             internal object BodyCam;
             internal bool WasSelected;
+            internal bool WasDead;
         }
 
         private static readonly bool _isLoaded = Chainloader.PluginInfos.ContainsKey(PLUGIN_GUID);
@@ -49,14 +51,13 @@ namespace Y4NGZCompany.Core.Compat
         private static Type _shipUpgradesType;
         private static PropertyInfo _forceEnableCameraProperty;
         private static PropertyInfo _framerateProperty;
+        private static PropertyInfo _resolutionProperty;
         private static MethodInfo _createBodyCamMethod;
         private static MethodInfo _setTargetToPlayerMethod;
         private static MethodInfo _getCameraMethod;
         private static MethodInfo _updateSettingsMethod;
         private static MethodInfo _ensureMaterialsExistMethod;
         private static FieldInfo _cameraField;
-        private static PropertyInfo _currentTargetProperty;
-        private static FieldInfo _currentActualTargetField;
         private static FieldInfo _monitorRendererField;
         private static FieldInfo _monitorMaterialIndexField;
         private static FieldInfo _monitorDisabledMaterialField;
@@ -74,8 +75,6 @@ namespace Y4NGZCompany.Core.Compat
         private static bool _storeSuppressionLogged;
         private static bool _focusLogged;
         private static bool _missingLogged;
-        private static bool _focusAudioLogged;
-        private static bool _audioTargetFailureLogged;
         private static float _nextOverlaySuppressAt;
         private static float _nextStoreSuppressAt;
         private static Texture _lastFocusTexture;
@@ -160,19 +159,46 @@ namespace Y4NGZCompany.Core.Compat
         {
             Tick();
             player = null;
-            if (!ShouldShowFocusSlot() || !TryGetPlayerFeed(feedIndex, out PlayerBodyCamFeed feed)
-                || feed.Host == null || !(feed.Player.isPlayerControlled || feed.Player.isHostPlayerObject))
+            if (!ShouldShowFocusSlot() || !TryGetPlayerFeed(feedIndex, out PlayerBodyCamFeed feed) || feed.Host == null)
                 return false;
 
             StartOfRound round = StartOfRound.Instance;
             PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
             if (players == null || feed.PlayerSlot < 0 || feed.PlayerSlot >= players.Length
                 || !ReferenceEquals(players[feed.PlayerSlot], feed.Player)
-                || round.ClientPlayerList == null || !round.ClientPlayerList.ContainsValue(feed.PlayerSlot))
+                || !IsListed(round, feed.PlayerSlot, feed.Player))
                 return false;
 
             player = feed.Player;
             return true;
+        }
+
+        /// <summary>
+        /// The feed's crew readout: health (0 once dead), whether the player is dead, and where the
+        /// player is. Only other players watch a dead player's feed, and vanilla clears the location
+        /// flags on the dead player's own machine only, so they still name the place of death.
+        /// </summary>
+        internal static bool TryGetFeedVitals(int feedIndex, out int health, out bool dead, out CrewLocation location)
+        {
+            health = 0;
+            dead = false;
+            location = CrewLocation.Outside;
+            if (!TryGetPlayerAtFeedIndex(feedIndex, out PlayerControllerB player))
+                return false;
+
+            dead = player.isPlayerDead;
+            health = dead ? 0 : Math.Max(0, player.health);
+            location = BodycamFeedRules.LocationOf(player.isInHangarShipRoom, player.isInsideFactory);
+            return true;
+        }
+
+        private static bool IsListed(StartOfRound round, int playerSlot, PlayerControllerB player)
+        {
+            return BodycamFeedRules.IsListed(
+                round.ClientPlayerList != null && round.ClientPlayerList.ContainsValue(playerSlot),
+                player.isPlayerControlled,
+                player.isHostPlayerObject,
+                player.isPlayerDead);
         }
 
         internal static int IndexOfPlayer(PlayerControllerB player)
@@ -254,7 +280,9 @@ namespace Y4NGZCompany.Core.Compat
 
             ReconcilePlayerFeeds(bodycamRouteAvailable);
             ApplySelectedPlayerFeedRendering(
-                bodycamRouteAvailable && MonitorFocus.IsFocused && MonitorFocus.IsBodycamFeedActive
+                bodycamRouteAvailable &&
+                (MonitorFocus.IsFocused || CCTVVanillaMonitorDisplay.IsMonitorObservable) &&
+                MonitorFocus.IsBodycamFeedActive
                     ? MonitorFocus.ActiveBodycamFeedIndex
                     : -1);
             LogOwnershipGateOnce(bodycamRouteAvailable);
@@ -280,7 +308,9 @@ namespace Y4NGZCompany.Core.Compat
             }
 
             ApplySelectedPlayerFeedRendering(
-                active && ShouldShowFocusSlot() && MonitorFocus.IsFocused && MonitorFocus.IsBodycamFeedActive
+                (active || CCTVVanillaMonitorDisplay.IsMonitorObservable) &&
+                ShouldShowFocusSlot() &&
+                MonitorFocus.IsBodycamFeedActive
                     ? MonitorFocus.ActiveBodycamFeedIndex
                     : -1);
         }
@@ -315,8 +345,6 @@ namespace Y4NGZCompany.Core.Compat
             _capturedMonitorBinding = false;
             _suppressionLogged = false;
             _focusLogged = false;
-            _focusAudioLogged = false;
-            _audioTargetFailureLogged = false;
             ResolveBodyCamMembers(bodyCam.GetType());
         }
 
@@ -353,7 +381,7 @@ namespace Y4NGZCompany.Core.Compat
                 for (int slot = 0; slot < allPlayers.Length; slot++)
                 {
                     PlayerControllerB player = allPlayers[slot];
-                    if (player == null || (!player.isPlayerControlled && !player.isHostPlayerObject))
+                    if (player == null || !IsListed(round, slot, player))
                         continue;
                     playerSlots.Add(slot);
                     players.Add(player);
@@ -459,6 +487,7 @@ namespace Y4NGZCompany.Core.Compat
                     throw new InvalidOperationException("CreateBodyCam returned no live component.");
 
                 _setTargetToPlayerMethod.Invoke(bodyCam, new object[] { player });
+                ApplyBodyCamResolution(bodyCam);
                 ApplyBodyCamRenderBudget(bodyCam);
                 SetForceEnableCamera(bodyCam, false);
                 // Start dormant. Selection enables exactly one component before its
@@ -537,13 +566,18 @@ namespace Y4NGZCompany.Core.Compat
         private static void ApplySelectedPlayerFeedRendering(int selectedFeedIndex)
         {
             Texture selectedTexture = null;
+            bool selectedDeathChanged = false;
             for (int index = 0; index < _playerFeeds.Count; index++)
             {
                 PlayerBodyCamFeed feed = _playerFeeds[index];
                 if (feed == null || !IsUnityObjectAlive(feed.BodyCam))
                     continue;
 
-                bool selected = index == selectedFeedIndex;
+                // A dead player's feed shows SIGNAL LOST over black, so it never renders.
+                bool dead = feed.Player.isPlayerDead;
+                selectedDeathChanged |= index == selectedFeedIndex && dead != feed.WasDead;
+                feed.WasDead = dead;
+                bool selected = index == selectedFeedIndex && !dead;
                 bool wasSelected = feed.WasSelected;
                 // Only the selected feed runs OpenBodyCams' LateUpdate. Keeping every
                 // player component active made each one perform target/weather work on
@@ -579,6 +613,10 @@ namespace Y4NGZCompany.Core.Compat
             }
 
             SetLastFocusTexture(selectedTexture);
+            // The operator's watched player died or was revived: refresh the feed label and the
+            // radar highlight.
+            if (selectedDeathChanged && MonitorFocus.IsFocused)
+                MonitorFocus.UpdateActiveSlotLabel(MonitorFocus.ActiveSlot);
         }
 
         private static void SuppressShipMonitor(object bodyCam)
@@ -668,8 +706,6 @@ namespace Y4NGZCompany.Core.Compat
             _mainBodyCamMaterialGuardFailureLogged = false;
             _ownershipGateLogged = false;
             _framerateUnavailableLogged = false;
-            _focusAudioLogged = false;
-            _audioTargetFailureLogged = false;
             _lastAppliedBodycamRenderHz = -1f;
             _lastTickFrame = -1;
             _monitorWallTransform = null;
@@ -978,57 +1014,6 @@ namespace Y4NGZCompany.Core.Compat
             }
         }
 
-        internal static bool TryGetFocusAudioTarget(out Transform target)
-        {
-            target = null;
-            if (!IsLoaded ||
-                !ShouldShowFocusSlot() ||
-                !MonitorFocus.IsFocused ||
-                !MonitorFocus.IsBodycamFeedActive)
-            {
-                return false;
-            }
-
-            Tick();
-            if (!TryGetPlayerFeed(MonitorFocus.ActiveBodycamFeedIndex, out PlayerBodyCamFeed feed))
-                return false;
-            object bodyCam = feed.BodyCam;
-
-            if (_bodyCamType == null || !_bodyCamType.IsInstanceOfType(bodyCam))
-                ResolveBodyCamMembers(bodyCam.GetType());
-
-            try
-            {
-                Transform currentTarget = _currentTargetProperty?.GetValue(bodyCam) as Transform
-                    ?? _currentActualTargetField?.GetValue(bodyCam) as Transform;
-                if (currentTarget == null)
-                    return false;
-
-                Camera camera = EnsureBodyCamCamera(bodyCam);
-                target = camera != null ? camera.transform : currentTarget;
-                if (target == null)
-                    return false;
-
-                if (!_focusAudioLogged)
-                {
-                    _focusAudioLogged = true;
-                    SurveillanceBootstrap.Log?.LogInfo(
-                        "[LethalCCTV] OpenBodyCams positional audio routed through the CCTV focus proxy.");
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (!_audioTargetFailureLogged)
-                {
-                    _audioTargetFailureLogged = true;
-                    SurveillanceBootstrap.Log?.LogWarning(
-                        $"[LethalCCTV] OpenBodyCams audio target resolve failed: {ex.Message}");
-                }
-                return false;
-            }
-        }
-
         private static void SetBodyCamBehaviourEnabled(object bodyCam, bool enabled)
         {
             try
@@ -1077,7 +1062,7 @@ namespace Y4NGZCompany.Core.Compat
 
             float requestedHz = SurveillanceBootstrap.Config?.BodycamRenderHz != null
                 ? SurveillanceBootstrap.Config.BodycamRenderHz.Value
-                : 15f;
+                : BodycamFeedRules.DefaultRenderHz;
             float renderHz = Mathf.Clamp(requestedHz, 5f, 30f);
             try
             {
@@ -1102,6 +1087,35 @@ namespace Y4NGZCompany.Core.Compat
                     SurveillanceBootstrap.Log?.LogWarning(
                         $"[LethalCCTV] OpenBodyCams focus render cap failed: {ex.Message}");
                 }
+            }
+        }
+
+        // OpenBodyCams' Resolution setter builds a new target texture each call. CreateBodyCam has
+        // already built one at its 160x120 default, which nothing has drawn or shown yet, so the
+        // replaced texture is destroyed here.
+        private static void ApplyBodyCamResolution(object bodyCam)
+        {
+            if (_resolutionProperty == null || !_resolutionProperty.CanWrite)
+            {
+                if (Y4NGZCore.Diagnostics.LogGate.Once("LethalCCTV.OpenBodyCams.resolution"))
+                    SurveillanceBootstrap.Log?.LogWarning(
+                        "[LethalCCTV] OpenBodyCams resolution property unavailable; player feeds keep OpenBodyCams' default size.");
+                return;
+            }
+
+            int width = BodycamFeedRules.ClampResolutionWidth(
+                SurveillanceBootstrap.Config?.BodycamResolutionWidth?.Value ?? BodycamFeedRules.DefaultResolutionWidth);
+            try
+            {
+                Camera camera = _cameraField?.GetValue(bodyCam) as Camera;
+                RenderTexture replaced = camera != null ? camera.targetTexture : null;
+                _resolutionProperty.SetValue(bodyCam, new Vector2Int(width, BodycamFeedRules.ResolutionHeight(width)));
+                if (replaced != null && camera.targetTexture != replaced)
+                    UnityEngine.Object.Destroy(replaced);
+            }
+            catch (Exception ex)
+            {
+                WarnOnce("resolution write", ex);
             }
         }
 
@@ -1267,13 +1281,12 @@ namespace Y4NGZCompany.Core.Compat
             BindingFlags instanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             _forceEnableCameraProperty = bodyCamType.GetProperty("ForceEnableCamera", instanceFlags);
             _framerateProperty = bodyCamType.GetProperty("Framerate", instanceFlags);
+            _resolutionProperty = bodyCamType.GetProperty("Resolution", instanceFlags);
             _setTargetToPlayerMethod = bodyCamType.GetMethod("SetTargetToPlayer", instanceFlags, null, new[] { typeof(PlayerControllerB) }, null);
             _getCameraMethod = bodyCamType.GetMethod("GetCamera", instanceFlags);
             _updateSettingsMethod = bodyCamType.GetMethod("UpdateSettings", instanceFlags);
             _ensureMaterialsExistMethod = bodyCamType.GetMethod("EnsureMaterialsExist", instanceFlags);
             _cameraField = bodyCamType.GetField("Camera", instanceFlags);
-            _currentTargetProperty = bodyCamType.GetProperty("CurrentTarget", instanceFlags);
-            _currentActualTargetField = bodyCamType.GetField("currentActualTarget", instanceFlags);
             _monitorRendererField = bodyCamType.GetField("MonitorRenderer", instanceFlags);
             _monitorMaterialIndexField = bodyCamType.GetField("MonitorMaterialIndex", instanceFlags);
             _monitorDisabledMaterialField = bodyCamType.GetField("MonitorDisabledMaterial", instanceFlags);
@@ -1359,12 +1372,17 @@ namespace Y4NGZCompany.Core.Compat
 
         // The vanilla HeadMountedCamera renders ~3 ms/frame even when
         // nothing consumes its output. A visible consumer is either the vanilla
-        // right-monitor headMountedCamUI RawImage or OBC's active bodycam focus slot.
+        // right-monitor headMountedCamUI RawImage or OBC's active bodycam focus slot
+        // on a living player; a dead player's feed draws nothing.
         // Checks are cheap: cached component references and static property reads,
         // with no scene searches per call.
         internal static bool HasVisibleConsumer()
         {
-            if (IsLoaded && MonitorFocus.IsFocused && MonitorFocus.IsBodycamFeedActive)
+            if (IsLoaded &&
+                (MonitorFocus.IsFocused || CCTVVanillaMonitorDisplay.IsMonitorObservable) &&
+                MonitorFocus.IsBodycamFeedActive &&
+                TryGetPlayerFeed(MonitorFocus.ActiveBodycamFeedIndex, out PlayerBodyCamFeed watched) &&
+                !watched.Player.isPlayerDead)
                 return true;
 
             if (_cachedHeadMountedCamUI == null)

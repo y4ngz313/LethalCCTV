@@ -24,7 +24,7 @@ namespace Y4NGZCompany.Facility.Security
         private const string LogPrefix = "[MoonContracts.CctvSecurity] ";
         private const string CameraSirenReason = "SECURITY CAMERA";
         private const string MainframeSirenReason = "SECURITY EVENT";
-        private const int DefaultCapTier = 2;
+        private const int DefaultCapTier = 4;
 
         private static readonly SecurityResponseKind[] ResponseKinds =
             (SecurityResponseKind[])Enum.GetValues(typeof(SecurityResponseKind));
@@ -41,7 +41,8 @@ namespace Y4NGZCompany.Facility.Security
         private static bool _securityOff;
         private static int _writtenHeat;
         private static int _heatTier;
-        private static bool _sirenWasActive;
+        private static float _sirenEndsAt;
+        private static bool _burstNeedsDecay;
         private static float _sirenCooldownUntil;
         // The meltdown response asks FacilityMeltdown at most once per round; the failure it got, if any.
         private static bool _meltdownAsked;
@@ -152,18 +153,19 @@ namespace Y4NGZCompany.Facility.Security
         /// <summary>A camera's detection reached its threshold on <paramref name="player"/>. The
         /// siren, if the rung has one, sounds at that camera. A counted trip locks that camera until
         /// the grace it opened or the camera's own trip cooldown ends, whichever is later, as a drone
-        /// alert when its rung sent a drone.</summary>
-        internal static void ReportCameraDetectionServer(Component camera, PlayerControllerB player)
+        /// alert when its rung sent a drone. Returns true when the trip was counted.</summary>
+        internal static bool ReportCameraDetectionServer(Component camera, PlayerControllerB player)
         {
             if (player == null)
-                return;
+                return false;
 
             if (!ReportTrip(player.playerClientId, player.transform.position, SecurityTripOrigin.Camera, camera, out bool droneSent))
-                return;
+                return false;
 
             float now = MainframeSupport.ServerTimeNow();
             CctvSecurityDirector.LockCameraServer(camera, now + _heat.GraceRemaining(now),
                 now + CctvSecurityConfig.CameraTripCooldownSeconds, droneSent);
+            return true;
         }
 
         /// <summary>D-A2: breaking an active camera trips at the camera, charged to the nearest
@@ -204,7 +206,8 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             CctvSecurityDirector.SilenceSecurityAlarm();
-            _sirenWasActive = false;
+            _sirenEndsAt = 0f;
+            _burstNeedsDecay = false;
             _sirenCooldownUntil = 0f;
 
             for (int i = 0; i < ResponseKinds.Length; i++)
@@ -271,7 +274,7 @@ namespace Y4NGZCompany.Facility.Security
             if (!_active || _securityOff)
                 return;
 
-            _heat.Tick(now);
+            TickHeat(now);
             int heat = Mathf.FloorToInt(_heat.Heat);
             if (heat != _writtenHeat)
                 WriteProfile();
@@ -295,7 +298,8 @@ namespace Y4NGZCompany.Facility.Security
             _securityOff = false;
             _writtenHeat = 0;
             _heatTier = 0;
-            _sirenWasActive = false;
+            _sirenEndsAt = 0f;
+            _burstNeedsDecay = false;
             _sirenCooldownUntil = 0f;
             _meltdownAsked = false;
             _meltdownFailure = null;
@@ -357,6 +361,10 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             float now = MainframeSupport.ServerTimeNow();
+            // A failure can precede the frame tick after a hitch. Observe decay before
+            // the trip rounds heat back up to a tier boundary.
+            if (_burstNeedsDecay)
+                TickHeat(now);
             if (!_heat.TryTrip(now, _capTier, out int tier))
             {
                 Log($"SECURITY_TRIP_IGNORED origin={origin} player={playerClientId} reason=grace remaining={_heat.GraceRemaining(now):0.0}s");
@@ -369,11 +377,12 @@ namespace Y4NGZCompany.Facility.Security
             IReadOnlyList<SecurityResponseKind> rung = _ladder.RungKinds(tier);
             Log($"SECURITY_TRIP origin={origin} player={playerClientId} heat={Mathf.FloorToInt(_heat.Heat)} tier={tier} cap={_capTier} trips={_heat.Trips} rung={JoinKinds(rung)}");
 
-            var context = new SecurityTripContext(playerClientId, position, origin, tier, _capTier);
             for (int i = 0; i < rung.Count; i++)
             {
                 try
                 {
+                    var context = new SecurityTripContext(playerClientId, position, origin, tier, _capTier,
+                        rung[i] == SecurityResponseKind.Investigate);
                     droneSent |= Respond(rung[i], in context, now, sirenSource);
                 }
                 catch (Exception ex)
@@ -385,11 +394,39 @@ namespace Y4NGZCompany.Facility.Security
             return true;
         }
 
+        private static void TickHeat(float now)
+        {
+            _heat.Tick(now);
+            if (_heat.Heat < 75f)
+                _burstNeedsDecay = false;
+        }
+
         // True when the response sent a drone toward the trip.
         private static bool Respond(SecurityResponseKind kind, in SecurityTripContext context, float now, Component sirenSource)
         {
             switch (kind)
             {
+                case SecurityResponseKind.Warning:
+                    return false;
+                case SecurityResponseKind.Investigate:
+                    bool sent = false;
+                    try
+                    {
+                        sent = DispatchDrone(in context);
+                        return sent;
+                    }
+                    finally
+                    {
+                        if (!sent)
+                            IncidentCue(context.Position, alert: false);
+                    }
+                case SecurityResponseKind.Alert:
+                    CctvAlarmAwarenessPing.EmitLocalAlert(context.Position);
+                    IncidentCue(context.Position, alert: true);
+                    return false;
+                case SecurityResponseKind.Burst:
+                    SoundBurst(context.Position, now);
+                    return false;
                 case SecurityResponseKind.Drone:
                     return DispatchDrone(in context);
                 case SecurityResponseKind.Mark:
@@ -409,6 +446,14 @@ namespace Y4NGZCompany.Facility.Security
             return false;
         }
 
+        internal static void IncidentCue(Vector3 position, bool alert)
+        {
+            Log(alert ? "SECURITY_ALERT range=16m" : "SECURITY_INVESTIGATE unavailable, local fallback");
+            MainframeSupport carrier = MainframeSupport.Active;
+            if (carrier != null && carrier.IsSpawned)
+                carrier.IncidentCueClientRpc(position, alert);
+        }
+
         private static bool DispatchDrone(in SecurityTripContext context)
         {
             if (SecurityResponders.TryGet(SecurityResponseKind.Drone, out ISecurityResponder drone) && drone != null)
@@ -422,8 +467,23 @@ namespace Y4NGZCompany.Facility.Security
             return false;
         }
 
-        // The siren is the pre-#1741 timed alarm. Its cooldown starts when a siren ends and
-        // only ever skips later siren responses; detection and every other kind carry on.
+        private static void SoundBurst(Vector3 position, float now)
+        {
+            UpdateSirenCooldown(now);
+            if (_burstNeedsDecay || now < _sirenCooldownUntil || CctvSecurityDirector.IsTimedAlarmActive)
+            {
+                Log($"SECURITY_BURST_SKIPPED needsDecay={Flag(_burstNeedsDecay)} cooldown={SirenCooldownRemainingServer:0.0}s");
+                return;
+            }
+
+            CctvSecurityDirector.SoundAlarmAt(position, CctvSecurityDirector.BurstReason, "TRIP");
+            if (CctvSecurityDirector.IsBurstAlarmActive)
+            {
+                _burstNeedsDecay = true;
+                _sirenEndsAt = now + CctvSecurityDirector.BurstSeconds;
+            }
+        }
+
         private static void SoundSiren(SecurityTripOrigin origin, Vector3 position, Component sirenSource, float now)
         {
             UpdateSirenCooldown(now);
@@ -440,26 +500,28 @@ namespace Y4NGZCompany.Facility.Security
                 CctvSecurityDirector.SoundAlarmAt(position, reason, origin == SecurityTripOrigin.Mainframe ? "MAINFRAME" : "TRIP");
 
             if (CctvSecurityDirector.IsTimedAlarmActive)
-                _sirenWasActive = true;
+                _sirenEndsAt = now + CctvSecurityDirector.AlarmRemainingSeconds;
         }
 
         private static void UpdateSirenCooldown(float now)
         {
             if (CctvSecurityDirector.IsTimedAlarmActive)
             {
-                _sirenWasActive = true;
+                _sirenEndsAt = now + CctvSecurityDirector.AlarmRemainingSeconds;
                 return;
             }
 
-            if (!_sirenWasActive)
+            if (_sirenEndsAt <= 0f)
                 return;
 
-            _sirenWasActive = false;
+            // A late tick must not extend the cooldown. An explicit silence may end it early.
+            float endedAt = Mathf.Min(now, _sirenEndsAt);
+            _sirenEndsAt = 0f;
             float cooldown = CctvSecurityConfig.Current.AlarmCooldownSeconds;
             if (cooldown <= 0f || _securityOff)
                 return;
 
-            _sirenCooldownUntil = now + cooldown;
+            _sirenCooldownUntil = endedAt + cooldown;
             Log($"SECURITY_SIREN_COOLDOWN seconds={cooldown:0.#} (siren responses skip until it ends).");
         }
 
@@ -521,6 +583,11 @@ namespace Y4NGZCompany.Facility.Security
             var profile = new SecurityProfile(
                 true, _active, _tierLetter, _capTier, _heat != null ? _heat.Trips : 0, heat, _shutdown, _securityOff);
             carrier.WriteProfileServer(in profile);
+            float now = MainframeSupport.ServerTimeNow();
+            float graceEndsAt = _active && !_securityOff && _heat != null && _heat.InGrace(now)
+                ? now + _heat.GraceRemaining(now)
+                : 0f;
+            carrier.WriteGraceEndsAtServer(graceEndsAt);
             CctvSecurityState.Publish(carrier.ReadProfile());
         }
 
@@ -559,7 +626,7 @@ namespace Y4NGZCompany.Facility.Security
                     continue;
 
                 CctvModuleConfig.Log?.LogWarning(
-                    $"{LogPrefix}SECURITY_LADDER unknown response '{unknown[i]}' in Trip Responses (tier {tierLetter}) is skipped; valid kinds are drone, mark, siren, shutdown, meltdown.");
+                    $"{LogPrefix}SECURITY_LADDER unknown response '{unknown[i]}' in Trip Responses (tier {tierLetter}) is skipped; valid kinds are warning, investigate, alert, burst, drone, mark, siren, shutdown, meltdown.");
             }
         }
 

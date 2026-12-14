@@ -108,9 +108,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             HandleNavigationKey(OperatorNavKey.PageDown);
         }
 
+        private static void OnRadarZoomPresetPerformed(InputAction.CallbackContext _)
+        {
+            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput || !IsStationCameraControlActive) return;
+            VanillaRadarFeed.CycleZoomPreset();
+            PlayInteractSfx();
+        }
+
         private static void OnPingMarkerPerformed(InputAction.CallbackContext _)
         {
             if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
+            if (IsLocalRadarOperator && IsStationRadarLookHeld())
+            {
+                AcceptRadarCamera();
+                return;
+            }
             ResetStationRadarLookView();
             PlayInteractSfx();
             if (IsFacilityFeedActive && CctvDeviceCommandLine.TryOpen(GetActiveCamera())) return;
@@ -126,7 +138,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
             CCTVWalkieTalkieBridge.SetLocalSpeaking(true);
-            TickBodycamAudioFeedLabel();
         }
 
         private static void OnWalkiePushToTalkCanceled(InputAction.CallbackContext _)
@@ -135,102 +146,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // speech still releases unconditionally.
             if (!MainframeTerminalPages.TryReleaseIntercomKey())
                 CCTVWalkieTalkieBridge.SetLocalSpeaking(false);
-            TickBodycamAudioFeedLabel();
         }
 
-        /// <summary>
-        /// One entry for the four arrows and PageUp/PageDown. With the radar focused (the radar
-        /// view held by the seated local operator) an arrow selects the nearest camera marker in its
-        /// direction and PageUp/PageDown step the floor tab; otherwise every key steps the camera
-        /// list. The routing table lives in <see cref="OperatorRadarNavigation"/>.
-        /// </summary>
         private static void HandleNavigationKey(OperatorNavKey key)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
-
-            bool radarFocused = IsLocalRadarOperator && IsStationRadarLookHeld();
-            OperatorNavRoute route = OperatorRadarNavigation.Route(key, radarFocused);
-            switch (route.Action)
-            {
-                case OperatorNavAction.DirectionalPick:
-                    if (!TrySelectRadarDirectional(route.DirX, route.DirY))
-                        NavigateSingleCamera(route.Step);
-                    break;
-                case OperatorNavAction.FloorStep:
-                    if (RadarFloorTabs.StepOverride(route.Step))
-                        PlayInteractSfx();
-                    break;
-                default:
-                    NavigateSingleCamera(route.Step);
-                    break;
-            }
+            if (!IsFocused || IsFocusExitInProgress || CctvDeviceCommandLine.ConsumesInput) return;
+            bool radar = IsLocalRadarOperator && IsStationRadarLookHeld();
+            int step = OperatorRadarNavigation.Step(key, radar);
+            if (step == 0) return;
+            if (!radar)
+                NavigateSingleCamera(step);
+            else if (RadarTargetSync.Refresh(_focusedPlayer, step))
+                PlayInteractSfx();
         }
 
-        // Reused across presses: grows to the camera roster once and is never reallocated per key.
-        private static RadarPickCandidate[] _radarPickBuffer = new RadarPickCandidate[64];
-
-        private static bool TryGetCurrentFeedWorldPosition(out Vector3 world)
+        private static void AcceptRadarCamera()
         {
-            world = default;
-            if (IsFacilityFeedActive)
-            {
-                CCTVCamera camera = GetActiveCamera();
-                if (camera == null) return false;
-                world = camera.transform.position;
-                return true;
-            }
-
-            if (IsBodycamFeedActive
-                && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(ActiveBodycamFeedIndex, out PlayerControllerB player)
-                && player != null)
-            {
-                // The radar follows the redirected position of a dead player (enemy, corpse), not the
-                // controller's parked transform; both radar renderers follow the same player.
-                world = VanillaRadarFeed.ResolveFollowPlayerPosition(player);
-                return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Selects the nearest radar camera marker in the arrow's direction through the same path
-        /// list navigation uses. False when the origin cannot be projected or no marker qualifies.
-        /// </summary>
-        private static bool TrySelectRadarDirectional(float dirX, float dirY)
-        {
-            IReadOnlyList<CCTVCamera> roster = QuadCameraAssignment.AllAssignedCameras;
-            int rosterCount = roster != null ? roster.Count : 0;
-            if (rosterCount == 0) return false;
-            if (!TryGetCurrentFeedWorldPosition(out Vector3 originWorld)) return false;
-            if (!RadarNavigationProjection.TryProject(originWorld, out Vector2 origin)) return false;
-
-            if (_radarPickBuffer.Length < rosterCount)
-                Array.Resize(ref _radarPickBuffer, Math.Max(rosterCount, _radarPickBuffer.Length * 2));
-
-            CCTVCamera current = GetActiveCamera();
-            bool filtering = RadarFloorTabs.IsFiltering;
-            int selectedRank = RadarFloorTabs.SelectedRank;
-            int count = 0;
-            for (int i = 0; i < rosterCount; i++)
-            {
-                CCTVCamera camera = roster[i];
-                if (camera == null || ReferenceEquals(camera, current)) continue;
-                if (!RadarNavigationProjection.IsCameraRadarCandidate(camera)) continue;
-                if (!RadarNavigationProjection.TryProject(camera.transform.position, out Vector2 pixels)) continue;
-                // Without a floor filter every marker is on the one drawn floor.
-                int rank = filtering ? RadarNavigationProjection.GetCameraFloorRank(camera) : selectedRank;
-                _radarPickBuffer[count++] = new RadarPickCandidate(pixels.x, pixels.y, rank, i);
-            }
-
-            int pick = OperatorRadarNavigation.PickDirectional(
-                origin.x, origin.y, dirX, dirY, _radarPickBuffer, count, selectedRank);
-            if (pick < 0) return false;
-
-            GetNormalFeedCount(out int bodycamCount, out int facilityCount);
+            // Recheck the exact advertised feed. A moving target or changing roster
+            // must never turn a stale click into an unrelated camera switch.
+            int index = RadarCameraSuggestion.Confirm(out var player);
+            if (index < 0) return;
+            GetNormalFeedCount(out int bodycams, out int cameras);
             int global = SurveillanceFeedOrder.ToGlobalIndex(
-                SurveillanceFeedKind.Facility, pick, bodycamCount, facilityCount);
-            return global >= 0 && SelectNormalFeed(global, playFeedback: true);
+                SurveillanceFeedKind.Facility, index, bodycams, cameras);
+            if (global >= 0)
+                SelectNormalFeed(global, true, RadarCameraSuggestion.Suggested, player);
         }
 
         private static bool _radarTargetSyncActive;
@@ -248,39 +188,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnRadarSyncChairExited(PlayerControllerB player)
         {
             _radarTargetSyncActive = false;
-            RadarTargetSync.ClearFollow();
+            RadarTargetSync.Reset();
         }
 
         private static void TickRadarTargetSync()
         {
             if (!IsLocalRadarOperator)
             {
-                if (_radarTargetSyncActive)
-                    OnRadarSyncChairExited(null);
+                if (_radarTargetSyncActive) OnRadarSyncChairExited(null);
                 return;
             }
-
-            if (!_radarTargetSyncActive)
-            {
-                _radarTargetSyncActive = true;
-                if (IsBodycamFeedActive
-                    && OpenBodyCamsCompat.TryGetPlayerAtFeedIndex(ActiveBodycamFeedIndex, out PlayerControllerB selected))
-                    RadarTargetSync.SelectPlayer(selected, IsLocalRadarOperator, RadarSelectionOrigin.Local);
-            }
-
-            RadarObservation observation = RadarTargetSync.Tick(IsLocalRadarOperator, out PlayerControllerB incoming);
-            bool available = incoming != null && OpenBodyCamsCompat.IndexOfPlayer(incoming) >= 0;
-            if (RadarTargetSelection.ShouldApplyIncoming(observation, IsLocalRadarOperator, IsBodycamFeedActive, available))
-                TrySelectBodycamForRadar(incoming);
-        }
-
-        private static void TrySelectBodycamForRadar(PlayerControllerB player)
-        {
-            if (!IsLocalRadarOperator || !IsBodycamFeedActive)
-                return;
-            int index = OpenBodyCamsCompat.IndexOfPlayer(player);
-            if (index >= 0)
-                SelectNormalFeed(index, playFeedback: false, RadarSelectionOrigin.Radar);
+            _radarTargetSyncActive = true;
+            RadarTargetSync.Refresh(_focusedPlayer);
+            if (CctvFeedFraming.Camera != null)
+                CctvFeedFraming.Validate(GetActiveCamera(), VanillaRadarFeed.FollowedPlayer,
+                    CCTVMonitorFeedSync.IsLocalOperator && CCTVMonitorFeedSync.IsFeedCctv);
+            RadarCameraSuggestion.Tick();
         }
 
         private static int GetNormalFeedCount(out int bodycamCount, out int facilityCount)
@@ -316,6 +239,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void InitializeFeedSelection()
         {
+            CctvFeedFraming.Clear();
             ActiveSlot = 0;
             _activeFeedKind = SurveillanceFeedKind.Facility;
             _activeBodycamPlayerSlot = -1;
@@ -354,7 +278,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         private static bool SelectNormalFeed(
-            int globalIndex, bool playFeedback, RadarSelectionOrigin origin = RadarSelectionOrigin.Local)
+            int globalIndex, bool playFeedback, CCTVCamera confirmed = null, PlayerControllerB playerToFrame = null)
         {
             GetNormalFeedCount(out int bodycamCount, out int facilityCount);
             if (!SurveillanceFeedOrder.TryResolve(
@@ -376,24 +300,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return false;
                 _activeFeedKind = SurveillanceFeedKind.Bodycam;
                 _activeBodycamPlayerSlot = playerSlot;
-                RadarTargetSync.SelectPlayer(player, IsLocalRadarOperator, origin);
             }
             else
             {
                 _activeFeedKind = SurveillanceFeedKind.Facility;
                 _activeBodycamPlayerSlot = -1;
-                RadarTargetSync.ClearFollow();
                 QuadCameraAssignment.GoToPage(address.LocalIndex);
             }
 
+            CctvFeedFraming.Clear();
             OpenBodyCamsCompat.SetFocusRenderingActive(IsBodycamFeedActive);
-            if (origin == RadarSelectionOrigin.Local)
-                CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
+            if (confirmed != null && GetActiveCamera() == confirmed && playerToFrame != null)
+            {
+                CctvCameraSweepMotor.NotifyManualControl(confirmed);
+                RadarCameraSuggestion.Frame(confirmed, playerToFrame);
+            }
+            PublishLocalFeedSelection(forceSelection: confirmed != null);
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
             HideCameraScanOverlay();
             PaneHighlight.SetActive(ActiveSlot);
-            SyncCameraAudioProxy();
-            ApplyZoomToActiveCamera();
             BoostStationCameraRenderCadence(0.25f);
 
             bool changed = previousGlobal != globalIndex;
@@ -433,13 +358,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return active != null ? active.ResolvedLabel : "NO CAMERA";
         }
 
-        // Ticks OpenBodyCams while a bodycam feed with remote camera audio is active.
-        private static void TickBodycamAudioFeedLabel()
-        {
-            if (IsBodycamFeedActive && _cameraAudioProxyListener != null && _cameraAudioProxyListener.enabled)
-                OpenBodyCamsCompat.Tick();
-        }
-
         internal static string GetActiveFeedDisplayLabel()
         {
             return GetActiveFeedLabel();
@@ -465,7 +383,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (IsBodycamFeedActive)
                 OpenBodyCamsCompat.Tick();
             RadarOverlay.UpdateHighlights();
-            SyncCameraAudioProxy();
         }
 
         // The zoom rows' hold latches, and whether bound controls re-resolved since the rows were last read.
@@ -497,10 +414,141 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             else if (IsFacilityFeedActive)
             {
                 CCTVCamera camera = GetActiveCamera();
-                if (camera?.Cam == null || camera.IsSecurityBroken) return;
-                _zoomByCamera[camera] = Mathf.Clamp01(GetZoom(camera) + steps * StationZoomInput.CameraStep);
-                ApplyZoom(camera);
+                if (camera?.Cam == null || camera.IsSecurityBroken || camera.IsDynamicFeed) return;
+                CctvFeedFraming.Step(camera, steps);
                 BoostStationCameraRenderCadence();
+                TickLocalOperatorAimSync(forceFlush: false);
+            }
+        }
+
+        internal static void ResetFeedSelectionForOrbit()
+        {
+            _activeFeedKind = SurveillanceFeedKind.Facility;
+            _activeBodycamPlayerSlot = -1;
+            ActiveSlot = 0;
+            ClearZoomState();
+        }
+
+        internal static void ResetBodycamOnUnmannedExit()
+        {
+            if (_activeFeedKind != SurveillanceFeedKind.Bodycam)
+                return;
+
+            _activeFeedKind = SurveillanceFeedKind.Facility;
+            _activeBodycamPlayerSlot = -1;
+            OpenBodyCamsCompat.SetFocusRenderingActive(false);
+            QuadCameraAssignment.RequestWakeAllSlots();
+            CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
+        }
+
+        internal static void PublishLocalFeedSelection(bool forceSelection = false)
+        {
+            if (!CCTVMonitorFeedSync.IsLocalOperator)
+                return;
+
+            if (IsBodycamFeedActive)
+            {
+                CCTVMonitorFeedSync.NotifyLocalFeedSelectionChanged(
+                    ActiveSlot,
+                    SurveillanceFeedKind.Bodycam,
+                    _activeBodycamPlayerSlot,
+                    yawOffsetDeg: 0f,
+                    pitchOffsetDeg: 0f,
+                    zoomFovDeg: 0f);
+                return;
+            }
+
+            CCTVCamera active = GetActiveCamera();
+            CctvFeedFraming.Apply(active);
+            int cameraIndex = active != null ? active.CameraIndex : CCTVFeedStateMessage.UnsetTargetId;
+            float yaw = active != null ? active.YawOffsetDeg : 0f;
+            float pitch = active != null ? active.PitchOffsetDeg : 0f;
+            float fov = active != null && active.Cam != null ? active.Cam.fieldOfView : 0f;
+            CCTVMonitorFeedSync.NotifyLocalFeedSelectionChanged(
+                ActiveSlot,
+                SurveillanceFeedKind.Facility,
+                cameraIndex,
+                yaw,
+                pitch,
+                fov, forceSelection);
+        }
+
+        internal static void TickLocalOperatorAimSync(bool forceFlush)
+        {
+            // Both exit paths flush the wall before releasing the operator claim.
+            if (forceFlush) CctvFeedFraming.ClearTake();
+            if (!IsFocused || !IsFacilityFeedActive || !CCTVMonitorFeedSync.IsLocalOperator)
+                return;
+
+            CCTVCamera active = GetActiveCamera();
+            if (active == null) active = QuadCameraAssignment.GetSignalLostCamera(ActiveSlot);
+            if (active == null) return;
+            CctvFeedFraming.Apply(active);
+            float fov = active.Cam != null ? active.Cam.fieldOfView : 0f;
+            CCTVMonitorFeedSync.TickLocalAimSend(
+                active.CameraIndex,
+                active.YawOffsetDeg,
+                active.PitchOffsetDeg,
+                fov,
+                forceFlush);
+        }
+
+        internal static void ApplyRemoteObserverFeedState(
+            SurveillanceFeedKind feedKind,
+            int feedTargetId)
+        {
+            if (IsFocused)
+                return;
+
+            ActiveSlot = 0;
+            if (feedKind == SurveillanceFeedKind.Bodycam && feedTargetId >= 0)
+            {
+                CctvFeedFraming.Clear();
+                bool changed = _activeFeedKind != SurveillanceFeedKind.Bodycam ||
+                    _activeBodycamPlayerSlot != feedTargetId;
+                _activeFeedKind = SurveillanceFeedKind.Bodycam;
+                _activeBodycamPlayerSlot = feedTargetId;
+                OpenBodyCamsCompat.Tick();
+                if (changed)
+                    CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
+                return;
+            }
+
+            bool wasBodycam = _activeFeedKind != SurveillanceFeedKind.Facility;
+            _activeFeedKind = SurveillanceFeedKind.Facility;
+            _activeBodycamPlayerSlot = -1;
+
+            bool pageChanged = false;
+            if (CctvFeedFraming.Camera != null && CctvFeedFraming.Camera.CameraIndex != feedTargetId)
+                CctvFeedFraming.Clear();
+            if (feedTargetId != CCTVFeedStateMessage.UnsetTargetId)
+            {
+                IReadOnlyList<CCTVCamera> assigned = QuadCameraAssignment.AllAssignedCameras;
+                if (assigned != null)
+                {
+                    for (int i = 0; i < assigned.Count; i++)
+                    {
+                        CCTVCamera candidate = assigned[i];
+                        if (candidate != null && candidate.CameraIndex == feedTargetId)
+                        {
+                            if (QuadCameraAssignment.CurrentPage != i)
+                            {
+                                QuadCameraAssignment.GoToPage(i);
+                                pageChanged = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                CCTVMonitorFeedSync.ApplyObserverLens(GetActiveCamera(), received: true, selection: true);
+            }
+
+            OpenBodyCamsCompat.SetFocusRenderingActive(false);
+            if (wasBodycam || pageChanged)
+            {
+                QuadCameraAssignment.RequestWakeAllSlots();
+                CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
             }
         }
 

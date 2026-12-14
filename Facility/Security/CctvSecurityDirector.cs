@@ -47,6 +47,11 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
+        internal const string BurstReason = "SECURITY BURST";
+        internal const float BurstSeconds = 3f;
+        internal static bool IsBurstAlarmActive => IsTimedAlarmActive && AlarmReason == BurstReason;
+        internal static bool IsDisruptiveAlarmActive => IsTimedAlarmActive && AlarmReason != BurstReason;
+
         public static float AlarmRemainingSeconds
         {
             get
@@ -172,7 +177,7 @@ namespace Y4NGZCompany.Facility.Security
                 _securityAlarmOwnsMainframeAlarm = true;
             }
 
-            TrackAlarmBlackoutState(config);
+            StartAlarmBlackoutIfNeeded(config);
 
             if (isServer)
             {
@@ -220,19 +225,21 @@ namespace Y4NGZCompany.Facility.Security
                     state.ClearAuthoritativeSuspicion();
             }
 
-            ClearAllSightings();
+            ClearAllSightings(resetTrips: false);
         }
 
-        // #1741 Y1: every camera's sighting, lock and trip cooldown, on each state and (host) on the
-        // wire. The carrier skips an empty list, so a clear held every tick writes nothing.
-        private static void ClearAllSightings()
+        // Temporary suppression clears the wire and presentation, but proves no loss of sight.
+        private static void ClearAllSightings(bool resetTrips = true)
         {
             for (int i = 0; i < Cameras.Count; i++)
             {
                 CctvSecurityCameraState state = Cameras[i];
                 if (state == null) continue;
                 state.ClearSighting();
+                if (!resetTrips) continue;
+                state.CountedPlayers = null;
                 state.TripCooldownUntil = 0f;
+                state.RespotCooldownUntil = 0f;
             }
 
             if (!CctvNetworkRole.IsServer()) return;
@@ -319,8 +326,11 @@ namespace Y4NGZCompany.Facility.Security
 
             // Engage edge, evaluated before the timer is written: a refresh while the
             // alarm is still ringing must not re-ping. One ping per alarm episode.
-            bool engaging = !IsTimedAlarmActive;
-            _alarmEndsAt = SecurityTimeSeconds() + config.AlarmDurationSeconds;
+            bool burst = reason == BurstReason;
+            if (burst && IsTimedAlarmActive) return;
+            bool engageSiren = !burst && !IsDisruptiveAlarmActive;
+            float duration = burst ? BurstSeconds : config.AlarmDurationSeconds;
+            _alarmEndsAt = SecurityTimeSeconds() + duration;
             _alarmReason = string.IsNullOrWhiteSpace(reason) ? "SECURITY CAMERA" : reason;
             MainframeSupport activeMainframe = MainframeSupport.Active;
             if (activeMainframe != null)
@@ -343,9 +353,9 @@ namespace Y4NGZCompany.Facility.Security
                 _securityAlarmOwnsMainframeAlarm = false;
             }
             StartAlarmBlackoutIfNeeded(config);
-            CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] Alarm refreshed reason='{_alarmReason}' camera='{source}' duration={config.AlarmDurationSeconds:0.0}s.");
+            CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] Alarm refreshed reason='{_alarmReason}' camera='{source}' duration={duration:0.0}s.");
 
-            if (engaging && hasPingPosition)
+            if (engageSiren && hasPingPosition)
                 CctvAlarmAwarenessPing.EmitForAlarmEngage(pingPosition, source, config);
         }
 
@@ -588,6 +598,7 @@ namespace Y4NGZCompany.Facility.Security
                     state.SightingWindowSeconds = entry.WindowSeconds;
                     state.SightingLockUntil = entry.LockUntil;
                     state.SightingDroneAlert = entry.DroneAlert;
+                    state.ReplicatedExcludedSlots = entry.ExcludedSlots;
                 }
                 else
                 {
@@ -609,7 +620,7 @@ namespace Y4NGZCompany.Facility.Security
             MainframeSupport carrier = MainframeSupport.Active;
             if (carrier != null)
                 carrier.WriteSightingServer(state.CameraIndex, state.SightingOnsetAt, state.SightingWindowSeconds,
-                    state.SightingLockUntil, state.SightingDroneAlert);
+                    state.SightingLockUntil, state.SightingDroneAlert, state.ScanExclusions());
         }
 
         /// <summary>
@@ -636,7 +647,8 @@ namespace Y4NGZCompany.Facility.Security
                 if (state == null || state.CameraComponent != camera) continue;
 
                 state.TripCooldownUntil = cooldownEndsAt > serverNow ? lockUntil : 0f;
-                state.SightingOnsetAt = 0f;
+                state.RespotCooldownUntil = 0f;
+                state.ClearSuspicion();
                 state.SightingLockUntil = lockUntil;
                 state.SightingDroneAlert = droneAlert;
                 PublishSightingServer(state, serverNow);
@@ -703,14 +715,18 @@ namespace Y4NGZCompany.Facility.Security
             RunDetectionSweep(elapsed, now);
         }
 
+        private const float UncountedTripRespotCooldownSeconds = 1.5f;
+
         private static void RunDetectionSweep(float elapsed, float now)
         {
             CctvSecurityConfig config = CctvSecurityConfig.Current;
             bool isServer = CctvNetworkRole.IsServer();
-            // A counted trip opens a grace window in which no camera accrues toward the next one.
-            bool inGrace = isServer && SecurityTripDirector.IsInGraceServer;
-            // #1741 Y1: sightings are server time, so every peer ramps and locks in step.
-            float serverNow = isServer ? SecurityTimeSeconds() : 0f;
+            float serverNow = SecurityTimeSeconds();
+            MainframeSupport carrier = MainframeSupport.Active;
+            // A counted trip opens a grace window in which no camera accrues or lights hostile presentation.
+            bool inGrace = isServer
+                ? SecurityTripDirector.IsInGraceServer
+                : (carrier != null && carrier.GraceEndsAt > serverNow);
             for (int i = 0; i < Cameras.Count; i++)
             {
                 CctvSecurityCameraState state = Cameras[i];
@@ -725,14 +741,22 @@ namespace Y4NGZCompany.Facility.Security
                     continue;
                 }
 
+                bool inCooldownOrLock = state.SightingLockUntil > serverNow ||
+                    (isServer && (state.TripCooldownUntil > serverNow || state.RespotCooldownUntil > serverNow));
+                // Only the host opens a scan. An idle client must not keep warning the player
+                // after a counted sighting's lock expires. A cooling host still observes breaks.
+                bool canScan = !inGrace && !inCooldownOrLock && (isServer || state.SightingOnsetAt > 0f);
+                int excludedBefore = state.CountedPlayers?.Count ?? 0;
                 if (!CctvDetectionProbe.TryFindVisiblePlayer(
-                        state, out GameNetcodeStuff.PlayerControllerB player, out bool sawLocalPlayer))
+                        state, now, canScan, out GameNetcodeStuff.PlayerControllerB player, out bool sawLocalPlayer))
                 {
                     state.ClearPresentationSuspicion();
                     if (isServer)
                     {
-                        // #1741 Y1: the onset ends with the sighting; a lock runs to its grace end.
-                        state.ClearAuthoritativeSuspicion();
+                        if (canScan)
+                            state.DecayDetectionOutOfSight(elapsed);
+                        else
+                            state.ClearAuthoritativeSuspicion();
                         PublishSightingServer(state, serverNow);
                     }
                     continue;
@@ -741,47 +765,76 @@ namespace Y4NGZCompany.Facility.Security
                 state.SetPresentationSuspicion(player, sawLocalPlayer);
                 if (!isServer) continue;
 
+                bool freshOnsetThisSweep = state.SightingOnsetAt <= 0f;
                 state.TrackedPlayer = player;
                 state.IsSuspicious = true;
                 state.LastDetectionAt = now;
-                if (inGrace || state.TripCooldownUntil > serverNow)
-                {
-                    // #1741 Y1: progress is held, but no camera scans in a grace or its own trip
-                    // cooldown, so the onset ends; the camera that tripped keeps its lock.
-                    state.SightingOnsetAt = 0f;
-                    PublishSightingServer(state, serverNow);
-                    continue;
-                }
 
                 // Chameleon-style companion upgrades stretch the detection window per player.
                 float multiplier = CctvSupportApi.ResolveDetectionTimeMultiplier(player);
-                if (state.SightingOnsetAt <= 0f)
+                if (freshOnsetThisSweep)
                 {
-                    // #1741 Y1: one write at the onset, backdated by the progress already held so a
-                    // scan the grace paused resumes where it stopped. An expired lock goes with it.
-                    state.SightingOnsetAt = Mathf.Max(0.001f, serverNow - state.DetectionProgressSeconds * multiplier);
+                    // If partial progress remains from a brief LOS break, resume after the 0.5s warning grace;
+                    // otherwise start a fresh 0.5s warning grace + scan window from serverNow.
+                    float backdate = state.DetectionProgressSeconds > 0f
+                        ? CctvSecurityCameraState.InitialSightingGraceSeconds + state.DetectionProgressSeconds * multiplier
+                        : state.SightingGraceElapsedSeconds;
+                    state.SightingOnsetAt = Mathf.Max(0.001f, serverNow - backdate);
                     state.SightingWindowSeconds = config.DetectionSeconds * multiplier;
                     state.SightingLockUntil = 0f;
                     state.SightingDroneAlert = false;
                     PublishSightingServer(state, serverNow);
                 }
+                else
+                {
+                    // A player can become eligible again while another player's scan continues.
+                    if (excludedBefore != (state.CountedPlayers?.Count ?? 0))
+                        PublishSightingServer(state, serverNow);
+                    float remainingGrace = CctvSecurityCameraState.InitialSightingGraceSeconds - state.SightingGraceElapsedSeconds;
+                    float scanStep = elapsed;
+                    if (remainingGrace > 0f)
+                    {
+                        float graceConsumed = Mathf.Min(remainingGrace, scanStep);
+                        state.SightingGraceElapsedSeconds += graceConsumed;
+                        scanStep -= graceConsumed;
+                    }
 
-                state.DetectionProgressSeconds += elapsed / multiplier;
+                    if (scanStep > 0f)
+                        state.DetectionProgressSeconds += scanStep / multiplier;
+                }
+
                 if (state.DetectionProgressSeconds >= config.DetectionSeconds)
                 {
-                    SecurityTripDirector.ReportCameraDetectionServer(state.CameraComponent, player);
+                    bool counted = SecurityTripDirector.ReportCameraDetectionServer(state.CameraComponent, player);
                     // A meltdown the trip's response started has already cleared every camera.
                     if (IsSecurityDisabled)
                         return;
-                    state.DetectionProgressSeconds = 0f;
+
+                    if (counted)
+                        state.RecordTrip(player);
+                    state.ClearSuspicion();
                     inGrace = SecurityTripDirector.IsInGraceServer;
-                    // #1741 Y1: a counted trip has locked the camera. A trip that did not lock
-                    // restarts the ramp from zero, as the accumulator just did.
-                    if (state.SightingLockUntil <= serverNow)
+                    if (counted && inGrace)
                     {
-                        state.SightingOnsetAt = Mathf.Max(0.001f, serverNow);
+                        // Clear suspicion on sibling cameras already visited earlier in this sweep so
+                        // their red warning cones, HUD arcs, and scan blinks stop on the exact trip tick.
+                        for (int j = 0; j < i; j++)
+                        {
+                            CctvSecurityCameraState sibling = Cameras[j];
+                            if (sibling == null) continue;
+                            sibling.ClearSuspicion();
+                            PublishSightingServer(sibling, serverNow);
+                        }
+                    }
+                    else if (!counted && state.SightingLockUntil <= serverNow)
+                    {
+                        state.RespotCooldownUntil = serverNow + UncountedTripRespotCooldownSeconds;
                         state.SightingLockUntil = 0f;
                         state.SightingDroneAlert = false;
+                        PublishSightingServer(state, serverNow);
+                    }
+                    else if (state.SightingLockUntil <= serverNow)
+                    {
                         PublishSightingServer(state, serverNow);
                     }
                 }
@@ -810,8 +863,7 @@ namespace Y4NGZCompany.Facility.Security
                 if (Cameras[i] != null)
                     Cameras[i].ClearActive();
 
-            // #1741 Y1: no hostile camera is left to scan or hold a lock.
-            ClearAllSightings();
+            ClearAllSightings(resetTrips: IsSecurityDisabled);
             if (!CctvNetworkRole.IsServer()) return;
             MainframeSupport carrier = MainframeSupport.Active;
             if (carrier != null)
@@ -823,20 +875,9 @@ namespace Y4NGZCompany.Facility.Security
             _lastDetectionSweepAt = -1f;
         }
 
-        private static void TrackAlarmBlackoutState(CctvSecurityConfig config)
-        {
-            if (IsTimedAlarmActive)
-            {
-                StartAlarmBlackoutIfNeeded(config);
-            }
-            else
-            {
-            }
-        }
-
         private static void StartAlarmBlackoutIfNeeded(CctvSecurityConfig config)
         {
-            if (!IsTimedAlarmActive) return;
+            if (!IsDisruptiveAlarmActive) return;
             CctvSecurityLightPulse.StartPulse(Mathf.Max(config.AlarmBlackoutSeconds, AlarmRemainingSeconds));
         }
 

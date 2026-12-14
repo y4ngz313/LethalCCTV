@@ -13,9 +13,10 @@ namespace Y4NGZCompany.Facility.Cameras
     /// </summary>
     internal static class CctvLensSightingModel
     {
+        internal const float InitialSightingGraceSeconds = 0.5f;
         internal const float ScanStrobeSlowSeconds = 0.5f;
         internal const float ScanStrobeFastSeconds = 0.12f;
-        internal const int MaxScanTicksPerOnset = 6;
+        internal const int MaxScanTicksPerOnset = 128;
         internal const int ScanTickLayers = 1;
         internal const float ScanTickPitchMin = 1.15f;
         internal const float ScanTickPitchMax = 1.6f;
@@ -23,19 +24,24 @@ namespace Y4NGZCompany.Facility.Cameras
         internal const float LostBlinkOffSeconds = 0.4f;
         internal const int LostBlinkCount = 2;
         internal const float LostSeconds = LostBlinkCount * (LostBlinkOnSeconds + LostBlinkOffSeconds);
-        internal const float LockTonePitch = 0.7f;
+        internal const float LockTonePitch = 1.0f;
         internal const int AlertFlashCount = 3;
         internal const float AlertFlashWhiteSeconds = 0.08f;
         internal const float AlertFlashRedSeconds = 0.08f;
         internal const float AlertBurstSeconds = AlertFlashCount * (AlertFlashWhiteSeconds + AlertFlashRedSeconds);
+        internal const int LockConfirmFlashCount = 2;
+        internal const float LockConfirmFlashWhiteSeconds = 0.06f;
+        internal const float LockConfirmFlashRedSeconds = 0.06f;
+        internal const float LockConfirmBurstSeconds =
+            LockConfirmFlashCount * (LockConfirmFlashWhiteSeconds + LockConfirmFlashRedSeconds);
 
         internal enum SightingMode { Idle, Scanning, Locked, Lost, Alarm }
 
         /// <summary>One lens frame. <see cref="PlayTick"/>, <see cref="PlayLockTone"/> and
         /// <see cref="PlayDroneAlert"/> are edges, true on a single step, and at most one of the two
-        /// lock sounds plays per lock. <see cref="AlertFlashWhite"/> is true only in Locked, on the
-        /// steps the drone alert's burst shows white; <see cref="LensOn"/> stays true for the whole
-        /// lock.</summary>
+        /// lock sounds plays per lock. <see cref="AlertFlashWhite"/> is true on the drone alert's
+        /// 3-flash white burst; <see cref="LockConfirmFlash"/> is true on a plain non-siren lock's
+        /// confirmed-detection flash; <see cref="LensOn"/> stays true for the whole lock.</summary>
         internal struct Frame
         {
             internal SightingMode Mode;
@@ -46,6 +52,7 @@ namespace Y4NGZCompany.Facility.Cameras
             internal bool PlayLockTone;
             internal bool PlayDroneAlert;
             internal bool AlertFlashWhite;
+            internal bool LockConfirmFlash;
         }
 
         internal static SightingMode Resolve(bool alarm, bool locked, bool scanning, bool lostActive)
@@ -56,32 +63,38 @@ namespace Y4NGZCompany.Facility.Cameras
             return lostActive ? SightingMode.Lost : SightingMode.Idle;
         }
 
-        /// <summary>The fraction of the window since the onset, 1 while locked: the rule of
-        /// <c>CctvSecurityCameraState.DetectionProgress01</c>.</summary>
+        /// <summary>The fraction of the scan window after the 0.5s initial warning grace, 1 while
+        /// locked: the rule of <c>CctvSecurityCameraState.DetectionProgress01</c>.</summary>
         internal static float Progress01(float serverNow, float onsetAt, float windowSeconds, float lockUntil)
         {
             if (lockUntil > serverNow) return 1f;
             if (onsetAt <= 0f || windowSeconds <= 0f) return 0f;
-            return Clamp01((serverNow - onsetAt) / windowSeconds);
+            float scanElapsed = serverNow - onsetAt - InitialSightingGraceSeconds;
+            return scanElapsed > 0f ? Clamp01(scanElapsed / windowSeconds) : 0f;
         }
 
         /// <summary>
-        /// Strobe cycles since the onset. The period runs from slow (a) to fast (b) linearly with
-        /// progress p = elapsed / W, so the phase is its integral, W/(b-a) ln((a + (b-a)p)/a), and
-        /// cycles of the fast period past the window.
+        /// Strobe cycles since the onset. The first <see cref="InitialSightingGraceSeconds"/> runs at
+        /// the slow warning period (cycle 0 wakes/chirps immediately on sight), then the period
+        /// accelerates linearly from slow (a) to fast (b) across <paramref name="windowSeconds"/>.
         /// </summary>
         internal static double ScanPhase(float elapsedSeconds, float windowSeconds)
         {
             const double slow = ScanStrobeSlowSeconds;
             const double fast = ScanStrobeFastSeconds;
+            const double graceCycles = InitialSightingGraceSeconds / slow;
             double elapsed = Math.Max(0.0, elapsedSeconds);
+            if (elapsed <= InitialSightingGraceSeconds)
+                return elapsed / slow;
+
+            double scanElapsed = elapsed - InitialSightingGraceSeconds;
             if (windowSeconds <= 0f)
-                return elapsed / fast;
+                return graceCycles + scanElapsed / fast;
 
             double window = windowSeconds;
-            if (elapsed <= window)
-                return window / (fast - slow) * Math.Log((slow + (fast - slow) * (elapsed / window)) / slow);
-            return window / (fast - slow) * Math.Log(fast / slow) + (elapsed - window) / fast;
+            if (scanElapsed <= window)
+                return graceCycles + window / (fast - slow) * Math.Log((slow + (fast - slow) * (scanElapsed / window)) / slow);
+            return graceCycles + window / (fast - slow) * Math.Log(fast / slow) + (scanElapsed - window) / fast;
         }
 
         /// <summary>Lit for the first half of every strobe cycle.</summary>
@@ -101,6 +114,13 @@ namespace Y4NGZCompany.Facility.Cameras
             return burstElapsed % (AlertFlashWhiteSeconds + AlertFlashRedSeconds) < AlertFlashWhiteSeconds;
         }
 
+        /// <summary>Confirmed-detection flash on a plain non-siren lock (when no drone was sent).</summary>
+        internal static bool LockConfirmFlashWhite(float burstElapsed)
+        {
+            if (burstElapsed < 0f || burstElapsed >= LockConfirmBurstSeconds) return false;
+            return burstElapsed % (LockConfirmFlashWhiteSeconds + LockConfirmFlashRedSeconds) < LockConfirmFlashWhiteSeconds;
+        }
+
         internal static float TickPitch(float progress01)
             => ScanTickPitchMin + (ScanTickPitchMax - ScanTickPitchMin) * Clamp01(progress01);
 
@@ -108,9 +128,8 @@ namespace Y4NGZCompany.Facility.Cameras
 
         /// <summary>
         /// One lens's edges across frames: the last scan cycle that ticked, the last lock that
-        /// sounded, the drone alert's burst and when Lost began. The burst and Lost run on this
-        /// peer's local clock from their edge; neither is replicated state. Allocates nothing per
-        /// step.
+        /// sounded, the drone alert's burst, the plain-lock confirmation flash, and when Lost began.
+        /// Lost only triggers after <see cref="SightingMode.Scanning"/> (never 30s after Locked).
         /// </summary>
         internal sealed class Tracker
         {
@@ -123,6 +142,8 @@ namespace Y4NGZCompany.Facility.Cameras
             private float _lostStartedAt;
             private bool _burstActive;
             private float _burstStartedAt;
+            private bool _confirmFlashActive;
+            private float _confirmFlashStartedAt;
 
             /// <summary>The next step adopts whatever it sees, silently.</summary>
             internal void Reset()
@@ -130,6 +151,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 _adopted = false;
                 _lostActive = false;
                 _burstActive = false;
+                _confirmFlashActive = false;
                 _lastMode = SightingMode.Idle;
             }
 
@@ -150,14 +172,14 @@ namespace Y4NGZCompany.Facility.Cameras
                     _adopted = true;
                     _lostActive = false;
                     _burstActive = false;
+                    _confirmFlashActive = false;
                     _scanOnsetAt = scanning ? onsetAt : 0f;
                     _lastTickedCycle = cycle;
                     _tonedLockUntil = locked ? lockUntil : 0f;
                 }
                 else
                 {
-                    if (!alarm && !locked && !scanning
-                        && (_lastMode == SightingMode.Scanning || _lastMode == SightingMode.Locked))
+                    if (!alarm && !locked && !scanning && _lastMode == SightingMode.Scanning)
                     {
                         _lostActive = true;
                         _lostStartedAt = localNow;
@@ -167,9 +189,8 @@ namespace Y4NGZCompany.Facility.Cameras
                     {
                         if (onsetAt != _scanOnsetAt)
                         {
-                            // A new onset, fresh or a resume of held progress, re-arms the counter so
-                            // the current cycle ticks now. Cycles count from the onset, so the cap is
-                            // absolute and a resume only plays the ticks it has left.
+                            // A new onset, fresh or a resume of partial progress, re-arms the counter so
+                            // the current cycle ticks now.
                             _scanOnsetAt = onsetAt;
                             _lastTickedCycle = cycle - 1;
                         }
@@ -191,20 +212,21 @@ namespace Y4NGZCompany.Facility.Cameras
 
                     if (locked && lockUntil != _tonedLockUntil)
                     {
-                        // One sound per lock: the drone alert with its burst when the host sent a
-                        // drone, else the lock tone, which never inherits an older burst. A lock
-                        // that begins under the alarm is taken silently; the siren is already
-                        // speaking for it.
+                        // One sound + flash per non-siren lock: the drone alert with its 3-flash burst
+                        // when the host sent a drone, else the distinct lock cue + confirmation flash.
+                        // A lock that begins under the alarm is taken silently.
                         _tonedLockUntil = lockUntil;
                         _burstActive = !alarm && droneAlert;
+                        _confirmFlashActive = !alarm && !droneAlert;
                         if (_burstActive)
                         {
                             frame.PlayDroneAlert = true;
                             _burstStartedAt = localNow;
                         }
-                        else
+                        else if (_confirmFlashActive)
                         {
-                            frame.PlayLockTone = !alarm;
+                            frame.PlayLockTone = true;
+                            _confirmFlashStartedAt = localNow;
                         }
                     }
                 }
@@ -213,9 +235,11 @@ namespace Y4NGZCompany.Facility.Cameras
                     _lostActive = false;
 
                 frame.Mode = Resolve(alarm, locked, scanning, _lostActive);
-                // The burst belongs to the lock edge: the alarm or the lock's end stops it for good.
+                // Lock flashes belong to the lock edge: the alarm or the lock's end stops them for good.
                 if (_burstActive && (frame.Mode != SightingMode.Locked || localNow - _burstStartedAt >= AlertBurstSeconds))
                     _burstActive = false;
+                if (_confirmFlashActive && (frame.Mode != SightingMode.Locked || localNow - _confirmFlashStartedAt >= LockConfirmBurstSeconds))
+                    _confirmFlashActive = false;
 
                 switch (frame.Mode)
                 {
@@ -225,6 +249,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     case SightingMode.Locked:
                         frame.LensOn = true;
                         frame.AlertFlashWhite = _burstActive && AlertFlashWhite(localNow - _burstStartedAt);
+                        frame.LockConfirmFlash = _confirmFlashActive && LockConfirmFlashWhite(localNow - _confirmFlashStartedAt);
                         break;
                     case SightingMode.Lost:
                         frame.LensOn = LostLensOn(localNow - _lostStartedAt);

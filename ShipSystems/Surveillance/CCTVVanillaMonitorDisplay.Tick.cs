@@ -12,6 +12,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
+        private static ObserverRefresh _observerRefresh;
+
+        private static CCTVCamera _observerCamera;
+
+        internal static void RequestObserverRefresh(CCTVCamera target, bool immediate)
+        {
+            if (_wasMonitorVisible || target == null || !target.IsInteriorFeed) return;
+            if (_observerCamera != target) _observerRefresh = default;
+            _observerCamera = target;
+            _observerRefresh.Request(Time.unscaledTime, immediate);
+        }
+
+        private static bool CanRefreshObserver => _cctvModeActive &&
+            _observerCamera != null && _observerCamera == MonitorFocus.GetActiveCamera() &&
+            CCTVMonitorFeedSync.IsObserverTarget(_observerCamera) &&
+            CCTVShipSystemsBridge.IsShipPowerOnline();
+
+        internal static bool TakeObserverFrame(int slot)
+        {
+            if (slot != MonitorFocus.ActiveSlot || !CanRefreshObserver ||
+                !_observerRefresh.TakeCamera(Time.unscaledTime, Time.frameCount,
+                    NightVisionBaker.MeterPending(slot), out bool meter)) return false;
+            if (meter) NightVisionBaker.RequestFreshMeter(slot);
+            return true;
+        }
+
+        internal static bool IsObserverBake(Camera camera) =>
+            _observerRefresh.IsFinalPass(Time.frameCount) && CanRefreshObserver && _observerCamera.Cam == camera;
+
+        internal static void ObserverBaked() => _observerRefresh.Baked(Time.frameCount);
+
+        internal static bool IsMonitorObservable =>
+            _cctvModeActive &&
+            CCTVShipSystemsBridge.IsShipPowerOnline() &&
+            (MonitorFocus.IsFocused || IsMonitorWorkVisible());
+
         internal static void Tick()
         {
             EnsureDriverDiscoveryRound();
@@ -60,6 +96,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 // A render still queued from a powered frame would repaint over the blank.
                 CancelCompositorRenders();
+                _observerRefresh = default;
                 ApplyMonitorPowerBlank();
                 TickTargetOutlinesTimed(active: false);
                 return;
@@ -93,18 +130,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     "CCTVVanillaMonitorDisplay.BindMaintenance.Diagnostics",
                     maintenanceStepStartedAt);
 
-                maintenanceStepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                maintenanceChanged |= EnsureWorldUiOverlays();
-                RecordBindMaintenanceStep(
-                    "CCTVVanillaMonitorDisplay.BindMaintenance.EnsureWorldUiOverlays",
-                    maintenanceStepStartedAt);
-
-                maintenanceStepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                SuppressVanillaLowerMonitorFeeds();
-                RecordBindMaintenanceStep(
-                    "CCTVVanillaMonitorDisplay.BindMaintenance.SuppressVanillaLowerMonitorFeeds",
-                    maintenanceStepStartedAt);
-
                 long bindStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                 maintenanceStepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                 maintenanceChanged |= BindLeftMonitorTexture();
@@ -131,17 +156,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 maintenanceChanged |= RefreshLeftCameraLabel(now, monitorVisible);
                 RecordBindMaintenanceStep(
                     "CCTVVanillaMonitorDisplay.BindMaintenance.RefreshLeftCameraLabel",
-                    maintenanceStepStartedAt);
-
-                maintenanceStepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (_lowerLeftRoot != null && !_lowerLeftRoot.activeSelf)
-                {
-                    _lowerLeftRoot.SetActive(true);
-                    _lowerLeftRoot.transform.SetAsLastSibling();
-                    maintenanceChanged = true;
-                }
-                RecordBindMaintenanceStep(
-                    "CCTVVanillaMonitorDisplay.BindMaintenance.ReactivateLowerLeftOverlay",
                     maintenanceStepStartedAt);
 
                 if (maintenanceChanged)
@@ -189,13 +203,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // runs in the render callbacks, so it stays at render cadence even when the
             // scheduler delays a request.
             tickStepStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (ShouldRequestCompositor(monitorVisible))
+            if (monitorVisible || !CanRefreshObserver)
+                _observerRefresh = default;
+            if (_observerRefresh.NeedsRepaint(Time.frameCount) && !IsLeftSwitchAnimating(now))
+            {
+                _scheduledMonitorVisible = true;
+                _scheduledAllowRadarWork = false;
+                CctvRenderScheduler.Cancel(CctvRenderClient.RightCompositor);
+                CctvRenderScheduler.Request(CctvRenderClient.LeftCompositor, ResolveCompositorInterval(), true);
+            }
+            else if (ShouldRequestCompositor(monitorVisible))
             {
                 _scheduledMonitorVisible = monitorVisible;
                 _scheduledAllowRadarWork = allowRadarWork;
                 CctvRenderScheduler.Request(
                     CctvRenderClient.LeftCompositor,
                     ResolveCompositorInterval(),
+                    TakeIdleWallCameraFrame() ||
                     _lastCompositorRenderAt <= 0f || _compositorDirty ||
                     IsLeftSwitchAnimating(now) || CctvScreenOutlineOverlay.IsFading);
                 CctvRenderScheduler.Request(
@@ -211,6 +235,79 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             ReportSuppressedUnobservedBindMaintenance(now);
             ReportSuppressedUnobservedRepaints(now);
+            CountIdleWall(now, monitorVisible);
+        }
+
+        /// <summary>
+        /// Unmanned: true once for each idle camera frame the left screen has not asked for yet.
+        /// HDRP renders a camera enabled this frame only after this LateUpdate, so only the
+        /// frames counted by the previous Tick (<c>_idleWallCameraLastTick</c>) are in the feed
+        /// a repaint this frame composites.
+        /// </summary>
+        private static bool TakeIdleWallCameraFrame()
+        {
+            if (MonitorFocus.IsFocused || CCTVMonitorFeedSync.HasOperator ||
+                _idleWallCameraLastTick <= _idleWallCameraRequested)
+                return false;
+            _idleWallCameraRequested = _idleWallCameraLastTick;
+            return true;
+        }
+
+        /// <summary>
+        /// Recon Logging only: while nobody is at the station and the wall is in view, one line
+        /// per 10 s with the idle camera's frames, the left and right compositor repaints and the
+        /// left repaints that showed a camera frame no earlier repaint had shown.
+        /// </summary>
+        private static void CountIdleWall(float now, bool monitorVisible)
+        {
+            long camera = CCTVCameraThrottle.IdleWallFrames;
+            long left = CctvRenderScheduler.GetRenderCount(CctvRenderClient.LeftCompositor);
+            // A repaint first seen here ran in the previous frame's Pump. It composited the feed
+            // HDRP rendered by the end of the frame before that, whose enables the Tick two
+            // frames back had already counted (the throttle enables in Update, before this Tick).
+            if (left != _idleWallLeftSeen)
+            {
+                _idleWallLeftSeen = left;
+                if (_idleWallCameraTwoTicksBack > _idleWallCameraShown)
+                {
+                    _idleWallCameraShown = _idleWallCameraTwoTicksBack;
+                    _idleWallFresh++;
+                }
+            }
+            _idleWallCameraTwoTicksBack = _idleWallCameraLastTick;
+            _idleWallCameraLastTick = camera;
+
+            bool counting = monitorVisible && _cctvModeActive && !MonitorFocus.IsFocused &&
+                            !CCTVMonitorFeedSync.HasOperator &&
+                            SurveillanceBootstrap.Config?.ReconLoggingEnabled?.Value == true;
+            if (!counting)
+            {
+                _idleWallWindowStartedAt = -1f;
+                return;
+            }
+
+            long right = CctvRenderScheduler.GetRenderCount(CctvRenderClient.RightCompositor);
+            if (_idleWallWindowStartedAt < 0f)
+            {
+                _idleWallWindowStartedAt = now;
+                _idleWallWindowCamera = camera;
+                _idleWallWindowLeft = left;
+                _idleWallWindowRight = right;
+                _idleWallWindowFresh = _idleWallFresh;
+                return;
+            }
+            if (now - _idleWallWindowStartedAt < IdleWallReportSeconds)
+                return;
+
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV] Idle wall {now - _idleWallWindowStartedAt:F1}s: cameraFrames={camera - _idleWallWindowCamera} " +
+                $"leftRepaints={left - _idleWallWindowLeft} freshRepaints={_idleWallFresh - _idleWallWindowFresh} " +
+                $"rightRepaints={right - _idleWallWindowRight} idleHz={QuadCameraAssignment.ResolveUnmannedIdleCameraFps():0.##}");
+            _idleWallWindowStartedAt = now;
+            _idleWallWindowCamera = camera;
+            _idleWallWindowLeft = left;
+            _idleWallWindowRight = right;
+            _idleWallWindowFresh = _idleWallFresh;
         }
 
         private static void TickTargetOutlinesTimed(bool active)
@@ -324,8 +421,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// The first render after <c>_lastCompositorRenderAt</c> resets waits for it too:
         /// the _wasMonitorVisible transition and the <c>_lastCompositorRenderAt &lt;= 0f</c>
         /// bypass in Tick make that first observable render immediate while in station focus;
-        /// while unfocused it waits until the shared unfocused floor has passed since
-        /// the last manual render of any client.
+        /// while unfocused it waits until the unfocused floor has passed since that
+        /// compositor's own last render.
         /// </summary>
         private static bool ShouldRequestCompositor(bool monitorVisible)
         {
@@ -362,6 +459,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return MonitorFocus.IsStationCameraFeedInteractionActive
                     ? FocusedCompositorInteractiveIntervalSeconds
                     : FocusedCompositorPassiveIntervalSeconds;
+            if (!CCTVMonitorFeedSync.HasOperator)
+                return CctvRenderQueue.ResolveUnfocusedFloorSeconds(
+                    false, QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
             return VisibleAmbientCompositorIntervalSeconds;
         }
 

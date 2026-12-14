@@ -27,10 +27,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static partial class MonitorFocus
     {
         private const float OVERLAY_CONTEXT_DURATION = 8f;
-        private const float ZOOM_MIN_FOV = 22f;
-        private const float RADAR_INSET_REFRESH_INTERVAL = 0.20f;
-        // Pass B: Matches CCTV_Station_Exit (0.42s crisp vanilla pull-back) with zero pre-delay.
-        private const float STATION_FOCUS_EXIT_SECONDS = 0.42f;
+        // Upgrades#848 A9: 0s wait + 0.45s crisp exit glide (1.00s immediate-curve enter).
+        private const float STATION_FOCUS_EXIT_SECONDS = 0.45f;
         private const float STATION_POSE_SETTLE_RATE = 20f;
         private const float STATION_POSE_SETTLE_TIMEOUT_SECONDS = 1.5f;
         private const float STATION_POSE_SETTLE_POSITION_TOLERANCE_M = 0.01f;
@@ -55,7 +53,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float FOCUS_PLAYER_HUD_REFRESH_INTERVAL = 8.0f;
         private const float STATION_CAMERA_RENDER_BOOST_SECONDS = 0.20f;
         private const float STATION_FOCUS_GAMEPLAY_FAR_CLIP_M = 55f;
-        private const float AUDIO_PROXY_VOICE_REFRESH_INTERVAL = 0.35f;
         private const float FOCUS_MACHINE_LOOP_VOLUME = 0.22f;
         private const string FOCUS_AUDIO_DIR = "Audio";
         private const string FOCUS_MACHINE_LOOP_FILE = "old_machine_mx_2_loop.ogg";
@@ -85,9 +82,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         };
 
         private static LethalCCTVInputActions _inputActions;
-        private static PlayerControllerB _audioListenerPlayer;
-        private static GameObject _cameraAudioProxyRoot;
-        private static AudioListener _cameraAudioProxyListener;
         private static AudioClip _scanSfx;
         private static AudioClip _pingSfx;
         private static AudioClip _rotateSfx;
@@ -99,8 +93,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static AudioSource _focusMachineLoopSource;
         private static bool _providedFocusAudioLoadStarted;
         private static float _nextRotateSfxTime;
-        private static float _nextRadarInsetRefreshTime;
-        private static readonly Dictionary<CCTVCamera, float> _zoomByCamera = new Dictionary<CCTVCamera, float>();
         private static readonly List<FocusHudDimTarget> _focusHudDimTargets = new List<FocusHudDimTarget>(64);
         private static readonly HashSet<int> _focusHudDimTargetIds = new HashSet<int>();
         private static readonly CctvFocusHudHold _focusHudHold = new CctvFocusHudHold();
@@ -112,10 +104,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _focusHudDimActive;
         private static bool _focusHudSceneScanCompleted;
         private static float _stationCameraRenderBoostUntil;
-        private static CCTVCamera _audioProxyCamera;
-        private static GameObject _audioProxyTarget;
-        private static bool _audioProxyFlip;
-        private static float _nextAudioProxyVoiceRefreshAt;
 
         internal static bool IsFocused { get; private set; }
         internal static bool IsEntryPoseSettleActive => _stationPoseSettleActive;

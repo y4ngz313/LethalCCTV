@@ -4,10 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using DunGen;
-using GameNetcodeStuff;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Core;
-using Y4NGZCompany.Core.Compat;
 using LethalCompanyInputUtils.Api;
 using LethalCompanyInputUtils.BindingPathEnums;
 using TMPro;
@@ -22,137 +20,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class MonitorFocus
     {
-        private static void EnsureCameraAudioProxy()
-        {
-            if (_cameraAudioProxyListener != null) return;
-
-            _cameraAudioProxyRoot = new GameObject("LethalCCTV_CameraAudioProxy");
-            if (SurveillanceBootstrap.Instance != null)
-            {
-                _cameraAudioProxyRoot.transform.SetParent(SurveillanceBootstrap.Instance.transform, worldPositionStays: false);
-            }
-            else
-            {
-                UnityEngine.Object.DontDestroyOnLoad(_cameraAudioProxyRoot);
-            }
-            _cameraAudioProxyListener = _cameraAudioProxyRoot.AddComponent<AudioListener>();
-            _cameraAudioProxyListener.enabled = false;
-        }
-
-        private static void SyncCameraAudioProxy()
-        {
-            if (!IsFocused)
-            {
-                RestoreAudioListenerToPlayer();
-                return;
-            }
-
-            CCTVCamera camera = GetActiveCamera();
-            GameObject target;
-            bool flip;
-            if (camera != null)
-            {
-                target = camera.Cam != null ? camera.Cam.gameObject : camera.gameObject;
-                flip = IngamePlayerSettings.Instance != null && IngamePlayerSettings.Instance.flipCamera;
-            }
-            else if (OpenBodyCamsCompat.TryGetFocusAudioTarget(out Transform bodycamTarget))
-            {
-                target = bodycamTarget != null ? bodycamTarget.gameObject : null;
-                // OpenBodyCams' camera transform already owns the selected perspective.
-                flip = false;
-            }
-            else
-            {
-                RestoreAudioListenerToPlayer();
-                return;
-            }
-
-            PlayerControllerB player = GameNetworkManager.Instance != null
-                ? GameNetworkManager.Instance.localPlayerController
-                : null;
-            if (player == null || player.activeAudioListener == null)
-            {
-                return;
-            }
-
-            EnsureCameraAudioProxy();
-            if (target == null)
-            {
-                RestoreAudioListenerToPlayer();
-                return;
-            }
-
-            if (_audioListenerPlayer != player)
-            {
-                RestoreAudioListenerToPlayer();
-                _audioListenerPlayer = player;
-            }
-
-            bool bindingChanged =
-                _audioProxyCamera != camera ||
-                _audioProxyTarget != target ||
-                _audioProxyFlip != flip ||
-                !_cameraAudioProxyListener.enabled ||
-                _cameraAudioProxyRoot.transform.parent != target.transform;
-
-            if (player.activeAudioListener.enabled)
-                player.activeAudioListener.enabled = false;
-
-            if (bindingChanged)
-            {
-                _cameraAudioProxyRoot.transform.SetParent(target.transform, worldPositionStays: false);
-                _cameraAudioProxyRoot.transform.localPosition = Vector3.zero;
-                _cameraAudioProxyRoot.transform.localRotation = Quaternion.identity;
-                if (flip)
-                    _cameraAudioProxyRoot.transform.Rotate(0f, 180f, 0f, Space.Self);
-                _cameraAudioProxyListener.enabled = true;
-                _audioProxyCamera = camera;
-                _audioProxyTarget = target;
-                _audioProxyFlip = flip;
-            }
-
-            if (StartOfRound.Instance != null &&
-                (bindingChanged || Time.unscaledTime >= _nextAudioProxyVoiceRefreshAt))
-            {
-                StartOfRound.Instance.audioListener = _cameraAudioProxyListener;
-                StartOfRound.Instance.UpdatePlayerVoiceEffects();
-                _nextAudioProxyVoiceRefreshAt = Time.unscaledTime + AUDIO_PROXY_VOICE_REFRESH_INTERVAL;
-            }
-        }
-
-        private static void RestoreAudioListenerToPlayer()
-        {
-            PlayerControllerB player = _audioListenerPlayer != null
-                ? _audioListenerPlayer
-                : (GameNetworkManager.Instance != null ? GameNetworkManager.Instance.localPlayerController : null);
-            _audioListenerPlayer = null;
-            _audioProxyCamera = null;
-            _audioProxyTarget = null;
-            _audioProxyFlip = false;
-            _nextAudioProxyVoiceRefreshAt = 0f;
-
-            if (_cameraAudioProxyListener != null)
-            {
-                _cameraAudioProxyListener.enabled = false;
-            }
-            if (_cameraAudioProxyRoot != null && SurveillanceBootstrap.Instance != null)
-            {
-                _cameraAudioProxyRoot.transform.SetParent(SurveillanceBootstrap.Instance.transform, worldPositionStays: false);
-                _cameraAudioProxyRoot.transform.localPosition = Vector3.zero;
-                _cameraAudioProxyRoot.transform.localRotation = Quaternion.identity;
-            }
-
-            if (player != null && player.gameplayCamera != null && player.activeAudioListener != null)
-            {
-                player.ChangeAudioListenerToObject(player.gameplayCamera.gameObject);
-                player.activeAudioListener.enabled = true;
-            }
-            if (StartOfRound.Instance != null)
-            {
-                StartOfRound.Instance.UpdatePlayerVoiceEffects();
-            }
-        }
-
         private static void EnsureFocusSfx()
         {
             _scanSfx ??= CreateScanSweepClip();

@@ -13,17 +13,67 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
+        // One GameObject per switchable piece of left-monitor chrome, indexed by LeftOverlayPart.
+        private static readonly GameObject[] _leftOverlayParts = new GameObject[LeftFeedStyles.PartCount];
+        // The style and lost state the parts last showed; _leftPartsApplied is false until the first apply.
+        private static LeftFeedStyle _leftPartsStyle;
+        private static bool _leftPartsSignalLost;
+        private static bool _leftPartsApplied;
+
+        private static void RegisterLeftOverlayPart(LeftOverlayPart part, GameObject go)
+        {
+            _leftOverlayParts[(int)part] = go;
+        }
+
+        /// <summary>A stretched, registered container for one overlay part.</summary>
+        private static RectTransform CreateLeftOverlayPart(RectTransform parent, string name, LeftOverlayPart part)
+        {
+            GameObject go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(parent, worldPositionStays: false);
+            SetLayerRecursive(go, UiRenderLayer);
+            RectTransform rt = go.GetComponent<RectTransform>();
+            Stretch(rt);
+            RegisterLeftOverlayPart(part, go);
+            return rt;
+        }
+
+        /// <summary>
+        /// Shows exactly the parts <see cref="LeftFeedStyles.Shows"/> lists and tints the feed picture for
+        /// the style; true when that changed anything.
+        /// </summary>
+        private static bool ApplyLeftOverlayParts(LeftFeedStyle style, bool signalLost)
+        {
+            if (_leftPartsApplied && style == _leftPartsStyle && signalLost == _leftPartsSignalLost)
+                return false;
+
+            bool styleChanged = !_leftPartsApplied || style != _leftPartsStyle;
+            _leftPartsApplied = true;
+            _leftPartsStyle = style;
+            _leftPartsSignalLost = signalLost;
+            for (int i = 0; i < _leftOverlayParts.Length; i++)
+            {
+                GameObject part = _leftOverlayParts[i];
+                if (part != null)
+                    part.SetActive(LeftFeedStyles.Shows(style, (LeftOverlayPart)i, signalLost));
+            }
+            if (styleChanged && _slotImages != null && _slotImages.Length > 0 && _slotImages[0] != null)
+                _slotImages[0].color = style == LeftFeedStyle.Type05 ? Type05PictureTint : Color.white;
+            return true;
+        }
+
         private static void CreateLeftCameraLabel(RectTransform canvas)
         {
-            CreateMachineVisionFurniture(canvas, 72f);
+            CreateMachineVisionFurniture(CreateLeftOverlayPart(canvas, "CCTVFacilityStrips", LeftOverlayPart.FacilityStrips), 72f);
             // The physical instruction note overlaps the first 7% of the screen.
             _leftCameraLabel = CreateMachineVisionLabel(canvas, "CCTVCameraLabel", Vector2.up,
                 new Vector2(72f, -14f), new Vector2(510f, 30f), 23f, TextAlignmentOptions.TopLeft);
             _leftCameraLabel.text = "CAM -- / INTERIOR";
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityCaption, _leftCameraLabel.gameObject);
             _leftClockLabel = CreateMachineVisionLabel(canvas, "CCTVClockLabel", Vector2.one,
                 new Vector2(-24f, -44f), new Vector2(160f, 22f), 18f, TextAlignmentOptions.TopRight);
             _leftClockLabel.text = CctvScreenClock.UnavailableText;
             _lastLeftClockText = CctvScreenClock.UnavailableText;
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityClock, _leftClockLabel.gameObject);
         }
 
         private static void CreateLeftRecIndicator(RectTransform canvas)
@@ -32,6 +82,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new Vector2(-24f, -14f), new Vector2(125f, 28f), 22f, TextAlignmentOptions.TopRight);
             _leftRecLabel.text = "+ LIVE";
             _lastLeftRecOn = true;
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityLiveTag, _leftRecLabel.gameObject);
         }
 
         private static void CreateLeftStatusLine(RectTransform canvas)
@@ -40,13 +91,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new Vector2(24f, 6f), new Vector2(380f, 25f), 20f, TextAlignmentOptions.MidlineLeft);
             _leftStatusLabel.text = BuildStatusLineText();
             _lastLeftStatusText = _leftStatusLabel.text;
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityStatus, _leftStatusLabel.gameObject);
             _leftZoomLabel = CreateMachineVisionLabel(canvas, "CCTVZoomLabel", Vector2.right,
                 new Vector2(-24f, 6f), new Vector2(220f, 25f), 20f, TextAlignmentOptions.MidlineRight);
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityZoom, _leftZoomLabel.gameObject);
         }
 
         private static string BuildStatusLineText()
         {
-            if (MonitorFocus.IsBodycamFeedActive) return "LINK STABLE / CREW";
             if (QuadCameraAssignment.GetSignalLostCamera(0) != null) return "SIGNAL LOST";
             CCTVCamera active = QuadCameraAssignment.GetBoundCamera(0);
             return active == null ? "NO FEED" : "LINK STABLE";
@@ -114,6 +166,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             _leftSignalLostRoot = rootGo;
             _leftSignalLostRoot.SetActive(false);
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilitySignalLost, rootGo);
         }
 
         /// <summary>
@@ -171,6 +224,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _leftReticleRoot = new GameObject("CCTVCameraReticle", typeof(RectTransform));
             _leftReticleRoot.transform.SetParent(canvas, worldPositionStays: false);
             SetLayerRecursive(_leftReticleRoot, UiRenderLayer);
+            RegisterLeftOverlayPart(LeftOverlayPart.FacilityReticle, _leftReticleRoot);
 
             RectTransform rt = _leftReticleRoot.GetComponent<RectTransform>();
             rt.anchorMin = new Vector2(0.5f, 0.5f);
@@ -230,15 +284,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVCamera active = MonitorFocus.IsFacilityFeedActive
                 ? QuadCameraAssignment.GetBoundCamera(0)
                 : null;
-            bool nonFacilityFeedActive = MonitorFocus.IsBodycamFeedActive;
             bool changed = RefreshLeftCameraAndPageLabels(active);
-            changed |= RefreshLeftScreenFurniture(now, monitorVisible, active, nonFacilityFeedActive);
+            // The camera whose look the left monitor takes: the bound one, or the slot's lost camera
+            // (a lost feed is bound offline).
+            CCTVCamera shown = active != null
+                ? active
+                : MonitorFocus.IsFacilityFeedActive ? QuadCameraAssignment.GetSignalLostCamera(0) : null;
+            LeftFeedStyle cameraStyle = shown != null && shown.MovingFeed != null ? shown.MovingFeed.Style : LeftFeedStyle.Facility;
+            switch (LeftFeedStyles.For(MonitorFocus.IsBodycamFeedActive, cameraStyle))
+            {
+                case LeftFeedStyle.Bodycam:
+                    changed |= RefreshBodycamReadouts(now, monitorVisible);
+                    break;
+                case LeftFeedStyle.Type05:
+                    changed |= RefreshType05Readouts(now, monitorVisible, shown);
+                    break;
+                default:
+                    changed |= RefreshLeftScreenFurniture(now, monitorVisible, active);
+                    break;
+            }
             return changed;
         }
 
         private static bool RefreshLeftCameraAndPageLabels(CCTVCamera active)
         {
-            if (_leftCameraLabel == null && _leftPageLabel == null)
+            if (_leftCameraLabel == null)
                 return false;
 
             string feed = MonitorFocus.GetActiveFeedDisplayLabel().Replace("CAM_", "CAM ");
@@ -247,24 +317,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     active != null && (active.IsShipHullFeed || active.IsExteriorEntranceFeed),
                     active != null && active.IsDynamicFeed,
                     active != null && CctvTileCullingBypass.HasKnownTile(active.Cam))
-                : MonitorFocus.IsBodycamFeedActive ? "CREW / " + feed : feed;
+                : feed;
             string page = MonitorFocus.GetActiveFeedPageLabel();
             bool layoutChanged = false;
-            if (_leftCameraLabel != null)
+            RectTransform labelRect = _leftCameraLabel.rectTransform;
+            float labelWidth = 510f;
+            float fontSize = 23f;
+            if (!Mathf.Approximately(labelRect.sizeDelta.x, labelWidth))
             {
-                RectTransform labelRect = _leftCameraLabel.rectTransform;
-                float labelWidth = 510f;
-                float fontSize = 23f;
-                if (!Mathf.Approximately(labelRect.sizeDelta.x, labelWidth))
-                {
-                    labelRect.sizeDelta = new Vector2(labelWidth, labelRect.sizeDelta.y);
-                    layoutChanged = true;
-                }
-                if (!Mathf.Approximately(_leftCameraLabel.fontSize, fontSize))
-                {
-                    _leftCameraLabel.fontSize = fontSize;
-                    layoutChanged = true;
-                }
+                labelRect.sizeDelta = new Vector2(labelWidth, labelRect.sizeDelta.y);
+                layoutChanged = true;
+            }
+            if (!Mathf.Approximately(_leftCameraLabel.fontSize, fontSize))
+            {
+                _leftCameraLabel.fontSize = fontSize;
+                layoutChanged = true;
             }
 
             bool labelChanged = !string.Equals(label, _lastLeftCameraLabel, StringComparison.Ordinal);
@@ -275,13 +342,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             bool hadPrevious = !string.IsNullOrEmpty(_lastLeftCameraLabel) || !string.IsNullOrEmpty(_lastLeftPageLabel);
             _lastLeftCameraLabel = label;
             _lastLeftPageLabel = page;
-            if (_leftCameraLabel != null)
-                _leftCameraLabel.text = label;
-            if (_leftPageLabel != null)
-                _leftPageLabel.text = page;
+            _leftCameraLabel.text = label;
             _compositorDirty = true;
-            // The switch flash stays keyed to the camera/page labels alone. Every other
-            // readout below changes on its own schedule — a clock tick or a REC blink
+            // The switch flash stays keyed to the caption and the feed position alone. Every
+            // other readout changes on its own schedule — a clock tick or the REC timer
             // firing this would strobe the feed and, worse, IsLeftSwitchAnimating would
             // then force full-rate compositor renders for 0.18s out of every second.
             if (hadPrevious && _cctvModeActive)
@@ -303,20 +367,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool RefreshLeftScreenFurniture(
             float now,
             bool monitorVisible,
-            CCTVCamera active,
-            bool nonFacilityFeedActive)
+            CCTVCamera active)
         {
-            bool changed = false;
-
             CCTVCamera lost = MonitorFocus.IsFacilityFeedActive ? QuadCameraAssignment.GetSignalLostCamera(0) : null;
             bool signalLost = lost != null;
-            if (signalLost != _lastLeftSignalLost)
-            {
-                _lastLeftSignalLost = signalLost;
-                if (_leftSignalLostRoot != null)
-                    _leftSignalLostRoot.SetActive(signalLost);
-                changed = true;
-            }
+            bool changed = ApplyLeftOverlayParts(LeftFeedStyle.Facility, signalLost);
 
             if (signalLost && _leftSignalLostLabel != null)
             {
@@ -329,7 +384,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
             }
 
-            bool hasFeed = active != null || nonFacilityFeedActive;
+            bool hasFeed = active != null;
             string zoom = BuildZoomText();
             if (_leftZoomLabel != null && _leftZoomLabel.text != zoom)
             {
@@ -424,10 +479,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _leftSwitchFlashImage.gameObject.SetActive(true);
                 _leftSwitchFlashImage.color = new Color(0.82f, 0.86f, 0.82f, 0.58f);
                 _leftSwitchFlashImage.transform.SetAsLastSibling();
-                if (_leftPageLabel != null)
-                    _leftPageLabel.transform.SetAsLastSibling();
                 if (_leftCameraLabel != null)
                     _leftCameraLabel.transform.SetAsLastSibling();
+                // The helmet HUD and the TYPE-05 overlay stay above the flash.
+                if (_bodycamRoot != null)
+                    _bodycamRoot.transform.SetAsLastSibling();
+                if (_type05Root != null)
+                    _type05Root.transform.SetAsLastSibling();
             }
         }
 

@@ -42,6 +42,14 @@ namespace Y4NGZCompany.Facility.Interior
             instance.name = previewName;
             StripPlacementPreview(instance);
             instance.SetActive(true);
+            if (kind == AuthoredInteriorPlacementKinds.Vault)
+            {
+                // The editor saves the anchor. Show the same centre offset used by the authored spawn pass.
+                var anchor = new GameObject(previewName);
+                instance.transform.SetParent(anchor.transform, false);
+                instance.transform.localPosition = Vector3.forward * CompanyStashShelfSlots.CenterShift;
+                return anchor;
+            }
             return instance;
         }
 

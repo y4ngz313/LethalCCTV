@@ -22,6 +22,7 @@ namespace Y4NGZCompany.Facility.Security
             try
             {
                 InteriorSupportSpawner.UpdateRuntime();
+                CompanyStashController.TickPendingClientLootSync();
             }
             catch (System.Exception e)
             {
@@ -114,6 +115,7 @@ namespace Y4NGZCompany.Facility.Security
                 // #1516: first, so a camera pass still staging its props cannot raise CamerasReady
                 // later and refill the registry, shutdown state and alarms this reset clears.
                 SurveillanceBootstrap.CameraSpawner?.CancelStagedPropPass("round-reset");
+                SurveillanceBootstrap.ResetCameraPass();
                 CctvSupportState.ResetRunState();
                 CctvSecurityDirector.ResetRound();
                 // #1741: the responses reset before the profile owner, so their resets still read
@@ -126,6 +128,7 @@ namespace Y4NGZCompany.Facility.Security
                 // #1525 S7b: ship hull feed holders outlive the round (facility holders die with the
                 // interior), so their disabled/broken latches go with the shutdown sets that set them.
                 LethalCCTV.Api.ShipCameraFeeds.ResetRoundState();
+                LethalCCTV.Api.MovingCameraFeeds.ResetRound();
                 InteriorAlarmSpawner.ResetRound();
                 MainframeProtocolDirector.ResetRound();
                 // #716 G4: the keypad overlay is a static singleton holding a canvas parented to
@@ -133,6 +136,7 @@ namespace Y4NGZCompany.Facility.Security
                 // the round that just ended. It had no caller at all, so the stale instance and
                 // its canvas survived into the next round.
                 VaultKeypadOverlay.ResetInstance();
+                CompanyStashController.ResetRoundLootSync();
                 // Was the line immediately after this block in MoonContractState.ResetRunState.
                 InteriorSupportSpawner.ResetRunState();
                 // #1271: the host's queued camera reservations belong to the registry that
@@ -154,6 +158,13 @@ namespace Y4NGZCompany.Facility.Security
                 // #1741 X4: a live mainframe PA ends with the round (or the lobby): the operator here
                 // releases it for everyone and the voice forced 2D here goes back to vanilla.
                 Y4NGZCompany.Facility.Cameras.CctvIntercomPa.ResetRound();
+                // The CCTV station feed sound stops, its forced voices go back to vanilla and its
+                // enemy source caches go with the round.
+                Y4NGZCompany.ShipSystems.Surveillance.CctvFeedSound.ResetRound();
+                Y4NGZCompany.Facility.Mainframe.MainframeActionEffects.ResetRound();
+                Y4NGZCompany.ShipSystems.Surveillance.MainframeCameraFeedViewer.ResetRoundAll();
+                Y4NGZCompany.Facility.Mainframe.MainframeSupport.Active?.ResetRoundOperatorServer();
+                Y4NGZCompany.ShipSystems.Surveillance.CCTVOperatorAnimSync.ResetRound();
                 Y4NGZCompany.Core.Compat.FirstPersonViewCompat.ResetRound();
                 Y4NGZCompany.ShipSystems.Surveillance.CctvCameraTrace.FlushAndResetRound();
             }

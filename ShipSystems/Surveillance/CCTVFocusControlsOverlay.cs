@@ -28,11 +28,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const int KeyLabelLength = 10;
 
         // One row per key cell, in the order BuildText writes the cells. The ping key owns station
-        // interactions and squad outlines; the radar rows are the radar-view key held with another key.
+        // interactions and squad outlines; the crew, suggested camera and zoom rows are the radar-view key
+        // held with another key, and the radar preset key works on its own.
         private static readonly string[] RowNames =
         {
-            "AIM CAMERA", "CAMERA LIST", "CAMERA LIST", "RADAR VIEW", "RADAR CAMERA", "RADAR FLOOR",
-            "CAMERA ZOOM", "RADAR ZOOM", "HACK / SQUAD PING", "WALKIE", "EXIT",
+            "AIM CAMERA", "CAMERA LIST", "CAMERA LIST", "HOLD RADAR", "CYCLE CREW", "VIEW CAMERA",
+            "CAMERA ZOOM", "RADAR ZOOM", "RADAR PRESET", "HACK / SQUAD PING", "WALKIE", "EXIT",
         };
 
         private static readonly FocusAction[] LabelActions =
@@ -188,11 +189,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ? "WHEEL"
                 : Key(FocusAction.ZoomIn) + "/" + Key(FocusAction.ZoomOut);
             string radar = Key(FocusAction.RadarHold);
+            string crew = Is(FocusAction.NavigateLeft, "Left Arrow") && Is(FocusAction.NavigateRight, "Right Arrow")
+                ? "LEFT/RIGHT" : Key(FocusAction.NavigateLeft) + "/" + Key(FocusAction.NavigateRight);
 
             string[] cells =
             {
-                "MOUSE", navigate, page, radar, radar + "+" + navigate, radar + "+" + page,
-                zoom, radar + "+" + zoom, Key(FocusAction.Ping), Key(FocusAction.WalkiePushToTalk) + " HOLD",
+                "MOUSE", navigate, page, radar, radar + "+" + crew,
+                radar + "+" + Key(FocusAction.Ping),
+                zoom, radar + "+" + zoom, Key(FocusAction.RadarZoomPreset), Key(FocusAction.Ping),
+                Key(FocusAction.WalkiePushToTalk) + " HOLD",
                 Key(FocusAction.ExitFocus) + "/" + Key(FocusAction.ExitFocusAlternate),
             };
             int width = 0;

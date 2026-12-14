@@ -12,7 +12,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal static partial class CCTVVanillaMonitorDisplay
     {
-        private const string LowerLeftRootName = "LethalCCTV_LowerLeftCCTVOverlay";
         private const string RigRootName = "LethalCCTV_VanillaMonitorRenderRig";
         // Lower-left large monitor: Cube.001 slot 1, driven by StartOfRound.mapScreen.
         // Lower-right large monitor: Cube.001 slot 2. The separate SingleScreen mesh
@@ -26,14 +25,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const int MonitorRenderScale = 2;
         private const int MonitorRenderWidth = MonitorWidth * MonitorRenderScale;
         private const int MonitorRenderHeight = MonitorHeight * MonitorRenderScale;
-        private const float RadarImageRotationDegrees = 0f;
-        private const float RadarImageScale = 1.0f;
-        // The radar RawImage's logical size on the right monitor. The layout and the operator's
-        // directional pick both read it, so the pick measures angles and distances as the player sees them.
-        internal const float RadarDisplayHeight = (MonitorHeight - 18f - HeatStripBottom - HeatStripHeight - 6f) * RadarImageScale;
-        internal const float RadarDisplayWidth =
-            (MonitorHeight - 18f - HeatStripBottom - HeatStripHeight - 6f) * (MonitorWidth - 36f) / (MonitorHeight - 36f) * RadarImageScale;
-        private const float ProbeIntervalSeconds = 1.0f;
+        // The radar image size on the right monitor.
+        internal const float RadarDisplayHeight = RadarViewRules.MapDisplayHeight;
+        internal const float RadarDisplayWidth = RadarViewRules.MapDisplayWidth;
 
         private static GameObject _rigRoot;
         private static RenderTexture _leftRenderTexture;
@@ -42,17 +36,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Camera _rightCamera;
         private static RawImage[] _slotImages;
         private static RawImage _rightRadarImage;
-        private static TextMeshProUGUI _rightRadarLabel;
+        // Tracked player, camera cue and zoom.
+        private static RadarPolygonGraphic _rightHeaderGlyph;
+        private static RadarPolygonGraphic _rightHeaderGlyphCore;
+        private static TextMeshProUGUI _rightHeaderName;
+        private static TextMeshProUGUI _rightCameraCue;
+        private static RectTransform _rightHeaderPipRow;
+        private static Image[] _rightHeaderPipInners;
+        private static TextMeshProUGUI _rightHeaderZoomWord;
+        // The north mark's arrow, turned toward world +Z on the shown picture.
+        private static RectTransform _rightNorthArrow;
         private static Image _rightHeatStrip;
         private static TextMeshProUGUI _rightHeatStateLabel;
         private static Image[] _rightHeatPips;
         private static Image[] _rightHeatPipEdges;
         private static bool _rightHeatStripSubscribed;
 
-        private static GameObject _lowerLeftRoot;
-        private static RawImage _lowerLeftImage;
         private static TextMeshProUGUI _leftCameraLabel;
-        private static TextMeshProUGUI _leftPageLabel;
         private static Image _leftSwitchFlashImage;
         private static GameObject _leftReticleRoot;
         private static RectTransform _leftTerminalOverlayRoot;
@@ -79,11 +79,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static string _lastLeftStatusText;
         private static string _lastLeftSignalLostText;
         private static bool _lastLeftRecOn;
-        private static bool _lastLeftSignalLost;
-        // A 1 Hz cycle, lit for the first 55% of it. Sampled from Time.unscaledTime,
-        // so it keeps the same phase across a pause and never accumulates drift.
-        private const float RecBlinkPeriodSeconds = 1.0f;
-        private const float RecBlinkOnFraction = 0.55f;
 
         // Bind-once screen takeovers (see ScreenBinding). Both visible lower ship
         // monitors are material slots on Cube.001 in the current vanilla wall:
@@ -92,21 +87,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static readonly ScreenBinding _lowerRightBinding = new ScreenBinding("lower-right");
         private static readonly ScreenBinding _lowerRightAuxBinding = new ScreenBinding("lower-right-aux");
 
-        private static bool _suppressionCaptured;
-        private static bool _levelDescriptionWasEnabled;
-        private static bool _videoReelWasEnabled;
-        private static bool _videoReelWasPlaying;
-        private static bool _mapScreenWasEnabled;
-        private static RawImage _mapScreenRawImage;
-        private static Texture _mapScreenRawImageTexture;
-        private static Graphic[] _lowerLeftSuppressedGraphics;
-        private static bool[] _lowerLeftSuppressedGraphicStates;
-
         private static bool _cctvModeActive;
-        private static float _nextProbeAt;
         // Per-frame Tick reduces to cheap comparisons; everything heavy runs on
-        // these cadences. Maintenance = scene lookups / binding / suppression;
-        // compositor = the two rig camera renders + blit (a CCTV-monitor refresh
+        // these cadences. Maintenance = scene lookups and binding;
+        // compositor = the two rig camera renders (a CCTV-monitor refresh
         // rate, intentionally well below the game framerate), paced and bounded by
         // CctvRenderScheduler.
         private const float BindMaintenanceIntervalSeconds = 1.0f;
@@ -116,12 +100,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float RightFocusedCompositorIntervalSeconds = 0.25f;
         private const float RightFocusedIdleCompositorIntervalSeconds = 0.5f;
         private const float VisibleAmbientCompositorIntervalSeconds = 0.5f;
-        // Cheap ownership reassertion must run every frame. The vanilla lower-left
-        // monitor UI can repaint in Update, and leaving even a short gap lets the
-        // map/video feed flash over CCTV. Expensive compositor renders stay on the
-        // throttled cadence below.
         private const float ReassertIntervalSeconds = 1.0f;
-        private const float FullSuppressionIntervalSeconds = 0.20f;
         private const float FastMaterialVerifyIntervalSeconds = 0.20f;
         private static float _nextBindMaintenanceAt;
         private static StartOfRound _driverSnapshotRound;
@@ -162,7 +141,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _scheduledMonitorVisible;
         private static bool _scheduledAllowRadarWork;
         private static float _nextReassertAt;
-        private static float _nextFullSuppressionAt;
         private static float _nextFastMaterialVerifyAt;
         private static bool _forceFastMaterialVerify;
         private static bool _compositorDirty = true;
@@ -179,15 +157,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static long _suppressedUnobservedRepaints;
         private static float _nextSuppressionReportAt;
         private const float SuppressionReportIntervalSeconds = 30f;
+        // The Recon Logging idle-wall counter (CountIdleWall): the left render count and idle
+        // camera frame counts seen by the last two Ticks, the camera frames the newest repaint
+        // showed, and the 10 s report window.
+        private const float IdleWallReportSeconds = 10f;
+        private static long _idleWallLeftSeen;
+        private static long _idleWallCameraLastTick;
+        private static long _idleWallCameraTwoTicksBack;
+        private static long _idleWallCameraShown;
+        private static long _idleWallFresh;
+        private static float _idleWallWindowStartedAt = -1f;
+        private static long _idleWallWindowCamera;
+        private static long _idleWallWindowLeft;
+        private static long _idleWallWindowRight;
+        private static long _idleWallWindowFresh;
+        // The idle camera frame count the left screen last asked a repaint for.
+        private static long _idleWallCameraRequested;
         private static bool _powerBlanked;
         private static bool _targetOutlinesActive;
         private static bool _diagnosticsDumped;
-        private static bool _loggedWaitingForTarget;
-        private static bool _loggedCreated;
         private static bool _loggedLeftMissing;
         private static bool _loggedRightMissing;
-        private static bool _loggedPinningMapVideo;
-        private static bool _loggedMapCameraFrozenOff;
         private const float LeftSwitchFlashDurationSeconds = 0.075f;
         private const float LeftSwitchTotalDurationSeconds = 0.18f;
 
@@ -873,11 +863,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _nextDriverRediscoveryAt = now + DriverRediscoveryIntervalSeconds;
             }
 
-            // Disable EVERY ManualCameraRenderer that paints this renderer (via mesh
-            // or mesh2) — a single survivor reasserts its camera RT on the very next
-            // Update and wins (TakeoverManager pass E lesson). Scan runs only at bind
-            // time and on the slow rediscovery cadence. The hydraulic door monitor's
-            // MCR never matches our renderers.
+            // Only suspend dedicated drivers. The map driver still feeds the
+            // terminal even when one of these slots displays CCTV.
             private bool DisableDrivers(ManualCameraRenderer[] cameras)
             {
                 // On GeneralImprovements' wall the mesh-identity sweep below is not
@@ -893,7 +880,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 for (int i = 0; i < cameras.Length; i++)
                 {
                     ManualCameraRenderer camera = cameras[i];
-                    if (camera == null || (camera.mesh != _renderer && camera.mesh2 != _renderer))
+                    if (camera == null || (camera.mesh != _renderer && camera.mesh2 != _renderer) || IsSharedMapDriver(camera))
                         continue;
 
                     bool alreadyTracked = false;
@@ -928,7 +915,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             private bool TrackIdentityDriver()
             {
                 ManualCameraRenderer driver = _identityDriver;
-                if (driver == null)
+                if (driver == null || IsSharedMapDriver(driver))
                     return false;
 
                 for (int i = 0; i < _disabledDrivers.Count; i++)

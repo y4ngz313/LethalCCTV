@@ -199,22 +199,7 @@ namespace Y4NGZCompany.Facility.Interior
             Func<bool> shouldYield,
             Action<Tile> onSpawned)
         {
-            var request = new InteriorPlacementRequest
-            {
-                Role = InteriorPlacementRole.MainframeStandingBackToWall,
-                Footprint = FixtureFootprint.Mainframe(GetPrefabBackOffset(_mainframePrefab, 0.34f)),
-                MinEntranceDistance = 36f,
-                AllowEntranceRoom = false,
-                PreferImportantRoom = true,
-                RequireImportantRoomWhenReviewed = false,
-                DisallowHallway = true,
-                RequireWallContact = true,
-                RequireFloorContact = true,
-                RequireBodyClearance = true,
-                RequireReachableInteractionPoint = true,
-                RequirePlayerRoute = true,
-                DebugLabel = "AuthoredMainframe"
-            };
+            var request = FixtureRequest(mainframe: true, authored: true);
 
             bool selectedCanonical = false;
             AuthoredInteriorPlacementPose canonicalPose = default;

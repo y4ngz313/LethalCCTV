@@ -14,6 +14,31 @@ namespace Y4NGZCompany.Bootstrap
         private const string V3BackupSuffix = ".pre-config-v3.bak";
         private const string StationHudBackupSuffix = ".pre-station-hud.bak";
         private const string StashLootBackupSuffix = ".pre-stash-loot.bak";
+        private const string SecurityDefaultsBackupSuffix = ".pre-security-balance.bak";
+        private const string BodycamRenderBackupSuffix = ".pre-bodycam-render.bak";
+
+        private const string ShutdownLadder = "drone,drone+mark,drone+siren,shutdown";
+        private const string MeltdownLadder = "drone,drone+mark,drone+siren,meltdown";
+
+        private static readonly string[] DetectionSecondsKeys =
+        {
+            "Detection Seconds - Unknown Risk",
+            "Detection Seconds - Risk D",
+            "Detection Seconds - Risk C",
+            "Detection Seconds - Risk B",
+            "Detection Seconds - Risk A",
+            "Detection Seconds - Risk S",
+        };
+
+        private static readonly string[] TripResponsesKeys =
+        {
+            "Trip Responses - Risk D",
+            "Trip Responses - Risk C",
+            "Trip Responses - Risk B",
+            "Trip Responses - Risk A",
+            "Trip Responses - Risk S",
+            "Trip Responses - Unknown Risk",
+        };
 
         // #1523 (S2): the old per-mod `[HUD] Hide HUD On CCTV Focus` key is gone; the setting is
         // Y4NGZUI's `[Hide HUD] At Stations`. Y4NGZUI migrates this line's value in its own
@@ -411,7 +436,11 @@ namespace Y4NGZCompany.Bootstrap
                 }
 
                 bool v3Changed = v3Moved > 0 || v3Retired > 0;
-                if (!v2Changed && !v3Changed && !stationHudRetired && !stashPoolChanged)
+                bool securityDefaultsChanged = MigrateSecurityDefaults(current);
+                if (securityDefaultsChanged)
+                    SetRevisionMarker(current, currentOrder, "Security Defaults Revision");
+                bool bodycamRenderChanged = MigrateBodycamRenderDefault(current);
+                if (!v2Changed && !v3Changed && !stationHudRetired && !stashPoolChanged && !securityDefaultsChanged && !bodycamRenderChanged)
                     return;
 
                 // Both backups hold the file as it was on disk when this launch began.
@@ -427,6 +456,12 @@ namespace Y4NGZCompany.Bootstrap
                 string stashLootBackupPath = path + StashLootBackupSuffix;
                 if (stashPoolChanged && !File.Exists(stashLootBackupPath))
                     File.Copy(path, stashLootBackupPath, overwrite: false);
+                string securityDefaultsBackupPath = path + SecurityDefaultsBackupSuffix;
+                if (securityDefaultsChanged && !File.Exists(securityDefaultsBackupPath))
+                    File.Copy(path, securityDefaultsBackupPath, overwrite: false);
+                string bodycamRenderBackupPath = path + BodycamRenderBackupSuffix;
+                if (bodycamRenderChanged && !File.Exists(bodycamRenderBackupPath))
+                    File.Copy(path, bodycamRenderBackupPath, overwrite: false);
 
                 var output = new StringBuilder();
                 for (int sectionIndex = 0; sectionIndex < currentOrder.Count; sectionIndex++)
@@ -457,6 +492,12 @@ namespace Y4NGZCompany.Bootstrap
                 if (stashPoolChanged)
                     logger?.LogInfo(
                         $"[LethalCCTV] Updated the [Company Stashes] Loot Pool setting (a shipped default is replaced by the current default; the retired Heavy Caliber Rounds name becomes Rifle Rounds) and saved backup '{Path.GetFileName(stashLootBackupPath)}'.");
+                if (securityDefaultsChanged)
+                    logger?.LogInfo(
+                        $"[LethalCCTV] Updated shipped security defaults and saved backup '{Path.GetFileName(securityDefaultsBackupPath)}'.");
+                if (bodycamRenderChanged)
+                    logger?.LogInfo(
+                        $"[LethalCCTV] Updated the untouched [Ship Monitor] Bodycam Render Hz default (15 -> 24) and saved backup '{Path.GetFileName(bodycamRenderBackupPath)}'.");
             }
             catch (Exception exception)
             {
@@ -568,6 +609,67 @@ namespace Y4NGZCompany.Bootstrap
 
             pool.Value = value;
             return renamed;
+        }
+
+        // A file without the Bodycam Render Revision marker was last saved by a build that shipped
+        // the 15 Hz bodycam default, so a 15 there is that default and becomes 24. The plugin binds
+        // the marker right after this pass, so a 15 the player sets later stays.
+        private static bool MigrateBodycamRenderDefault(Dictionary<string, Dictionary<string, MigratedValue>> current)
+        {
+            if ((current.TryGetValue(RevisionMarkerSection, out Dictionary<string, MigratedValue> markers) &&
+                 markers.ContainsKey("Bodycam Render Revision")) ||
+                !current.TryGetValue("Ship Monitor", out Dictionary<string, MigratedValue> monitor) ||
+                !monitor.TryGetValue("Bodycam Render Hz", out MigratedValue renderHz) ||
+                renderHz.Value.Trim() != "15")
+                return false;
+
+            renderHz.Value = "24";
+            return true;
+        }
+
+        private static bool MigrateSecurityDefaults(Dictionary<string, Dictionary<string, MigratedValue>> current)
+        {
+            if (current.TryGetValue(RevisionMarkerSection, out var markers) && markers.ContainsKey("Security Defaults Revision"))
+                return false;
+
+            bool changed = false;
+            if (current.TryGetValue("Security Drone", out var drone) &&
+                drone.TryGetValue("Max Alive", out var cap) && cap.Value == "2")
+            {
+                cap.Value = "1";
+                changed = true;
+            }
+
+            if (!current.TryGetValue("Security Systems", out var entries))
+                return changed;
+
+            bool ReplaceSeconds(string key, decimal shipped, string replacement)
+            {
+                if (!entries.TryGetValue(key, out var entry) ||
+                    !decimal.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal seconds) ||
+                    seconds != shipped)
+                    return false;
+
+                entry.Value = replacement;
+                return true;
+            }
+
+            changed |= ReplaceSeconds("Heat Decay Delay Seconds", 60m, "30");
+            foreach (string key in DetectionSecondsKeys)
+                changed |= ReplaceSeconds(key, 1.5m, "2");
+
+            // Burst has its own fixed duration. Alarm Duration Seconds still controls every custom siren.
+            foreach (string key in TripResponsesKeys)
+            {
+                if (entries.TryGetValue(key, out var entry) &&
+                    (entry.Value == ShutdownLadder || entry.Value == MeltdownLadder))
+                {
+                    entry.Value = "warning, investigate, alert, burst";
+                    changed = true;
+                }
+            }
+
+            return changed;
         }
     }
 }

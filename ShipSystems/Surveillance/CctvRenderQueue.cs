@@ -1,21 +1,23 @@
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     /// <summary>
-    /// The request state and per-frame selection behind <c>CctvRenderScheduler</c>
-    /// (#1219 G4, #1433). Unity-free on purpose: the scheduler passes in the frame number,
-    /// the unscaled time and the unfocused floor, and keeps the render callbacks, so the
-    /// regression suite drives this exact policy with a simulated clock.
+    /// The request state and per-frame selection behind <c>CctvRenderScheduler</c>.
+    /// Unity-free on purpose: the scheduler passes in the frame number, the unscaled time and
+    /// the unfocused floor, and keeps the render callbacks, so the regression suite drives this
+    /// exact policy with a simulated clock.
     ///
     /// Per client: a request becomes eligible once its wait has passed since that client's
     /// last render. The wait is the requested cadence, or
-    /// <see cref="DirtyBypassMinIntervalSeconds"/> for a bypass request, raised to the
-    /// unfocused floor. Eligible requests are served oldest-eligible first, ties by client
-    /// index.
+    /// <see cref="DirtyBypassMinIntervalSeconds"/> for a bypass request, raised to
+    /// <see cref="UnfocusedFloorEligibleFraction"/> of the unfocused floor. Eligible requests
+    /// are served oldest-eligible first, ties by client index.
     ///
-    /// Shared (#1433): with a floor above zero, no client is served until the floor has
-    /// passed since the last actual render of any client, so all clients together stay
-    /// within the floor's rate. A floor of zero (the station is in focus) leaves the
-    /// #1219 algorithm unchanged.
+    /// With nobody at the station the floor applies to each client on its own: one client's
+    /// render never holds another back, so the wall can follow every idle camera frame. With
+    /// another player seated (<c>sharedFloor</c>) no client is served until the floor has passed
+    /// since the last render of any client, so all clients together stay within its rate. A
+    /// floor of zero (the station is in focus) leaves only the cadences. At most one render is
+    /// served per frame, whatever the floor.
     /// </summary>
     internal sealed class CctvRenderQueue
     {
@@ -24,6 +26,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// repaint, at most once a second.</summary>
         private const float FrozenFeedFloorSeconds = 1f;
         private const int NotEligible = int.MaxValue;
+        /// <summary>A client is eligible from this share of the unfocused floor. Repaints land
+        /// on frame boundaries, up to a frame past their floor, while the idle camera's clock
+        /// carries its overshoot forward; without this slack a repaint that follows the camera
+        /// falls further behind each period until it misses camera frames.</summary>
+        internal const float UnfocusedFloorEligibleFraction = 0.9f;
 
         private struct ClientState
         {
@@ -36,8 +43,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         private readonly ClientState[] _clients;
-        private float _lastAnyRenderAt = float.NegativeInfinity;
         private int _markedFrame = int.MinValue;
+        private int _renderedFrame = int.MinValue;
+        private float _lastAnyRenderAt = float.NegativeInfinity;
 
         internal CctvRenderQueue(int clientCount)
         {
@@ -102,7 +110,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// only, so calling again after a callback that rendered nothing picks the
         /// next-oldest request already eligible this frame.
         /// </summary>
-        internal int SelectForFrame(float now, int frame, float unfocusedFloorSeconds)
+        internal int SelectForFrame(float now, int frame, float unfocusedFloorSeconds, bool sharedFloor)
         {
             if (frame != _markedFrame)
             {
@@ -111,7 +119,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     MarkEligible(ref _clients[i], now, frame, unfocusedFloorSeconds);
             }
 
-            if (unfocusedFloorSeconds > 0f && now - _lastAnyRenderAt < unfocusedFloorSeconds)
+            if (_renderedFrame == frame)
+                return -1;
+            if (sharedFloor && unfocusedFloorSeconds > 0f && now - _lastAnyRenderAt < unfocusedFloorSeconds)
                 return -1;
 
             int chosen = SelectOldestEligible();
@@ -127,7 +137,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>Records the outcome of the render callback for a client returned by
         /// <see cref="SelectForFrame"/>. A callback that rendered nothing spends neither the
-        /// client's cadence nor the shared floor.</summary>
+        /// client's cadence nor the frame's render.</summary>
         internal void Complete(int client, float now, bool rendered)
         {
             if (!rendered)
@@ -136,6 +146,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ref ClientState state = ref _clients[client];
             state.LastRenderAt = now;
             state.Renders++;
+            _renderedFrame = _markedFrame;
             _lastAnyRenderAt = now;
         }
 
@@ -146,8 +157,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float wait = state.Bypass
                 ? DirtyBypassMinIntervalSeconds
                 : state.CadenceSeconds;
-            if (wait < floorSeconds)
-                wait = floorSeconds;
+            float floor = floorSeconds * UnfocusedFloorEligibleFraction;
+            if (wait < floor)
+                wait = floor;
             if (now - state.LastRenderAt >= wait)
                 state.EligibleSinceFrame = frame;
         }

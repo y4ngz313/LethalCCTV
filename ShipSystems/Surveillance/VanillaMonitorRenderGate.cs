@@ -21,8 +21,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// camera culling the screen (ship cams, CCTV) satisfies, and GeneralImprovements and
     /// OpenBodyCams flip the map result back on while the terminal canvas is active. This
     /// postfix runs after both and only ever turns a true result into false: when the local
-    /// player is not at the terminal, not at the CCTV station, and no screen showing that
-    /// camera is inside the local view camera's frustum within 20 m
+    /// player has no direct consumer and no screen showing that camera is inside
+    /// the local view camera's frustum within 20 m
     /// (<see cref="VanillaMonitorRenderGatePolicy"/>).
     ///
     /// Only <c>StartOfRound.mapScreen</c> (MapCamera and its HeadMountedCamera),
@@ -172,8 +172,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 RefreshVisibility(startOfRound, now);
 
             bool inTerminalMenu = player != null && player.inTerminalMenu;
+            bool displacedMap = slot == MapSlot && CCTVVanillaMonitorDisplay.ReplacesMapSurface(__instance);
+            // Preserve explicit camera overrides and non-map views used by other mods.
+            bool externalView = displacedMap && (__instance.overrideRadarCameraOnAlways ||
+                __instance.cam != __instance.mapCamera || MonitorFocus.IsBodycamFeedActive);
             if (VanillaMonitorRenderGatePolicy.AllowsRender(
-                    gateEnabled, _viewKnown[slot], inTerminalMenu, MonitorFocus.IsFocused, _surfaceViewed[slot]))
+                    gateEnabled, _viewKnown[slot], inTerminalMenu, MonitorFocus.IsFocused, _surfaceViewed[slot],
+                    displacedMap, externalView))
             {
                 // The skipped count restarts cleanly the next time the gate holds this slot.
                 _shadowElapsed[slot] = 0f;
@@ -266,7 +271,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (renderer == null)
                         continue;
 
-                    TestSurface(renderer.mesh, slot, viewPosition);
+                    // The covered wall slot no longer consumes the map. Still
+                    // test mesh2, actual texture users (including GI duplicates)
+                    // and the terminal just as for an uncovered map.
+                    if (slot == MapSlot && CCTVVanillaMonitorDisplay.ReplacesMapSurface(renderer))
+                        _viewKnown[slot] = true;
+                    else
+                        TestSurface(renderer.mesh, slot, viewPosition);
                     TestSurface(renderer.mesh2, slot, viewPosition);
                     // Read live: GI resizes the targets, OBC swaps them, SwitchCameraView
                     // can change cam.

@@ -19,8 +19,8 @@ namespace LethalCCTV
     // Core 1.0.14 supplies Outline.opacity, which carries the halo's pop-in and fade (docs/CCTV_OPERATIONS.md "Outline effect");
     // Core 1.0.16 supplies BindingLabel, which names the player's bound keys in every CCTV prompt;
     // Core 1.0.17 supplies HudRoundEndCard.Encloses, which keeps the station focus off the round-end card;
-    // Core 1.0.19 supplies FacilityMeltdownCompat.TryStartMeltdown, which the meltdown trip response calls.
-    [BepInDependency(CorePlugin.PluginGuid, "1.0.19")]
+    // Core 1.0.21 supplies architectural backing validation for floor fixtures.
+    [BepInDependency(CorePlugin.PluginGuid, "1.0.21")]
     [BepInDependency("com.y4ngz.interactions", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.rune580.LethalCompanyInputUtils", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.sigurd.csync", BepInDependency.DependencyFlags.HardDependency)]
@@ -59,20 +59,25 @@ namespace LethalCCTV
     {
         public const string PluginGuid = "com.y4ngz.company.lethalcctv";
         public const string PluginName = "LethalCCTV";
-        public const string PluginVersion = "1.3.9";
+        public const string PluginVersion = "1.3.11";
 
         /// <summary>
         /// This build's wire-protocol revision for the module handshake. Covers
         /// camera shutdown, coded facility-device commands, the six CCTV named-message channels and
         /// the MainframeSupport spawn payload. Bump on a payload or authority change independently
-        /// of <see cref="PluginVersion"/>. 9: <c>y4ngz_cctv_feed_v1</c> carries the 3-state monitor
+        /// of <see cref="PluginVersion"/>. 11 adds excluded slots to sightings, an incident cue ClientRpc and distinguishes
+        /// a three-second burst from a disruptive alarm in the replicated reason code.
+        /// 10: <c>y4ngz_cctv_feed_v1</c> adds feed kind/target and
+        /// quantized pan/tilt/zoom fields, <c>y4ngz_cctv_anim_v1</c> adds mainframe target network id,
+        /// and <c>MainframeSupport</c> adds operator occupancy and profile grace network variables.
+        /// 9: <c>y4ngz_cctv_feed_v1</c> carries the 3-state monitor
         /// mode (Vanilla/Cctv/Off) so all peers stay synchronized on bezel monitor power cycles.
         /// 8: MainframeSupport no longer has the scrap scan total
         /// network variable, so its later variables sit one place earlier. 7: each entry of
         /// MainframeSupport's camera sighting list carries the drone alert flag, and the Security
         /// Drone's shock is the five charge, cancel, zap, spotted and launch ClientRpcs.
         /// </summary>
-        public const int CctvProtocolRevision = 9;
+        public const int CctvProtocolRevision = 11;
 
         public static LethalCCTVPlugin Instance { get; private set; }
 

@@ -60,6 +60,11 @@ namespace Y4NGZCompany.Facility.Security
                     }
                 }
 
+                // A combination requests at most one dispatch and one timed alarm.
+                if (kinds.Contains(SecurityResponseKind.Drone))
+                    kinds.Remove(SecurityResponseKind.Investigate);
+                if (kinds.Contains(SecurityResponseKind.Siren))
+                    kinds.Remove(SecurityResponseKind.Burst);
                 if (kinds.Remove(SecurityResponseKind.Meltdown))
                 {
                     kinds.Remove(SecurityResponseKind.Shutdown);
@@ -85,23 +90,9 @@ namespace Y4NGZCompany.Facility.Security
 
         private static bool TryParseKind(string name, out SecurityResponseKind kind)
         {
-            if (string.Equals(name, "drone", StringComparison.OrdinalIgnoreCase))
-                kind = SecurityResponseKind.Drone;
-            else if (string.Equals(name, "mark", StringComparison.OrdinalIgnoreCase))
-                kind = SecurityResponseKind.Mark;
-            else if (string.Equals(name, "siren", StringComparison.OrdinalIgnoreCase))
-                kind = SecurityResponseKind.Siren;
-            else if (string.Equals(name, "shutdown", StringComparison.OrdinalIgnoreCase))
-                kind = SecurityResponseKind.Shutdown;
-            else if (string.Equals(name, "meltdown", StringComparison.OrdinalIgnoreCase))
-                kind = SecurityResponseKind.Meltdown;
-            else
-            {
-                kind = default;
-                return false;
-            }
-
-            return true;
+            // Enum.TryParse also accepts numbers and comma lists. Only named responses are valid.
+            return Enum.TryParse(name, true, out kind) &&
+                   string.Equals(Enum.GetName(typeof(SecurityResponseKind), kind), name, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool ContainsIgnoreCase(List<string> values, string value)

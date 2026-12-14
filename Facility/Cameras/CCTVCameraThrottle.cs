@@ -23,6 +23,12 @@ namespace Y4NGZCompany.Facility.Cameras
         private float _elapsed;
         private bool _pendingWake;
         private float _pendingWakeAt;
+        // The last resolved interval was the unmanned idle rate of the slot that feeds the wall.
+        private bool _idleWall;
+
+        /// <summary>Frames the wall's camera rendered at the unmanned idle rate (no operator
+        /// anywhere, the CCTV feed up on the wall).</summary>
+        internal static long IdleWallFrames { get; private set; }
 
         internal void Configure(Camera cam, int slot, float activeFps, float inactiveFps, float idleFps)
         {
@@ -56,14 +62,19 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             }
 
-            // The physical wall is intentionally blank outside focus mode, unless
-            // we're an observer watching the operator's replicated CCTV feed on a
-            // locally-visible monitor wall (y4ngz313/Y4NGZCompany#533 — observers
-            // used to see a black monitor because their facility cameras never
-            // woke up).
+            // A hidden wall wakes only for the meter and the finished still.
+            if (!CCTVVanillaMonitorDisplay.IsMonitorLocallyVisible &&
+                CCTVVanillaMonitorDisplay.TakeObserverFrame(_slot))
+            {
+                _pendingWake = false;
+                _elapsed = 0f;
+                _cam.enabled = true;
+                return;
+            }
             bool observingRemoteFeed = CCTVVanillaMonitorDisplay.IsCctvModeActive &&
                                         CCTVVanillaMonitorDisplay.IsMonitorLocallyVisible;
-            if (!MonitorFocus.IsFocused && !observingRemoteFeed)
+            bool mainframeViewing = MainframeCameraFeedViewer.IsViewedCamera(_cam);
+            if (!MonitorFocus.IsFocused && !observingRemoteFeed && !mainframeViewing)
             {
                 if (_cam.enabled) _cam.enabled = false;
                 _pendingWake = false;
@@ -72,7 +83,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             }
 
-            float interval = ResolveCurrentInterval();
+            float interval = MainframeCameraFeedModel.ResolveThrottleInterval(ResolveCurrentInterval(), mainframeViewing);
             if (interval <= 0f)
             {
                 if (_cam.enabled) _cam.enabled = false;
@@ -94,6 +105,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 _pendingWakeAt = 0f;
                 _cam.enabled = true;
                 _elapsed = 0f;
+                CountIdleWallFrame();
                 return;
             }
 
@@ -102,6 +114,7 @@ namespace Y4NGZCompany.Facility.Cameras
             {
                 _cam.enabled = true;
                 _elapsed -= interval;
+                CountIdleWallFrame();
             }
             else
             {
@@ -109,10 +122,23 @@ namespace Y4NGZCompany.Facility.Cameras
             }
         }
 
+        private void CountIdleWallFrame()
+        {
+            if (_idleWall)
+                IdleWallFrames++;
+        }
+
         private float ResolveCurrentInterval()
         {
-            if (MonitorFocus.IsFocused && !MonitorFocus.IsFacilityFeedActive)
+            _idleWall = false;
+            if (CctvFeedSyncAuthority.ShouldThrottleSuppressFacilityCameras(
+                    MonitorFocus.IsFacilityFeedActive,
+                    MonitorFocus.IsFocused,
+                    CCTVMonitorFeedSync.HasOperator,
+                    CCTVVanillaMonitorDisplay.IsCctvModeActive))
+            {
                 return 0f;
+            }
 
             // Local operators drive their own MonitorFocus.ActiveSlot; observers
             // have no local focus, so key off the operator's replicated slot
@@ -137,7 +163,8 @@ namespace Y4NGZCompany.Facility.Cameras
                     // Fall back to slot 0 when no slot was ever reported (fresh
                     // round, late joiner) — that is the slot the wall binds first.
                     int idleSlot = effectiveActiveSlot >= 0 ? effectiveActiveSlot : 0;
-                    return _slot == idleSlot ? _idleInterval : 0f;
+                    _idleWall = _slot == idleSlot;
+                    return _idleWall ? _idleInterval : 0f;
                 }
 
                 if (!activeSlot)

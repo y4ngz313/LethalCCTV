@@ -18,14 +18,8 @@ namespace Y4NGZCompany.Facility.Security
             return new System.Random(seed).NextDouble() * 100.0 < chancePercent;
         }
 
-        /// <summary>The highest heat tier a landing may reach: 2 with stashes off or at most one stash,
-        /// 3 with two, 4 with three or more.</summary>
-        public static int CapTierForStashCount(int spawnedStashes, bool stashesEnabled)
-        {
-            if (!stashesEnabled || spawnedStashes <= 1)
-                return 2;
-
-            return spawnedStashes == 2 ? 3 : 4;
-        }
+        /// <summary>The highest heat tier an active landing may reach: always 4 (100% full heat),
+        /// uncapped across all spawned stash counts (#2226 D4).</summary>
+        public static int CapTierForStashCount(int spawnedStashes, bool stashesEnabled) => 4;
     }
 }

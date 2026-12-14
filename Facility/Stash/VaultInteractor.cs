@@ -14,8 +14,8 @@ namespace Y4NGZCompany.Facility.Stash
     public sealed class VaultInteractor : MonoBehaviour
     {
         public MiniVault Vault;
-        // Player-facing label. "Company Stash" is the one name this fixture goes by.
-        public string DisplayName = "COMPANY STASH";
+        // Player-facing label. "Storage Locker" is the one name this fixture goes by.
+        public string DisplayName = StorageLockerLabels.SingularUpper;
         public float InteractRadius = 2.4f;
 
         private Transform _localPlayerTransform;
@@ -81,15 +81,15 @@ namespace Y4NGZCompany.Facility.Stash
                     _promptApplied = true;
                 }
 
-                // The fixture is called the Company Stash everywhere a player can see it (scan node,
-                // terminal codes, config), so the prompt names it too rather than naming its keypad.
+                // The fixture is called the Storage Locker everywhere a player can see it (scan node,
+                // terminal codes, CCTV feed), so the prompt names it too rather than naming its keypad.
                 // The game does not key-substitute a HUD control tip, so the prompt carries the
                 // bound Interact key itself and is written straight to the line.
                 string token = BindingLabel.Token(Interact());
                 if (!ReferenceEquals(token, _promptToken))
                 {
                     _promptToken = token;
-                    _prompt = "Open Company Stash : " + token;
+                    _prompt = StorageLockerLabels.OpenInteractVerb + " : " + token;
                 }
                 if (!string.Equals(hud.controlTipLines[0].text, _prompt, StringComparison.Ordinal))
                     hud.controlTipLines[0].text = _prompt;

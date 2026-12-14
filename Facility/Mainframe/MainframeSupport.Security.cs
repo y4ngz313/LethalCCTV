@@ -33,11 +33,13 @@ namespace Y4NGZCompany.Facility.Mainframe
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private NetworkVariable<int> _profileTierCode = new NetworkVariable<int>(UnknownProfileTierCode,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
-        private NetworkVariable<int> _profileCapTier = new NetworkVariable<int>(2,
+        private NetworkVariable<int> _profileCapTier = new NetworkVariable<int>(4,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private NetworkVariable<int> _profileTrips = new NetworkVariable<int>(0,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private NetworkVariable<float> _profileHeat = new NetworkVariable<float>(0f,
+            NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+        private NetworkVariable<float> _profileGraceEndsAt = new NetworkVariable<float>(0f,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
         private NetworkVariable<bool> _profileShutdown = new NetworkVariable<bool>(false,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
@@ -74,6 +76,7 @@ namespace Y4NGZCompany.Facility.Mainframe
         internal bool ShutdownDoorsLocked => _shutdownDoorsLocked.Value;
         internal int MarkedPlayerIndex => _markedPlayer.Value;
         internal float MarkEndsAt => _markEndsAt.Value;
+        internal float GraceEndsAt => _profileGraceEndsAt.Value;
 
         // Indexed reads only: a foreach over a NetworkList boxes its enumerator.
         internal int SightingCount => _sightings.Count;
@@ -103,6 +106,14 @@ namespace Y4NGZCompany.Facility.Mainframe
             if (_profileHeat.Value != heat) _profileHeat.Value = heat;
             if (_profileShutdown.Value != p.Shutdown) _profileShutdown.Value = p.Shutdown;
             if (_profileSecurityOff.Value != p.SecurityOff) _profileSecurityOff.Value = p.SecurityOff;
+        }
+
+        internal void WriteGraceEndsAtServer(float graceEndsAt)
+        {
+            if (!IsServer) return;
+            float clamped = Mathf.Max(0f, graceEndsAt);
+            if (_profileGraceEndsAt.Value != clamped)
+                _profileGraceEndsAt.Value = clamped;
         }
 
         internal SecurityProfile ReadProfile()
@@ -195,7 +206,8 @@ namespace Y4NGZCompany.Facility.Mainframe
 
         /// <summary>#1741 Y1: one camera's sighting, at most one list write and none when nothing
         /// changed. No onset and no lock removes the camera's entry.</summary>
-        internal void WriteSightingServer(int cameraIndex, float onsetAt, float windowSeconds, float lockUntil, bool droneAlert)
+        internal void WriteSightingServer(int cameraIndex, float onsetAt, float windowSeconds, float lockUntil, bool droneAlert,
+            ulong excludedSlots = 0)
         {
             // A NetworkList write before spawn has no owning behaviour to check permission against.
             if (!IsSpawned || !IsServer) return;
@@ -207,7 +219,7 @@ namespace Y4NGZCompany.Facility.Mainframe
                 return;
             }
 
-            var entry = new CctvSightingEntry(cameraIndex, onsetAt, windowSeconds, lockUntil, droneAlert);
+            var entry = new CctvSightingEntry(cameraIndex, onsetAt, windowSeconds, lockUntil, droneAlert, excludedSlots);
             if (index < 0)
                 _sightings.Add(entry);
             else if (!_sightings[index].Equals(entry))

@@ -37,6 +37,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // profiles treat this as the highest-priority target.
         public readonly Vector3 FocusTarget;
         public readonly bool HasFocusTarget;
+        public readonly bool RequireFocus;
 
         public CameraSemanticContext(
             CameraTileShape shape,
@@ -53,7 +54,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             Vector3 longAxis,
             IReadOnlyList<DoorwayFact> doorways,
             Vector3 focusTarget,
-            bool hasFocusTarget)
+            bool hasFocusTarget, bool requireFocus = false)
         {
             Shape = shape;
             RoomCenter = roomCenter;
@@ -61,6 +62,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             Doorways = doorways ?? s_emptyDoorways;
             FocusTarget = focusTarget;
             HasFocusTarget = hasFocusTarget;
+            RequireFocus = hasFocusTarget && requireFocus;
         }
 
         private static readonly DoorwayFact[] s_emptyDoorways = new DoorwayFact[0];
@@ -79,7 +81,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             return Build(tile, box, null);
         }
 
-        public static CameraSemanticContext Build(Tile tile, Bounds box, Vector3? focusTarget)
+        public static CameraSemanticContext Build(Tile tile, Bounds box, Vector3? focusTarget, bool requireFocus = false)
         {
             Vector3 focus = focusTarget ?? Vector3.zero;
             bool hasFocus = focusTarget.HasValue;
@@ -91,7 +93,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                     LongAxisFromBounds(box, Quaternion.identity),
                     null,
                     focus,
-                    hasFocus);
+                    hasFocus, requireFocus);
             }
 
             TilePlacementData placement = tile.Placement;
@@ -112,7 +114,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             }
 
             CameraTileShape shape = ClassifyShape(doorways, placement, box);
-            return new CameraSemanticContext(shape, roomCenter, longAxis, doorways, focus, hasFocus);
+            return new CameraSemanticContext(shape, roomCenter, longAxis, doorways, focus, hasFocus, requireFocus);
         }
 
         private static CameraTileShape ClassifyShape(List<DoorwayFact> doorways, TilePlacementData placement, Bounds box)

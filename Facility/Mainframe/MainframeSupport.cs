@@ -41,6 +41,7 @@ namespace Y4NGZCompany.Facility.Mainframe
             "SECURITY CAMERA",
             "CAMERA SABOTAGE",
             "SECURITY EVENT",
+            Security.CctvSecurityDirector.BurstReason,
         };
 
         public bool IsHacked => _isHacked.Value;
@@ -115,6 +116,14 @@ namespace Y4NGZCompany.Facility.Mainframe
         {
             if (!IsServer || !IsPhysicalMainframe) return;
             Y4NGZCompany.Facility.Security.CctvSecurityDirector.SilenceSecurityAlarm();
+        }
+
+        // A local chirp is a transient event. Joining peers inherit heat and timers only.
+        [ClientRpc]
+        internal void IncidentCueClientRpc(Vector3 position, bool alert)
+        {
+            if (IsSpawned && Active == this)
+                Security.CctvIncidentAudio.Play(this, position, alert);
         }
 
         internal void SetAlarmServerSide(bool on)

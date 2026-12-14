@@ -32,14 +32,7 @@ namespace Y4NGZCompany.Facility.Security
     /// species allow-list, or a repeating lure. Any of those is the hard-coded pathing the
     /// design rejected.
     ///
-    /// Multiplayer: enemy AI is host-authoritative in Lethal Company - clients run
-    /// presentation-only copies whose destinations are replicated from the host - so noise
-    /// only changes behaviour when the host's instances hear it. The ping is therefore raised
-    /// on the host only (its one caller, <c>CctvSecurityDirector.SoundAlarm</c>, which both
-    /// <see cref="CctvSecurityDirector.RefreshAlarmTimer"/> and <see cref="CctvSecurityDirector.SoundAlarmAt"/>
-    /// reach, returns off the host) and needs no replication of its own.
-    /// Clients are not missing a cue: the alarm siren and lights they already hear and see
-    /// are the player-facing half of the same event.
+    /// Both the localized alert and the configurable alarm ping originate on the host.
     /// </summary>
     internal static class CctvAlarmAwarenessPing
     {
@@ -124,6 +117,8 @@ namespace Y4NGZCompany.Facility.Security
                     $"[MoonContracts.CctvSecurity] AWARENESS_PING follow-up emitted range={range:0.#}m loudness={loudness:0.00}.");
             }
         }
+
+        internal static bool EmitLocalAlert(Vector3 position) => Emit(position, 16f, 0.9f);
 
         private static bool Emit(Vector3 position, float range, float loudness)
         {

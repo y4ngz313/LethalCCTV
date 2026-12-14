@@ -70,10 +70,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             public readonly float DoorwayVisibilityScore;
             public readonly float RoomFramingScore;
             public readonly string AimProfile;
-            // Doorway the wall aim was chosen for (TryChooseDoorwayAim, score above zero).
-            public readonly bool HasAimDoorway;
-            public readonly Vector3 AimDoorwayWorldPos;
-
             public Candidate(
                 Vector3 worldPos, Quaternion worldRot, Vector3 forward,
                 CameraMountMode mountMode, SurfaceKind kind, float score,
@@ -83,9 +79,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 int cornerId, float roomHeightM,
                 float doorwayVisibilityScore = 0f,
                 float roomFramingScore = 0f,
-                string aimProfile = "default",
-                bool hasAimDoorway = false,
-                Vector3 aimDoorwayWorldPos = default)
+                string aimProfile = "default")
             {
                 WorldPos = worldPos;
                 WorldRot = worldRot;
@@ -107,8 +101,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 DoorwayVisibilityScore = doorwayVisibilityScore;
                 RoomFramingScore = roomFramingScore;
                 AimProfile = string.IsNullOrEmpty(aimProfile) ? "default" : aimProfile;
-                HasAimDoorway = hasAimDoorway;
-                AimDoorwayWorldPos = aimDoorwayWorldPos;
             }
         }
 
@@ -441,6 +433,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                             ceilProfile = "default";
                             ceilAimScore = 0f;
                         }
+                        if (shouldYield != null && shouldYield()) yield return null;
                         TryAddCandidate(
                             result, masks, mountPos, lookDir, normal,
                             SurfaceKind.Ceiling, CameraMountMode.Ceiling,
@@ -515,9 +508,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         SurfaceKind kind = isCorner ? SurfaceKind.Corner : SurfaceKind.Wall;
                         float aimScore;
                         string aimProfile;
-                        Vector3 aimDoorwayPos = Vector3.zero;
-                        bool hasAimDoorway = false;
-
                         // Aim: into the room (−normal) with a fixed downward pitch.
                         // Built component-wise (horizontal·cos + world-down·sin) so
                         // the downward tilt is exact and free of any AngleAxis
@@ -527,7 +517,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         Vector3 lookDir;
                         if (!TryChooseFocusAim(mountPos, in semantic, in masks, out lookDir, out aimProfile, out aimScore) &&
                             !TryChooseHallwayAim(mountPos, kind, in semantic, out lookDir, out aimProfile, out aimScore) &&
-                            !TryChooseDoorwayAim(mountPos, in semantic, in masks, out lookDir, out aimScore, out aimDoorwayPos))
+                            !TryChooseDoorwayAim(mountPos, in semantic, in masks, out lookDir, out aimScore))
                         {
                             Vector3 intoRoom = -normalH;
                             float wallPitchRad = WallAimPitchDownDeg * Mathf.Deg2Rad;
@@ -538,15 +528,15 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                         else if (string.IsNullOrEmpty(aimProfile))
                         {
                             aimProfile = "doorway";
-                            hasAimDoorway = aimScore > 0f;
                         }
 
+                        if (shouldYield != null && shouldYield()) yield return null;
                         TryAddCandidate(
                             result, masks, mountPos, lookDir, wHit.normal,
                             kind, CameraMountMode.Wall,
                             worldFloorY, roomHeight, minUsefulCenter,
                             wHit.collider, oi, di, aimScore, aimProfile,
-                            in semantic, relaxed, debug, sortedIndex, tile, hasAimDoorway, aimDoorwayPos);
+                            in semantic, relaxed, debug, sortedIndex, tile);
                     }
                 }
             }
@@ -745,8 +735,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 c.FrustumHits, c.FrustumVoids, c.FrustumNearWall,
                 c.SupportNormal, c.HitName, c.HitLayer,
                 cornerId: 899, c.RoomHeightM,
-                c.DoorwayVisibilityScore, c.RoomFramingScore, "grand-room-overview",
-                c.HasAimDoorway, c.AimDoorwayWorldPos);
+                c.DoorwayVisibilityScore, c.RoomFramingScore, "grand-room-overview");
             return true;
         }
 
@@ -829,8 +818,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             Collider hitCol, int originIdx, int dirIdx,
             float doorwayScore, string aimProfile,
             in CameraSemanticContext semantic,
-            bool relaxed, bool debug, int sortedIndex, Tile tile,
-            bool hasAimDoorway = false, Vector3 aimDoorwayWorldPos = default)
+            bool relaxed, bool debug, int sortedIndex, Tile tile)
         {
             if (lookDir.sqrMagnitude < 1e-6f) return;
 
@@ -842,7 +830,15 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 ? HallwayMinMountHeightM
                 : MinMountHeightM;
 
-            lookDir = CameraPlacementSafety.AimAtPlayablePatch(tile, mountPos, lookDir);
+            if (semantic.RequireFocus)
+            {
+                // Gate the final orientation once. A different playable patch is
+                // irrelevant when this camera must see a specific interaction.
+                lookDir = semantic.FocusTarget - mountPos;
+                if (Vector3.Dot(lookDir, supportNormalWorld) <= 0f ||
+                    Physics.Linecast(mountPos, semantic.FocusTarget, masks.SolidMask, QueryTriggerInteraction.Ignore)) return;
+            }
+            else lookDir = CameraPlacementSafety.AimAtPlayablePatch(tile, mountPos, lookDir);
             Vector3 forward = lookDir.normalized;
             Quaternion rot = Quaternion.LookRotation(forward, Vector3.up);
             if (!TryEvaluateSafetyGates(
@@ -888,7 +884,16 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 gate.MountHeightAboveFloorM, gate.CenterUsefulDistM,
                 gate.FrustumHits, gate.FrustumVoids, gate.FrustumNearWall,
                 supportNormalWorld, hitName, hitLayer, cornerId, roomHeight,
-                doorwayScore, roomFramingScore, aimProfile, hasAimDoorway, aimDoorwayWorldPos));
+                doorwayScore, roomFramingScore, aimProfile));
+        }
+
+        // Recheck at the final support rotation, including the camera body's oriented box.
+        internal static bool TrySupportView(Tile tile, in PlacementMasks masks, Vector3 position,
+            Quaternion rotation, Collider support, SurfaceKind kind, float floorY, out SafetyGateResult gate,
+            Vector3? supportFloor)
+        {
+            return TryEvaluateSafetyGates(in masks, position, rotation, rotation * Vector3.forward, kind,
+                floorY, MinUsefulCenterDistRelaxedM, HallwayMinMountHeightM, support, 0, 0, false, 0, tile, out gate, supportFloor);
         }
 
         private static bool TryEvaluateSafetyGates(
@@ -906,7 +911,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             bool debug,
             int sortedIndex,
             Tile tile,
-            out SafetyGateResult gate)
+            out SafetyGateResult gate,
+            Vector3? supportFloor = null)
         {
             gate = default;
             if (forward.sqrMagnitude < 1e-6f) return false;
@@ -985,7 +991,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 return false;
             }
 
-            if (!CameraPlacementSafety.HasPlayableView(tile, mountPos, rot))
+            if (!CameraPlacementSafety.HasPlayableView(tile, mountPos, rot, supportFloor))
             {
                 if (debug) LogReject(sortedIndex, tile, kind, "no-connected-safe-floor-in-view", 0f, originIdx, dirIdx, supportCollider);
                 return false;
@@ -1260,19 +1266,16 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             in CameraSemanticContext semantic,
             in PlacementMasks masks,
             out Vector3 lookDir,
-            out float doorwayScore,
-            out Vector3 doorwayWorldPos)
+            out float doorwayScore)
         {
             lookDir = Vector3.zero;
             doorwayScore = 0f;
-            doorwayWorldPos = Vector3.zero;
             IReadOnlyList<DoorwayFact> doorways = semantic.Doorways;
             if (doorways == null || doorways.Count == 0) return false;
 
             bool found = false;
             float bestScore = float.NegativeInfinity;
             Vector3 bestDir = Vector3.zero;
-            Vector3 bestDoorway = Vector3.zero;
             for (int i = 0; i < doorways.Count; i++)
             {
                 Vector3 target = doorways[i].WorldPosition + Vector3.up * 1.25f;
@@ -1286,14 +1289,12 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 if (score <= bestScore) continue;
                 bestScore = score;
                 bestDir = delta / dist;
-                bestDoorway = doorways[i].WorldPosition;
                 found = true;
             }
 
             if (!found) return false;
             lookDir = bestDir;
             doorwayScore = bestScore;
-            doorwayWorldPos = bestDoorway;
             return true;
         }
 
@@ -1307,8 +1308,19 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         private static bool LooksLikeFixtureObstruction(Collider collider, float distance)
         {
             if (collider == null || distance > 3.5f) return false;
+            Transform start = collider.transform;
+            if (collider is MeshCollider shell && !shell.convex && shell.sharedMesh != null &&
+                shell.gameObject.layer == LayerMask.NameToLayer("Room") && start.parent != null &&
+                start.parent.GetComponent<Tile>() != null && StructuralPatchLogic.IsRoomLabelOnly(shell.name))
+            {
+                string mesh = shell.sharedMesh.name;
+                Vector3 ext = shell.bounds.extents;
+                if (shell.name == mesh + "Mesh" && start.parent.name.StartsWith(mesh, System.StringComparison.Ordinal)
+                    && FixtureRendererOverlapLogic.IsRoomShell(new System.Numerics.Vector3(ext.x, ext.y, ext.z)))
+                    start = start.parent;
+            }
             return StructuralPatchLogic.FirstFixtureTokenInChain(
-                collider.transform, s_fixtureParent, s_fixtureName, s_fixtureIsTileRoot) != null;
+                start, s_fixtureParent, s_fixtureName, s_fixtureIsTileRoot) != null;
         }
 
         // Structural-wall resolution for an accepted wall hit. The ray

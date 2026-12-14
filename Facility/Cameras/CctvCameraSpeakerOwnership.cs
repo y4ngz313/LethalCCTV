@@ -12,6 +12,14 @@ namespace Y4NGZCompany.Facility.Cameras
         Replace = 3,
     }
 
+    /// <summary>What the talker hears of his own PA: a start or a stop chirp, never his voice.</summary>
+    internal enum CctvPaChirp : byte
+    {
+        None = 0,
+        Start = 1,
+        Stop = 2,
+    }
+
     /// <summary>#1741 X4: the peer side of the PA owner rule (Unity-free, linked into the rows).</summary>
     internal static class CctvPaOwnership
     {
@@ -24,6 +32,16 @@ namespace Y4NGZCompany.Facility.Cameras
             if (playerId < 0 || playerId == currentOperator)
                 return CctvPaTransition.None;
             return currentOperator >= 0 ? CctvPaTransition.Replace : CctvPaTransition.Start;
+        }
+
+        /// <summary>The talker's own 2D chirp: only for a relayed PA frame that changed the live
+        /// operator and names the local player. Listeners hear the camera speakers instead, and a
+        /// repeated or refused frame plays nothing.</summary>
+        internal static CctvPaChirp TalkerChirp(bool changed, bool forLocalPlayer, bool speaking)
+        {
+            if (!changed || !forLocalPlayer)
+                return CctvPaChirp.None;
+            return speaking ? CctvPaChirp.Start : CctvPaChirp.Stop;
         }
     }
 

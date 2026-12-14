@@ -98,6 +98,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         internal string MoonName;
         internal string InteractKey;
+        internal string TalkKey;
         internal bool SecurityKnown;
         internal bool SecurityActive;
         internal bool SecurityShutdown;
@@ -109,6 +110,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal float LockoutSeconds;
         internal bool PaLive;
         internal int PaSpeakers;
+        internal int CameraCount;
+        internal int CameraIndex;
+        internal string CameraLabel;
+        internal string CameraRoom;
+        internal bool CameraSignalLost;
         internal MainframeActionState[] Actions;
         internal MainframeActionDifficulty[] Difficulties;
         internal IReadOnlyList<StashCodeEntry> Codes;
@@ -161,7 +167,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     AppendCodes(sb, snapshot);
                     break;
                 case MainframeTerminalPage.Intercom:
-                    AppendIntercom(sb, snapshot.PaLive, snapshot.PaSpeakers);
+                    AppendIntercom(sb, snapshot);
+                    break;
+                case MainframeTerminalPage.Cameras:
+                    AppendCameras(sb, flow, snapshot);
                     break;
                 case MainframeTerminalPage.Help:
                     AppendHelp(sb, flow.HelpReturnPage);
@@ -285,7 +294,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 string line = MenuLine(row, snapshot);
                 sb.Append(' ');
                 bool selected = flow.SessionActive && flow.MenuRow == row;
-                AppendLink(sb, "r" + row.ToString(CultureInfo.InvariantCulture), line, selected);
+                // The INTERCOM row carries the bound key name, printed as typed.
+                AppendLink(sb, "r" + row.ToString(CultureInfo.InvariantCulture), line, selected,
+                    noParse: row == MainframeTerminalMenu.IntercomRow);
                 sb.Append('\n');
             }
 
@@ -303,11 +314,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
-        /// <summary>One OS row: number, label, the action's difficulty and its server state.</summary>
+        /// <summary>One OS row: number, label, the action's difficulty and its server state. INTERCOM
+        /// carries the talk hint from the difficulty column, or right after its label when a long
+        /// key name would not fit there.</summary>
         internal static string MenuLine(int row, in MainframeTerminalSnapshot snapshot)
         {
             string number = row.ToString(CultureInfo.InvariantCulture);
             string label = MainframeTerminalMenu.Label(row);
+            if (row == MainframeTerminalMenu.IntercomRow)
+            {
+                string head = number + "  " + label;
+                string line = head.PadRight(25) + TalkHint(snapshot);
+                if (line.Length > Width - 2)
+                    line = head + "  " + TalkHint(snapshot);
+                return Clip(line, Width - 2).PadRight(Width - 2);
+            }
             if (!MainframeTerminalMenu.TryGetAction(row, out MainframeAction action))
                 return (number + "  " + label).PadRight(Width - 2);
 
@@ -432,7 +453,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 for (int i = 0; i < codes.Count; i++)
                 {
                     StashCodeEntry entry = codes[i];
-                    string name = "LOCKER " + (entry.Index + 1).ToString(CultureInfo.InvariantCulture);
+                    string name = "LOCKER " + entry.Index.ToString(CultureInfo.InvariantCulture);
                     AppendLeader(sb, name, (entry.Code ?? "----") + (entry.Unlocked ? "  OPEN  " : "  SEALED"));
                 }
             }
@@ -442,14 +463,67 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             AppendLink(sb, MainframeTerminalFlow.BackLinkId, "[ BACK ]", selected: true);
         }
 
-        private static void AppendIntercom(StringBuilder sb, bool paLive, int speakerCount)
+        private static void AppendIntercom(StringBuilder sb, in MainframeTerminalSnapshot snapshot)
         {
             sb.Append(" FACILITY MAINFRAME OS\n");
             sb.Append(" INTERCOM\n");
             sb.Append(' ').Append(Rule, 0, Width - 2).Append("\n\n ");
-            AppendLink(sb, MainframeTerminalFlow.TalkLinkId, PaStatusLine(paLive, speakerCount), selected: paLive);
-            sb.Append("\n\n ");
+            AppendLink(sb, MainframeTerminalFlow.TalkLinkId, PaStatusLine(snapshot.PaLive, snapshot.PaSpeakers), selected: snapshot.PaLive);
+            sb.Append("\n <noparse>").Append(TalkHint(snapshot)).Append("</noparse>\n\n ");
             AppendLink(sb, MainframeTerminalFlow.BackLinkId, "[ BACK ]", selected: true);
+        }
+
+        /// <summary>The push-to-talk key as bound, such as <c>HOLD [V] TO TALK</c>.</summary>
+        internal static string TalkHint(in MainframeTerminalSnapshot snapshot) =>
+            "HOLD [" + KeyName(snapshot.TalkKey) + "] TO TALK";
+
+        private static void AppendCameras(StringBuilder sb, MainframeTerminalFlow flow, in MainframeTerminalSnapshot snapshot)
+        {
+            int count = snapshot.CameraCount > 0 ? snapshot.CameraCount : flow.CameraCount;
+            int index = MainframeCameraFeedModel.ClampIndex(
+                snapshot.CameraCount > 0 ? snapshot.CameraIndex : flow.CameraIndex,
+                count);
+
+            sb.Append(" FACILITY MAINFRAME OS - CAMERAS\n");
+            if (count <= 0)
+            {
+                sb.Append(" FEED STATUS: OFFLINE\n");
+                sb.Append(' ').Append(Rule, 0, Width - 2).Append("\n\n ");
+                sb.Append(MainframeCameraFeedModel.EmptyStateText).Append("\n\n ");
+                sb.Append(Rule, 0, Width - 2).Append("\n ");
+                AppendLink(sb, MainframeTerminalFlow.BackLinkId, "[ BACK ]", selected: true);
+                return;
+            }
+
+            string header = MainframeCameraFeedModel.FormatCameraHeaderLine(
+                snapshot.CameraLabel,
+                snapshot.CameraRoom,
+                index,
+                count,
+                snapshot.CameraSignalLost,
+                Width - 2);
+            sb.Append(' ').Append(header).Append('\n');
+            sb.Append(' ').Append(Rule, 0, Width - 2).Append('\n');
+
+            if (snapshot.CameraSignalLost)
+            {
+                sb.Append("\n\n\n\n\n\n\n         ")
+                  .Append(MainframeCameraFeedModel.SignalLostText)
+                  .Append("\n\n\n\n\n\n\n\n");
+            }
+            else
+            {
+                // 15 blank lines frame the 380x285 (512x384 4:3) RawImage viewport inside the 24-line terminal.
+                sb.Append("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
+            }
+
+            sb.Append(' ').Append(Rule, 0, Width - 2).Append("\n ");
+            AppendLink(sb, MainframeTerminalFlow.CameraPrevLinkId, "[ < PREV ]", selected: false);
+            sb.Append("     ");
+            AppendLink(sb, MainframeTerminalFlow.CameraNextLinkId, "[ NEXT > ]", selected: false);
+            sb.Append("     ");
+            AppendLink(sb, MainframeTerminalFlow.BackLinkId, "[ BACK ]", selected: true);
+            sb.Append("\n LEFT/RIGHT OR A/D: CYCLE   ENTER: MENU");
         }
 
         /// <summary>The INTERCOM status line, also the pointer-held talk link: PA state, then the
@@ -478,7 +552,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     sb.Append(" A CODE REMOVES A DUD OR RESETS ATTEMPTS.\n");
                     break;
                 default:
-                    sb.Append(" 1-8        RUN A MENU ROW, OR TYPE ITS NAME\n");
+                    sb.Append(" 1-9        RUN A MENU ROW, OR TYPE ITS NAME\n");
                     sb.Append(" BACK       RETURN TO THE MENU\n");
                     break;
             }

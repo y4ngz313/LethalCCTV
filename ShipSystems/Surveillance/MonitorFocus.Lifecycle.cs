@@ -34,7 +34,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 EnsureFocusSfx();
                 EnsureProvidedFocusAudioLoading();
                 EnsureFocusMachineLoopSource();
-                EnsureCameraAudioProxy();
                 CctvOutlineManager.Initialize();
 
                 // The binding set lives behind TryBindInputActions so an InputUtils older
@@ -73,7 +72,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // so a deferred restore would leave the player invisible.
             RestoreLocalPlayerVisualStateAtControllerRestore();
             EndStationPlayerPoseTracking();
-            RestoreAudioListenerToPlayer();
             // A pending exit-invariant reassert must not survive shutdown:
             // TickFrame stops, and PlayerControllerB instances persist across
             // rounds, so a stale slot would fold a stale yaw into a walking
@@ -86,12 +84,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             // JIT-boundary reason. See MonitorFocus.InputBinding.cs.
             UnbindInputActions();
             RestoreStationFocusRenderBudget();
-            if (_cameraAudioProxyRoot != null)
-            {
-                UnityEngine.Object.Destroy(_cameraAudioProxyRoot);
-                _cameraAudioProxyRoot = null;
-                _cameraAudioProxyListener = null;
-            }
             StopFocusMachineLoop();
             if (_focusMachineLoopRoot != null)
             {
@@ -106,7 +98,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             StationOverlayBridge.Shutdown();
             CctvOutlineManager.Shutdown();
             CctvScreenOutlineOverlay.Shutdown();
-            _audioListenerPlayer = null;
             _focusedPlayer = null;
             _exitPostureLogPending = false;
             _exitPosturePlayer = null;
@@ -142,7 +133,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationRadarLookBlend = 0f;
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;
-            _nextRadarInsetRefreshTime = 0f;
             _radarLookEventState = false;
             _holdLocalObstructorsForInteractionsApiRestore = false;
             _localObstructorCallLogs.Clear();
@@ -404,13 +394,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _stationRadarLookSuppressedUntil = 0f;
             _stationFocusAnchorForcedUntil = 0f;
             _radarLookEventState = false;
-            if (Time.unscaledTime >= _nextRadarInsetRefreshTime)
-            {
-                _nextRadarInsetRefreshTime = Time.unscaledTime + RADAR_INSET_REFRESH_INTERVAL;
-                if (RadarOverlay.ResolveMapTexture() != null)
-                    RadarOverlay.GetActiveInteriorFloorLabel();
-            }
-            MarkEnterPhase("radar-inset");
             VanillaFonts.TryGetHud3270Sdf(out _);
             MarkEnterPhase("overlay-fonts");
             UpdateActiveSlotLabel(ActiveSlot);
@@ -475,9 +458,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _focusEnteredAt = Time.unscaledTime;
             OpenBodyCamsCompat.SetFocusRenderingActive(IsBodycamFeedActive);
             CctvTargetCache.Invalidate();
-            // Replicate the fresh slot (reset to 0 above) so observers pick up
-            // the right facility camera as soon as the operator claim lands.
-            CCTVMonitorFeedSync.NotifyLocalActiveSlotChanged(ActiveSlot);
+            // Replicate the active feed selection + aim/zoom so observers pick up
+            // the exact camera or bodycam as soon as the operator claim lands.
+            PublishLocalFeedSelection();
             // The vanilla station defers the CCTV-mode flip to the scheduled
             // press-contact event (ScheduleStationFeedFlip above).
             MarkEnterPhase("cctv-mode-activate");
@@ -501,8 +484,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PaneHighlight.SetActive(ActiveSlot);
             MarkEnterPhase("pane-layout");
             ApplyPhysicalFocusView();
-            SyncCameraAudioProxy();
-            MarkEnterPhase("focus-view+audio+reticle");
+            MarkEnterPhase("focus-view+reticle");
             ApplyFocusHudDimming(force: true);
             MarkEnterPhase("hud-dim#2.rest");
 
@@ -586,6 +568,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static void ExitFocus()
         {
+            TickLocalOperatorAimSync(forceFlush: true);
             CctvDeviceCommandLine.Close(clearStatus: true);
             if (!HasFocusCleanupState()) return;
             if (_focusViewExitPending) return;
@@ -602,6 +585,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void CompleteExitFocusCleanup()
         {
+            TickLocalOperatorAimSync(forceFlush: true);
             CctvDeviceCommandLine.Close(clearStatus: true);
             if (!HasFocusCleanupState()) return;
 
@@ -631,7 +615,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             EndPhysicalFocusView();
             ScheduleExitPostureDiagnostic(exitingPlayer);
 
-            RestoreAudioListenerToPlayer();
             CCTVWalkieTalkieBridge.ExitFocus();
             StopFocusMachineLoop();
 
@@ -655,9 +638,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 CCTVStationEvents.RaiseRadarViewChanged(false);
             }
             OpenBodyCamsCompat.SetFocusRenderingActive(false);
-            _activeFeedKind = SurveillanceFeedKind.Facility;
-            _activeBodycamPlayerSlot = -1;
-            RadarFloorTabs.ClearOverride();
+            ResetBodycamOnUnmannedExit();
             CCTVVanillaMonitorDisplay.NotifyActiveFeedChanged();
             }
             finally

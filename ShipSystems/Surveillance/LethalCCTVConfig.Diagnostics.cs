@@ -34,7 +34,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 DiagnosticsSection,
                 "Camera Trace",
                 false,
-                "When on, writes a bounded per-frame CSV trace of local camera, camera container, arms metarig and First Person View body state to BepInEx/config/Y4NGZCompany/cctv-camera-trace.csv while moving, crouching, using CCTV or the mainframe, or when camera-local position shifts by more than 5 mm. Off by default (zero per-frame cost). Your own setting.");
+                "When on, writes a bounded per-frame CSV trace of local camera, camera container, arms metarig and First Person View body state to BepInEx/config/Y4NGZCompany/cctv-camera-trace.csv while moving, crouching, using CCTV or the mainframe, or when camera-local position shifts by more than 5 mm, and logs the rendered camera pose and frame time for 15 frames either side of each feed switch at the CCTV station. Off by default (zero per-frame cost). Your own setting.");
         }
     }
 }

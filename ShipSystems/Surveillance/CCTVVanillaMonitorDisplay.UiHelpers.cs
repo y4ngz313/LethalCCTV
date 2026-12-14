@@ -20,7 +20,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CreateBorderEdge(parent, "BorderRight", new Vector2(1f, 0f), Vector2.one, new Vector2(1f, 0.5f), new Vector2(thickness, 0f), color);
         }
 
-        private static void CreateBorderEdge(RectTransform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 sizeDelta, Color color)
+        private static Image CreateBorderEdge(RectTransform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 sizeDelta, Color color)
         {
             GameObject go = new GameObject(name, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
             go.transform.SetParent(parent, worldPositionStays: false);
@@ -34,6 +34,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Image image = go.GetComponent<Image>();
             image.color = color;
             image.raycastTarget = false;
+            return image;
         }
 
         private static void CopyRectTransform(RectTransform source, RectTransform destination)

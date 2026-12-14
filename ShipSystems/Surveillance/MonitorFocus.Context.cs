@@ -346,10 +346,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return name.Replace("(Clone)", string.Empty).Trim().ToUpperInvariant();
         }
 
-        internal static void ClearZoomState()
-        {
-            _zoomByCamera.Clear();
-        }
+        internal static void ClearZoomState() => CctvFeedFraming.Reset();
 
         internal static void NotifyCameraRotated(float deltaMagnitude)
         {
@@ -360,30 +357,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayFocusSfx(_rotateSfx, Mathf.Clamp(0.20f + deltaMagnitude * 0.025f, 0.20f, 0.38f));
         }
 
-        private static void ApplyZoomToActiveCamera()
-        {
-            CCTVCamera active = GetActiveCamera();
-            if (active == null || active.Cam == null) return;
-            ApplyZoom(active);
-        }
-
-        private static float GetZoom(CCTVCamera camera)
-        {
-            if (camera == null) return 0f;
-            return _zoomByCamera.TryGetValue(camera, out float zoom) ? zoom : 0f;
-        }
-
-        private static void ApplyZoom(CCTVCamera camera)
-        {
-            if (camera?.Cam == null) return;
-            // A dynamic feed (drone lens) keeps its own FOV; it has no zoom.
-            if (camera.IsDynamicFeed) return;
-
-            float baseFov = SurveillanceBootstrap.Config != null ? Mathf.Min(SurveillanceBootstrap.Config.FieldOfView.Value, Y4NGZCompany.Facility.Cameras.Placement.CameraPlacementSafety.VerticalFov) : camera.Cam.fieldOfView;
-            float minFov = Mathf.Clamp(ZOOM_MIN_FOV, 8f, Mathf.Max(8f, baseFov - 1f));
-            float zoom = GetZoom(camera);
-            camera.Cam.fieldOfView = Mathf.Lerp(baseFov, minFov, zoom);
-        }
-
+        internal static float ResolveFeedFov(CCTVCamera camera) => CctvFeedFraming.Resolve(camera);
     }
 }

@@ -116,10 +116,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 PumpFocusHudPendingDestroy();
                 CctvOutlineManager.Tick(null, false);
                 CctvScreenOutlineOverlay.Tick(false);
-                if (_cameraAudioProxyListener != null && _cameraAudioProxyListener.enabled)
-                {
-                    RestoreAudioListenerToPlayer();
-                }
                 CctvChildTiming.Record("MonitorFocus.TickFrame.UnfocusedRestore", childStartedAt);
             }
         }
@@ -413,8 +409,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RunFocusPerfStep("EnsureActiveFeedAvailable", EnsureActiveFeedAvailable);
 
             RunFocusPerfStep("ApplyFocusHudDimming", () => ApplyFocusHudDimming(force));
-
-            RunFocusPerfStep("SyncCameraAudioProxy", SyncCameraAudioProxy);
         }
 
         private static void RunFocusPerfStep(string stepName, Action action)

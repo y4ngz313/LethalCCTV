@@ -18,8 +18,9 @@ namespace Y4NGZCompany.Facility.Cameras
         internal const int CameraIndexFloor = CameraIndexCeiling - CameraIndexSpan + 1;
 
         /// <summary>
-        /// Station page order: the EXT feed first, then support cameras, then dynamic feeds (insertion
-        /// order as given), then the ordinary interior cameras, then ship hull feeds. A null bucket is empty.
+        /// Station page order: the EXT feed first, then support cameras, then dynamic feeds, then the
+        /// ordinary interior cameras, then ship hull feeds. Each bucket keeps the order it is given (the
+        /// dynamic, EXT and hull buckets arrive sorted by <see cref="CompareByLabel"/>). A null bucket is empty.
         /// </summary>
         internal static List<T> Compose<T>(
             IReadOnlyList<T> entrance,
@@ -35,6 +36,17 @@ namespace Y4NGZCompany.Facility.Cameras
             Append(combined, ordinary);
             Append(combined, shipHull);
             return combined;
+        }
+
+        /// <summary>
+        /// Label order for the dynamic, EXT and ship hull buckets: ordinal by label, then by camera index
+        /// (derived from the label). Registration order never enters, so every peer, and a late joiner,
+        /// pages the same feeds alike; <c>DRONE n</c> sorts before <c>T05 UNIT n</c>.
+        /// </summary>
+        internal static int CompareByLabel(string labelA, int indexA, string labelB, int indexB)
+        {
+            int cmp = string.CompareOrdinal(labelA, labelB);
+            return cmp != 0 ? cmp : indexA.CompareTo(indexB);
         }
 
         /// <summary>

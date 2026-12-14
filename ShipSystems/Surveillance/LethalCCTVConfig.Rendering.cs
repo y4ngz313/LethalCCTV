@@ -12,6 +12,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private void BindRendering(ConfigFile cfg)
         {
             cfg.Bind(DiagnosticsSection, "Feed Quality Revision", 1, "Internal marker for a one-time settings upgrade, set to 1 once it has run; do not edit. Your own setting.");
+            cfg.Bind(DiagnosticsSection, "Bodycam Render Revision", 1, "Internal marker for a one-time settings upgrade, set to 1 once it has run; do not edit. Your own setting.");
             // === Phase 2 — Render Performance ===
             RenderHzPerMonitor = cfg.Bind(
                 ShipMonitorSection,
@@ -22,8 +23,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             BodycamRenderHz = cfg.Bind(
                 ShipMonitorSection,
                 "Bodycam Render Hz",
-                15,
-                "How many times a second the body camera feed you have selected updates when the OpenBodyCams mod is installed; every other body camera stays off. The default is 15 and the mod keeps it between 5 and 30; lower values save frame rate. Your own setting.");
+                BodycamFeedRules.DefaultRenderHz,
+                "How many times a second the body camera feed you have selected updates when the OpenBodyCams mod is installed; every other body camera stays off. The default is 24 and the mod keeps it between 5 and 30; lower values save frame rate. Your own setting.");
+
+            BodycamResolutionWidth = cfg.Bind(
+                ShipMonitorSection,
+                "Bodycam Resolution Width",
+                BodycamFeedRules.DefaultResolutionWidth,
+                "How many pixels wide each body camera feed is when the OpenBodyCams mod is installed, from 160 to 1024, with the height following at 4:3, so the default of 480 gives 480 by 360. Higher values make the picture sharper and cost more frame rate; restart the game after changing it. Your own setting.");
 
             DynamicActiveRendererEnabled = cfg.Bind(
                 ShipMonitorSection,
