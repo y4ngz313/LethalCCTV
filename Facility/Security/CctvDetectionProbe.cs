@@ -1,5 +1,7 @@
+using System;
 using GameNetcodeStuff;
 using UnityEngine;
+using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.Facility.Security
 {
@@ -7,6 +9,7 @@ namespace Y4NGZCompany.Facility.Security
     {
         private const float DetectionRangeM = 28f;
         private const float DetectionHalfAngleDeg = 35f;
+        private static readonly Func<PlayerControllerB, bool> GearHides = ArmoryProtectionBridge.TryHideFromMachine;
 
         /// <summary>
         /// <paramref name="player"/> is the nearest eligible visible crew member — the one the
@@ -48,7 +51,7 @@ namespace Y4NGZCompany.Facility.Security
                 // Eligibility gates new scans only. A player entering the ship can genuinely
                 // leave this camera's view while ineligible for detection.
                 if (!blocked && !IsValidPlayer(candidate)) continue;
-                bool visible = CanSeePlayer(camera.Transform, candidate, out float sqr);
+                bool visible = CctvDetectionEligibility.Sees(CanSeePlayer(camera.Transform, candidate, out float sqr), blocked, candidate, GearHides);
                 if (blocked)
                 {
                     if (visible && sighting.LastMiss == 0f) continue;

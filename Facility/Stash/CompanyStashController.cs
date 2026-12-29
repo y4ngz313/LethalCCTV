@@ -6,6 +6,7 @@ using Unity.Netcode;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Contracts._Shared;
 using Y4NGZCompany.Core;
 using Y4NGZCompany.Experience.Scan;
 using Y4NGZCompany.Facility.Security;
@@ -780,7 +781,8 @@ namespace Y4NGZCompany.Facility.Stash
                 revision,
                 scrapValue,
                 isInFactory,
-                TryResolveClientLootTarget);
+                TryResolveClientLootTarget,
+                AddLootScrapValueToLevel);
         }
 
         internal static void TickPendingClientLootSync()
@@ -1120,7 +1122,7 @@ namespace Y4NGZCompany.Facility.Stash
             if (player == null)
                 return false;
 
-            return Vector3.Distance(player.transform.position, transform.position) <= 4.0f;
+            return InteractReach.Covers(Vector3.Distance(player.transform.position, transform.position));
         }
 
         private static PlayerControllerB FindPlayer(ulong senderClientId)

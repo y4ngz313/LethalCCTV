@@ -14,6 +14,8 @@ namespace Y4NGZCompany.Facility.Security
         public readonly Transform Transform;
         public readonly string Label;
 
+        // Set once the alarm pass has handled the camera's room: a light bar there or next door, or
+        // the camera itself standing in for one (CameraSirenVoice). Until then the camera never hunts.
         public bool HasAlarmFixture;
         public bool IsSecurityActive;
         public bool IsBroken;

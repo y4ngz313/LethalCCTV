@@ -332,20 +332,42 @@ namespace Y4NGZCompany.Facility.Interior
             return records != null && records.Count > 0;
         }
 
+        private static GameObject _alarmOwnerPrefabContainer;
+
+        private static GameObject EnsureAlarmOwnerPrefabContainer()
+        {
+            if (_alarmOwnerPrefabContainer != null)
+                return _alarmOwnerPrefabContainer;
+
+            _alarmOwnerPrefabContainer = new GameObject("LethalCCTV_MainframeAlarmOwnerPrefabContainer");
+            _alarmOwnerPrefabContainer.hideFlags = HideFlags.HideAndDontSave;
+            _alarmOwnerPrefabContainer.SetActive(false);
+            UnityEngine.Object.DontDestroyOnLoad(_alarmOwnerPrefabContainer);
+            return _alarmOwnerPrefabContainer;
+        }
+
+        private static GameObject BuildAlarmOwnerPrefab()
+        {
+            // Keep activeSelf == true and HideFlags.None under a persistent inactive DontDestroyOnLoad
+            // container (mirroring CCTVStickyNoteItem.EnsurePrefabContainer and SecurityDroneAssets):
+            // the template stays dormant while every Instantiate — including client-side NGO replication —
+            // produces an immediately active clone whose MainframeSupport runs OnNetworkSpawn.
+            var prefab = new GameObject("MoonContracts_MainframeAlarmOwnerPrefab");
+            prefab.transform.SetParent(EnsureAlarmOwnerPrefabContainer().transform, false);
+            prefab.hideFlags = HideFlags.None;
+            NetworkObject netObject = prefab.AddComponent<NetworkObject>();
+            netObject.SynchronizeTransform = false;
+            prefab.AddComponent<MainframeSupport>().ConfigureAsAlarmOwner();
+            CctvFixtureAssets.AssignStableNetworkHash(netObject, "InteriorSupport", prefab.name);
+            return prefab;
+        }
+
         private static void EnsureMainframeAlarmOwnerPrefabRegistered()
         {
             if (_mainframeAlarmOwnerPrefab != null)
                 return;
 
-            var prefab = new GameObject("MoonContracts_MainframeAlarmOwnerPrefab");
-            // Inactive before AddComponent: the template must never register a target or
-            // become MainframeSupport.Active. Only its spawned clone owns round state.
-            prefab.SetActive(false);
-            prefab.hideFlags = HideFlags.HideAndDontSave;
-            NetworkObject netObject = prefab.AddComponent<NetworkObject>();
-            netObject.SynchronizeTransform = false;
-            prefab.AddComponent<MainframeSupport>().ConfigureAsAlarmOwner();
-            CctvFixtureAssets.AssignStableNetworkHash(netObject, "InteriorSupport", prefab.name);
+            GameObject prefab = BuildAlarmOwnerPrefab();
             RegisterRuntimePrefab(prefab);
             _mainframeAlarmOwnerPrefab = prefab;
         }
@@ -360,7 +382,9 @@ namespace Y4NGZCompany.Facility.Interior
             try
             {
                 owner = UnityEngine.Object.Instantiate(_mainframeAlarmOwnerPrefab);
-                owner.SetActive(true);
+                owner.hideFlags = HideFlags.None;
+                if (!owner.activeSelf)
+                    owner.SetActive(true);
                 NetworkObject netObject = owner.GetComponent<NetworkObject>();
                 netObject.Spawn();
                 if (!netObject.IsSpawned)

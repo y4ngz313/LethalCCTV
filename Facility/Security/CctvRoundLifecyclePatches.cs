@@ -19,6 +19,12 @@ namespace Y4NGZCompany.Facility.Security
         [HarmonyPostfix]
         private static void Postfix()
         {
+            // The level being left keeps updating until the menu loads, with netcode still up in the frame of the quit.
+            // A pass there would latch "attempted this round" again behind the reset below, and the next lobby's first
+            // moon would get no fixtures. The menu clears the flag.
+            GameNetworkManager game = GameNetworkManager.Instance;
+            if (game != null && game.isDisconnecting)
+                return;
             try
             {
                 InteriorSupportSpawner.UpdateRuntime();

@@ -33,6 +33,38 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
+        /// <summary>A camera has noticed the local player and is about to report them. Y4NGZContent's first-time tip.</summary>
+        public static bool IsNoticingLocalPlayer
+        {
+            get
+            {
+                IReadOnlyList<CctvSecurityCameraState> cameras = CctvSecurityCameraRegistry.RegisteredCameras;
+                for (int i = 0; i < cameras.Count; i++)
+                {
+                    CctvSecurityCameraState state = cameras[i];
+                    if (state != null && !state.IsBroken && state.IsDetectionLive && state.IsSpottingLocalPlayerForPresentation)
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>This round's mainframe; null when the interior has none.</summary>
+        public static Transform Mainframe => MainframeSupport.Active != null ? MainframeSupport.Active.transform : null;
+
+        private static readonly List<Stash.CompanyStashController> StorageLockersRead = new List<Stash.CompanyStashController>();
+
+        /// <summary>Replaces <paramref name="into"/> with this round's storage lockers.</summary>
+        public static void CopyStorageLockers(List<Transform> into)
+        {
+            into.Clear();
+            Stash.CompanyStashController.CopySpawnedInSpawnOrder(StorageLockersRead);
+            foreach (Stash.CompanyStashController locker in StorageLockersRead)
+                into.Add(locker.transform);
+            StorageLockersRead.Clear();
+        }
+
         public static bool IsMainframeHacked => CctvSupportState.IsMainframeHacked;
         public static bool IsAlarmActive => MainframeSupport.Active != null && MainframeSupport.Active.IsAlarmOn;
         public static bool IsCctvSecurityDisabled => CctvSecurityDirector.IsSecurityDisabled;

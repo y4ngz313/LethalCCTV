@@ -117,6 +117,10 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         private static PlacementMasks s_cachedBaseline;
         private static bool s_cachedExpandedValid;
         private static PlacementMasks s_cachedExpanded;
+        // The camera pass asks for the baseline and the expanded count in one frame; both come from
+        // one walk over the scene's colliders. A count of none is never reused.
+        private static readonly int[] s_collidersOnLayer = new int[32];
+        private static int s_collidersCountedAt = -1;
 
         internal static PlacementMasks Resolve(bool verboseLog)
         {
@@ -210,6 +214,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 s_cacheFirstTileId = firstTileId;
                 s_cachedBaselineValid = false;
                 s_cachedExpandedValid = false;
+                s_collidersCountedAt = -1;
             }
             return firstTile != null;
         }
@@ -220,6 +225,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             s_cacheFirstTileId = 0;
             s_cachedBaselineValid = false;
             s_cachedExpandedValid = false;
+            s_collidersCountedAt = -1;
         }
 
         private static int MaskFromNames(string[] names, out string resolvedDesc)
@@ -241,15 +247,26 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         private static int CountCollidersOnMask(int mask)
         {
             if (mask == 0) return 0;
+            int counted = s_collidersCountedAt == Time.frameCount ? SumOnMask(mask) : 0;
+            if (counted > 0) return counted;
+
+            System.Array.Clear(s_collidersOnLayer, 0, s_collidersOnLayer.Length);
             Collider[] all = Object.FindObjectsByType<Collider>(
                 FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-            int n = 0;
             for (int i = 0; i < all.Length; i++)
             {
                 Collider c = all[i];
-                if (c == null) continue;
-                if ((mask & (1 << c.gameObject.layer)) != 0) n++;
+                if (c != null) s_collidersOnLayer[c.gameObject.layer]++;
             }
+            s_collidersCountedAt = Time.frameCount;
+            return SumOnMask(mask);
+        }
+
+        private static int SumOnMask(int mask)
+        {
+            int n = 0;
+            for (int layer = 0; layer < s_collidersOnLayer.Length; layer++)
+                if ((mask & (1 << layer)) != 0) n += s_collidersOnLayer[layer];
             return n;
         }
     }

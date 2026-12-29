@@ -296,6 +296,13 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // A candidate that can actually see the tile's focus point (main
         // entrance door, fixture) must beat every generic vantage.
         private const float ScoreFocusTargetBonus = 900f;
+        // Straight down onto a door shows hats, not who comes through it: past this pitch each degree
+        // costs about as much as 16 cm of mounting height earns.
+        private const float FocusSteepPitchDeg = 30f;
+        private const float FocusSteepPenaltyPerDeg = 25f;
+        // Past this distance a person at the door is only a few pixels tall on a monitor.
+        private const float FocusFarM = 10f;
+        private const float FocusFarPenaltyPerM = 100f;
         private const float GrandRoomMinFootprintM2 = 55f;
         private const float GrandRoomBackWallFraction = 0.72f;
         private const float GrandRoomTargetHeightM = 1.4f;
@@ -329,6 +336,10 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             output.Candidates = null;
             return candidates;
         }
+
+        // The relaxed pass differs only in its shorter centre distance, so it can add a candidate
+        // only after a strict pass refused one for that alone. Reset before the strict pass.
+        internal static bool RelaxedPassMayDiffer;
 
         // Compute's holder, reused so the synchronous path allocates no
         // ComputeResult. Main thread only; ComputeBudgeted never re-enters Compute,
@@ -830,6 +841,13 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 ? HallwayMinMountHeightM
                 : MinMountHeightM;
 
+            // None of these depends on the aim, whose search casts a ray per floor patch.
+            if (RejectsMountPoint(in masks, mountPos, kind, worldFloorY, minMountHeight, hitCol,
+                    originIdx, dirIdx, debug, sortedIndex, tile)) return;
+
+            // Only now does the room's floor matter; a room without a mount never pays for it.
+            CameraPlacementSafety.PrepareFloor(tile);
+
             if (semantic.RequireFocus)
             {
                 // Gate the final orientation once. A different playable patch is
@@ -838,11 +856,33 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 if (Vector3.Dot(lookDir, supportNormalWorld) <= 0f ||
                     Physics.Linecast(mountPos, semantic.FocusTarget, masks.SolidMask, QueryTriggerInteraction.Ignore)) return;
             }
-            else lookDir = CameraPlacementSafety.AimAtPlayablePatch(tile, mountPos, lookDir);
+            else
+            {
+                Vector3 patchDir = CameraPlacementSafety.AimAtPlayablePatch(tile, mountPos, lookDir);
+                if (aimProfile == "focus-target")
+                {
+                    // Look straight at the door or apparatus when that view passes the gates. The aim over
+                    // the nearest floor patch can leave it below the picture, and earns no bonus then.
+                    if (FocusInFrame(lookDir, lookDir) &&
+                        TryEvaluateSafetyGates(in masks, mountPos, Quaternion.LookRotation(lookDir.normalized, Vector3.up),
+                            lookDir.normalized, kind, worldFloorY, minUsefulCenter, hitCol, originIdx, dirIdx,
+                            debug, sortedIndex, tile, out _))
+                        patchDir = lookDir;
+                    if (FocusInFrame(patchDir, lookDir))
+                        doorwayScore -= Mathf.Max(0f, PitchDownDeg(patchDir) - FocusSteepPitchDeg) * FocusSteepPenaltyPerDeg
+                            + Mathf.Max(0f, lookDir.magnitude - FocusFarM) * FocusFarPenaltyPerM;
+                    else
+                    {
+                        aimProfile = "default";
+                        doorwayScore = 0f;
+                    }
+                }
+                lookDir = patchDir;
+            }
             Vector3 forward = lookDir.normalized;
             Quaternion rot = Quaternion.LookRotation(forward, Vector3.up);
             if (!TryEvaluateSafetyGates(
-                    in masks, mountPos, rot, forward, kind, worldFloorY, minUsefulCenter, minMountHeight,
+                    in masks, mountPos, rot, forward, kind, worldFloorY, minUsefulCenter,
                     hitCol, originIdx, dirIdx, debug, sortedIndex, tile,
                     out SafetyGateResult gate))
             {
@@ -887,15 +927,58 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 doorwayScore, roomFramingScore, aimProfile));
         }
 
+        // Whether a camera looking along forward shows a point in direction toFocus, with a tenth to spare.
+        private static bool FocusInFrame(Vector3 forward, Vector3 toFocus)
+        {
+            if (PitchDownDeg(forward) > MaxPitchDownDeg) return false;
+            Vector3 local = Quaternion.Inverse(Quaternion.LookRotation(forward.normalized, Vector3.up)) * toFocus;
+            float half = local.z * Mathf.Tan(CameraPlacementSafety.VerticalFov * 0.5f * Mathf.Deg2Rad) * 0.9f;
+            return local.z > 0f && Mathf.Abs(local.y) <= half && Mathf.Abs(local.x) <= half * CameraPlacementSafety.Aspect;
+        }
+
+        private static float PitchDownDeg(Vector3 direction) =>
+            -Mathf.Asin(Mathf.Clamp(direction.normalized.y, -1f, 1f)) * Mathf.Rad2Deg;
+
         // Recheck at the final support rotation, including the camera body's oriented box.
         internal static bool TrySupportView(Tile tile, in PlacementMasks masks, Vector3 position,
             Quaternion rotation, Collider support, SurfaceKind kind, float floorY, out SafetyGateResult gate,
             Vector3? supportFloor)
         {
-            return TryEvaluateSafetyGates(in masks, position, rotation, rotation * Vector3.forward, kind,
-                floorY, MinUsefulCenterDistRelaxedM, HallwayMinMountHeightM, support, 0, 0, false, 0, tile, out gate, supportFloor);
+            gate = default;
+            return !RejectsMountPoint(in masks, position, kind, floorY, HallwayMinMountHeightM, support, 0, 0, false, 0, tile) &&
+                TryEvaluateSafetyGates(in masks, position, rotation, rotation * Vector3.forward, kind,
+                floorY, MinUsefulCenterDistRelaxedM, support, 0, 0, false, 0, tile, out gate, supportFloor);
         }
 
+        private static bool RejectsMountPoint(in PlacementMasks masks, Vector3 mountPos, SurfaceKind kind,
+            float worldFloorY, float minMountHeight, Collider supportCollider,
+            int originIdx, int dirIdx, bool debug, int sortedIndex, Tile tile)
+        {
+            if (supportCollider != null && LooksLikeFixtureObstruction(supportCollider, 0f))
+            {
+                if (debug) LogReject(sortedIndex, tile, kind, "fixture-support", 0f, originIdx, dirIdx, supportCollider);
+                return true;
+            }
+
+            // Mount-height window above the entry floor.
+            float mountHeight = mountPos.y - worldFloorY;
+            if (mountHeight < minMountHeight || mountHeight > MaxMountHeightM)
+            {
+                if (debug) LogReject(sortedIndex, tile, kind, "height", mountHeight, originIdx, dirIdx, supportCollider);
+                return true;
+            }
+
+            // Embedding: the camera center must sit in open air.
+            if (Physics.CheckSphere(mountPos, MountClearRadiusM, masks.SolidMask, QueryTriggerInteraction.Ignore))
+            {
+                if (debug) LogReject(sortedIndex, tile, kind, "embedded", mountHeight, originIdx, dirIdx, supportCollider);
+                return true;
+            }
+
+            return false;
+        }
+
+        // RejectsMountPoint runs first in both callers.
         private static bool TryEvaluateSafetyGates(
             in PlacementMasks masks,
             Vector3 mountPos,
@@ -904,7 +987,6 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             SurfaceKind kind,
             float worldFloorY,
             float minUsefulCenter,
-            float minMountHeight,
             Collider supportCollider,
             int originIdx,
             int dirIdx,
@@ -917,27 +999,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             gate = default;
             if (forward.sqrMagnitude < 1e-6f) return false;
             forward.Normalize();
-
-            if (supportCollider != null && LooksLikeFixtureObstruction(supportCollider, 0f))
-            {
-                if (debug) LogReject(sortedIndex, tile, kind, "fixture-support", 0f, originIdx, dirIdx, supportCollider);
-                return false;
-            }
-
-            // Mount-height window above the entry floor.
             float mountHeight = mountPos.y - worldFloorY;
-            if (mountHeight < minMountHeight || mountHeight > MaxMountHeightM)
-            {
-                if (debug) LogReject(sortedIndex, tile, kind, "height", mountHeight, originIdx, dirIdx, supportCollider);
-                return false;
-            }
-
-            // Embedding: the camera center and full visual body must sit in open air.
-            if (Physics.CheckSphere(mountPos, MountClearRadiusM, masks.SolidMask, QueryTriggerInteraction.Ignore))
-            {
-                if (debug) LogReject(sortedIndex, tile, kind, "embedded", mountHeight, originIdx, dirIdx, supportCollider);
-                return false;
-            }
 
             if (BodyOverlapsBlockedCollider(mountPos, rot, masks.BodyOverlapMask, supportCollider, out Collider bodyHit))
             {
@@ -987,6 +1049,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
 
             if (centerDist < minUsefulCenter)
             {
+                if (centerDist >= MinUsefulCenterDistRelaxedM) RelaxedPassMayDiffer = true;
                 if (debug) LogReject(sortedIndex, tile, kind, "near-wall", centerDist, originIdx, dirIdx, supportCollider);
                 return false;
             }

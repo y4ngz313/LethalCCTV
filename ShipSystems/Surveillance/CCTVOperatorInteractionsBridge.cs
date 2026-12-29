@@ -22,7 +22,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const string PackId = "y4ngz.cctv.operator";
         private const string WorldInteractionId = "y4ngz.cctv.operator";
         private const string WorldManifestFileName = "y4ngz-cctv-operator.manifest.json";
-        private const string WorldBundleFileName = "y4ngz-cctv-playeranimations.lethalbundle";
+        private const string WorldBundleFileName = "y4ngz-cctv-playeranimations.animationbundle";
         private const string WorldBundleInternalName = "y4ngzcctvplayeranimations";
         private const string WorldControllerName = "Y4NGZ_CCTV_PlayerMetarig";
         private const string ViewmodelInteractionId = "y4ngz.cctv.operator.viewmodel";

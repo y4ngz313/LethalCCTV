@@ -98,6 +98,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         internal static bool IsActive => _bakeMat != null;
         internal static Material BakeMaterial => _bakeMat;
+        internal static bool IsRegisteredCamera(Camera cam) => cam != null && _camToSlot.ContainsKey(cam);
 
         /// <summary>
         /// One-shot start. Loads the shader bundle (via NightVisionShader.TryLoad),
@@ -140,6 +141,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         internal static void Shutdown()
         {
             DisableActiveFillLight();
+            CctvFeedLightingIsolator.ForceRestore();
             RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
             _subscribed = false;
@@ -160,8 +162,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void OnBeginCameraRendering(ScriptableRenderContext _, Camera cam)
         {
             DisableActiveFillLight();
+            if (cam == null) return;
+            CctvFeedLightingIsolator.BeginCameraScope(cam);
             // The fill light belongs to the night-vision bake; the raw path never lit it.
-            if (cam == null || _bakeMat == null) return;
+            if (_bakeMat == null) return;
             if (!_camToSlot.TryGetValue(cam, out int slot)) return;
             RenderTexture[] raw = QuadMonitor.RawRTs;
             if (raw == null || slot < 0 || slot >= raw.Length || !ReferenceEquals(cam.targetTexture, raw[slot]))
@@ -253,6 +257,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         internal static void ClearRegistrations()
         {
+            CctvFeedLightingIsolator.ForceRestore();
             foreach (var ambient in _ambient.Values) ambient.Restore();
             _ambient.Clear();
             foreach (var data in _retainedHistory.Values)
@@ -311,7 +316,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 LethalCCTVConfig cfg = SurveillanceBootstrap.Config;
                 bool nightVision = cfg == null || cfg.NightVisionEnabled.Value;
                 float lowLight = nightVision ? state.Exposure.NightBlend : 0f;
-                float retention = Mathf.Lerp(1f, cfg?.FeedColorRetention.Value ?? 0.08f, lowLight);
+                float retention = Mathf.Lerp(1f, cfg?.FeedColorRetention.Value ?? 0.75f, lowLight);
                 if (_bakeMat.HasProperty(NightVisionShader.NightVisionBlendPropertyId))
                     _bakeMat.SetFloat(NightVisionShader.NightVisionBlendPropertyId, lowLight);
                 if (_bakeMat.HasProperty(NightVisionShader.GrayscaleEnabledPropertyId))
@@ -335,6 +340,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 RestoreAmbient(cam);
                 DisableActiveFillLight();
+                CctvFeedLightingIsolator.EndCameraScope(cam);
             }
         }
 
@@ -364,7 +370,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
             float now = Time.unscaledTime;
             bool automatic = SystemInfo.supportsAsyncGPUReadback;
-            state.Exposure.Tick(now - state.LastBakeAt, cfg?.NightVisionGain.Value ?? 4f,
+            state.Exposure.Tick(now - state.LastBakeAt, cfg?.NightVisionGain.Value ?? 2f,
                 cfg == null || cfg.NightVisionEnabled.Value,
                 automatic && (cfg == null || cfg.NightVisionAutomaticLowLight.Value),
                 automatic && (cfg == null || cfg.NightVisionAutoGain.Value), still);

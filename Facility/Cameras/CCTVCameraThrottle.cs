@@ -23,11 +23,16 @@ namespace Y4NGZCompany.Facility.Cameras
         private float _elapsed;
         private bool _pendingWake;
         private float _pendingWakeAt;
-        // The last resolved interval was the unmanned idle rate of the slot that feeds the wall.
+        // This camera feeds a wall that the local player only watches.
         private bool _idleWall;
+        // When this camera last began to run, or -1 while it is stopped. A watched feed keeps the
+        // operator's rate for this long, so its exposure settles before it slows to the wall's pace.
+        private float _startedAt = -1f;
+        private const float OnlookerSettleSeconds = 0.5f;
+        private const float OnlookerFrozenIntervalSeconds = 1f;
 
-        /// <summary>Frames the wall's camera rendered at the unmanned idle rate (no operator
-        /// anywhere, the CCTV feed up on the wall).</summary>
+        /// <summary>Frames the wall's camera rendered while the local player was not at the
+        /// station and the CCTV feed was up on the wall.</summary>
         internal static long IdleWallFrames { get; private set; }
 
         internal void Configure(Camera cam, int slot, float activeFps, float inactiveFps, float idleFps)
@@ -40,6 +45,7 @@ namespace Y4NGZCompany.Facility.Cameras
             _elapsed = 0f;
             _pendingWake = false;
             _pendingWakeAt = 0f;
+            _startedAt = -1f;
             if (_cam != null)
             {
                 _cam.enabled = false;
@@ -76,22 +82,21 @@ namespace Y4NGZCompany.Facility.Cameras
             bool mainframeViewing = MainframeCameraFeedViewer.IsViewedCamera(_cam);
             if (!MonitorFocus.IsFocused && !observingRemoteFeed && !mainframeViewing)
             {
-                if (_cam.enabled) _cam.enabled = false;
-                _pendingWake = false;
-                _pendingWakeAt = 0f;
-                _elapsed = 0f;
+                StopCamera();
                 return;
             }
 
             float interval = MainframeCameraFeedModel.ResolveThrottleInterval(ResolveCurrentInterval(), mainframeViewing);
             if (interval <= 0f)
             {
-                if (_cam.enabled) _cam.enabled = false;
-                _pendingWake = false;
-                _pendingWakeAt = 0f;
-                _elapsed = 0f;
+                StopCamera();
                 return;
             }
+
+            if (_startedAt < 0f) _startedAt = Time.unscaledTime;
+            // Each pan step the operator sends asks for a wake. The watched wall cannot repaint that often.
+            if (_idleWall && !mainframeViewing && CCTVMonitorFeedSync.HasOperator && !IsSettling)
+                _pendingWake = false;
 
             if (_pendingWake)
             {
@@ -120,6 +125,17 @@ namespace Y4NGZCompany.Facility.Cameras
             {
                 _cam.enabled = false;
             }
+        }
+
+        private bool IsSettling => _startedAt < 0f || Time.unscaledTime - _startedAt < OnlookerSettleSeconds;
+
+        private void StopCamera()
+        {
+            if (_cam.enabled) _cam.enabled = false;
+            _pendingWake = false;
+            _pendingWakeAt = 0f;
+            _elapsed = 0f;
+            _startedAt = -1f;
         }
 
         private void CountIdleWallFrame()
@@ -169,7 +185,14 @@ namespace Y4NGZCompany.Facility.Cameras
 
                 if (!activeSlot)
                     return 0f;
-                return ResolveSeatedStationActiveInterval();
+                if (MonitorFocus.IsFocused)
+                    return ResolveSeatedStationActiveInterval();
+
+                // Another player operates: this wall repaints at the idle rate, so render no more than that.
+                _idleWall = true;
+                if (IsSettling)
+                    return ResolveSeatedStationActiveInterval();
+                return _idleInterval > 0f ? _idleInterval : OnlookerFrozenIntervalSeconds;
             }
 
             if (SurveillanceBootstrap.Config == null || !SurveillanceBootstrap.Config.DynamicActiveRendererEnabled.Value)

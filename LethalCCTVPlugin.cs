@@ -20,7 +20,7 @@ namespace LethalCCTV
     // Core 1.0.16 supplies BindingLabel, which names the player's bound keys in every CCTV prompt;
     // Core 1.0.17 supplies HudRoundEndCard.Encloses, which keeps the station focus off the round-end card;
     // Core 1.0.21 supplies architectural backing validation for floor fixtures.
-    [BepInDependency(CorePlugin.PluginGuid, "1.0.21")]
+    [BepInDependency(CorePlugin.PluginGuid, "1.0.22")]
     [BepInDependency("com.y4ngz.interactions", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.rune580.LethalCompanyInputUtils", BepInDependency.DependencyFlags.HardDependency)]
     [BepInDependency("com.sigurd.csync", BepInDependency.DependencyFlags.HardDependency)]
@@ -59,13 +59,14 @@ namespace LethalCCTV
     {
         public const string PluginGuid = "com.y4ngz.company.lethalcctv";
         public const string PluginName = "LethalCCTV";
-        public const string PluginVersion = "1.3.11";
+        public const string PluginVersion = "1.3.12";
 
         /// <summary>
         /// This build's wire-protocol revision for the module handshake. Covers
         /// camera shutdown, coded facility-device commands, the six CCTV named-message channels and
         /// the MainframeSupport spawn payload. Bump on a payload or authority change independently
-        /// of <see cref="PluginVersion"/>. 11 adds excluded slots to sightings, an incident cue ClientRpc and distinguishes
+        /// of <see cref="PluginVersion"/>. 12: MainframeSupport replicates when a lockdown drill began, ahead of its sighting
+        /// list, so an older peer reads another layout. 11 adds excluded slots to sightings, an incident cue ClientRpc and distinguishes
         /// a three-second burst from a disruptive alarm in the replicated reason code.
         /// 10: <c>y4ngz_cctv_feed_v1</c> adds feed kind/target and
         /// quantized pan/tilt/zoom fields, <c>y4ngz_cctv_anim_v1</c> adds mainframe target network id,
@@ -77,7 +78,7 @@ namespace LethalCCTV
         /// MainframeSupport's camera sighting list carries the drone alert flag, and the Security
         /// Drone's shock is the five charge, cancel, zap, spotted and launch ClientRpcs.
         /// </summary>
-        public const int CctvProtocolRevision = 11;
+        public const int CctvProtocolRevision = 12;
 
         public static LethalCCTVPlugin Instance { get; private set; }
 
@@ -189,7 +190,7 @@ namespace LethalCCTV
                 : BundleState.Missing);
 
             // Both are loaded lazily by loaders whose flags are private, so a present file reads as later.
-            const string playerAnimations = "y4ngz-cctv-playeranimations.lethalbundle";
+            const string playerAnimations = "y4ngz-cctv-playeranimations.animationbundle";
             yield return Bundle(
                 playerAnimations,
                 File.Exists(Path.Combine(dir, playerAnimations)) ? BundleState.Later

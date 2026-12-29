@@ -1,3 +1,4 @@
+using Unity.Netcode;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 
@@ -71,6 +72,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         public override void Start()
         {
+            // Parent unheld in-ship client clones before base.Start() so GrabbableObject.Start
+            // records ship-local targetFloorPosition and preserves the authored scale.
+            EnsureClientShipParent();
             base.Start();
             // GeneralImprovements' FixItemsFallingThrough postfix on
             // GrabbableObject.Start ("KEEPING <name> IN PLACE") re-flags settled
@@ -97,7 +101,42 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             base.OnNetworkSpawn();
             CCTVStickyNoteItem.RegisterLiveNote(this);
+            EnsureClientShipParent();
             ApplyVisual();
+        }
+
+        /// <summary>
+        /// With AutoObjectParentSync off (matching every vanilla GrabbableObject), NGO spawns
+        /// client clones unparented at the server's world pose. For an unheld note inside the ship,
+        /// parent it locally to HangarShip (elevatorTransform) while keeping its world pose so it
+        /// rides with the ship on connected clients too.
+        /// </summary>
+        internal void EnsureClientShipParent()
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network != null && network.IsServer && network.IsListening)
+                return;
+            if (isHeld || isPocketed || isHeldByEnemy || parentObject != null)
+                return;
+
+            StartOfRound round = StartOfRound.Instance;
+            Transform ship = round != null ? round.elevatorTransform : null;
+            if (ship == null || transform.parent != null)
+                return;
+
+            if (!isInShipRoom && !isInElevator && !CCTVStickyNoteItem.IsInsideShipBounds(round, transform.position))
+                return;
+
+            transform.SetParent(ship, worldPositionStays: true);
+            isInShipRoom = true;
+            isInElevator = true;
+            isInFactory = false;
+            fallTime = 1f;
+            hasHitGround = true;
+            reachedFloorTarget = true;
+            Vector3 localPos = transform.localPosition;
+            targetFloorPosition = localPos;
+            startFallingPosition = localPos;
         }
 
         public override void OnNetworkDespawn()

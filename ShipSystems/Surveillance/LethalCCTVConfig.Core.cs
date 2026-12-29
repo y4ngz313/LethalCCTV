@@ -130,10 +130,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // The snap budget is a property of the bundled camera mesh's mount
         // geometry, not a player dial.
         public float PhysicalCameraVisualMaxSnapOffsetM => 0.9f;
-        public ConfigEntry<bool> SecuritySweepEnabled { get; private set; }
-        public ConfigEntry<float> SecuritySweepYawDegrees { get; private set; }
-        public ConfigEntry<float> SecuritySweepSeconds { get; private set; }
-        public ConfigEntry<float> SecurityTrackDegreesPerSecond { get; private set; }
+        [SyncedEntryField] public SyncedEntry<bool> SecuritySweepEnabled;
+        [SyncedEntryField] public SyncedEntry<float> SecuritySweepYawDegrees;
+        [SyncedEntryField] public SyncedEntry<float> SecuritySweepSeconds;
+        [SyncedEntryField] public SyncedEntry<float> SecurityTrackDegreesPerSecond;
         public ConfigEntry<float> SecurityDetectionIndicatorIntensity { get; private set; }
         public ConfigEntry<float> SecurityIdleConeIntensity { get; private set; }
         public ConfigEntry<float> SecurityLensDotGlow { get; private set; }
@@ -161,6 +161,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         [SyncedEntryField] public SyncedEntry<bool> ShowMainEntranceTrackingBox;
         [SyncedEntryField] public SyncedEntry<bool> ShowFireExitTrackingBoxes;
         [SyncedEntryField] public SyncedEntry<bool> ShowApparatusTrackingBox;
+
+        // What the landing roll reads, for a joined player's MOONS page. CctvModuleConfig binds these before this
+        // object is made and every reader uses its fields; CSync sends only what is a field of this class.
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabled = CctvModuleConfig.CctvSecurityEnabled;
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabledRiskD = CctvModuleConfig.CctvSecurityEnabledRiskD;
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabledRiskC = CctvModuleConfig.CctvSecurityEnabledRiskC;
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabledRiskB = CctvModuleConfig.CctvSecurityEnabledRiskB;
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabledRiskA = CctvModuleConfig.CctvSecurityEnabledRiskA;
+        [SyncedEntryField] public SyncedEntry<bool> SecurityEnabledRiskS = CctvModuleConfig.CctvSecurityEnabledRiskS;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskD = CctvModuleConfig.CctvSecurityActiveChanceRiskD;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskC = CctvModuleConfig.CctvSecurityActiveChanceRiskC;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskB = CctvModuleConfig.CctvSecurityActiveChanceRiskB;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskA = CctvModuleConfig.CctvSecurityActiveChanceRiskA;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskS = CctvModuleConfig.CctvSecurityActiveChanceRiskS;
+        [SyncedEntryField] public SyncedEntry<float> SecurityActiveChanceRiskUnknown = CctvModuleConfig.CctvSecurityActiveChanceRiskUnknown;
 
         // === Focus Mouselook ===
         // Per-client. Mouselook on the active pane in focus mode; tuned camera

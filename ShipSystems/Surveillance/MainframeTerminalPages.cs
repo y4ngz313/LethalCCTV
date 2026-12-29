@@ -217,11 +217,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     eventSystem.SetSelectedGameObject(null);
             }
 
-            Cursor.lockState = _savedLockState;
-            Cursor.visible = _savedCursorVisible;
+            RestoreCursorOnExit();
             _audio?.StopIdle();
             _audio?.PlayPowerOff();
             Render(force: true);
+        }
+
+        private void RestoreCursorOnExit()
+        {
+            PlayerControllerB localPlayer = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            bool menuOwnsCursor = StartOfRound.Instance == null
+                || localPlayer == null
+                || (localPlayer.quickMenuManager != null && localPlayer.quickMenuManager.isMenuOpen)
+                || localPlayer.inTerminalMenu
+                || localPlayer.isTypingChat
+                || localPlayer.inSpecialMenu;
+            if (menuOwnsCursor)
+            {
+                // Preserve an active menu's unlocked cursor; only replay saved state if it was unlocked.
+                if (_savedLockState == CursorLockMode.None && _savedCursorVisible)
+                {
+                    Cursor.lockState = CursorLockMode.None;
+                    Cursor.visible = true;
+                }
+                return;
+            }
+
+            Cursor.lockState = CursorLockMode.Locked;
+            Cursor.visible = false;
         }
 
         internal void Tick()
@@ -1158,20 +1183,29 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static string StripComponents(GameObject root)
         {
             var removed = new SortedDictionary<string, int>(StringComparer.Ordinal);
-            // Two passes: a component another one requires goes once its dependant has gone.
+            // Two passes in reverse order: pass 0 strips dependants (e.g. CanvasScaler, GraphicRaycaster)
+            // while deferring Canvas so Unity never logs "Can't remove Canvas because ... depends on it";
+            // pass 1 strips Canvas and any remaining deferred base components.
             for (int pass = 0; pass < 2; pass++)
             {
-                foreach (Component component in root.GetComponentsInChildren<Component>(true))
+                Component[] components = root.GetComponentsInChildren<Component>(true);
+                for (int i = components.Length - 1; i >= 0; i--)
                 {
+                    Component component = components[i];
                     if (component == null || IsPlainUi(component))
+                        continue;
+                    if (pass == 0 && component is Canvas)
                         continue;
 
                     string name = component.GetType().Name;
                     try
                     {
                         UnityEngine.Object.DestroyImmediate(component);
-                        removed.TryGetValue(name, out int count);
-                        removed[name] = count + 1;
+                        if (component == null)
+                        {
+                            removed.TryGetValue(name, out int count);
+                            removed[name] = count + 1;
+                        }
                     }
                     catch (Exception)
                     {

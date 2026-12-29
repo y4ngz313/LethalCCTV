@@ -474,5 +474,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static bool _chairEventActive;
         private static int _focusEnteredFrame = -1;
         private static float _focusEnteredAt;
+        // The last frame that ended with the operator typing in the chat.
+        private static int _chatTypedFrame = -2;
     }
 }

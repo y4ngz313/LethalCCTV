@@ -398,6 +398,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ReleaseRenderTexture(ref _rightRenderTexture);
 
             _rigRoot = null;
+            _leftPainter.Release();
+            _leftCanvas = null;
             _leftCamera = null;
             _rightCamera = null;
             _slotImages = null;
@@ -466,6 +468,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 0f);
 
             RectTransform leftCanvas = CreateMonitorCanvas("LowerLeft", 0f, out _leftCamera, out _leftRenderTexture);
+            _leftCanvas = leftCanvas;
             CreateLowerLeftRigUi(leftCanvas);
 
             RectTransform rightCanvas = CreateMonitorCanvas("Right", MonitorWidth + 256f, out _rightCamera, out _rightRenderTexture);
@@ -480,6 +483,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ReleaseRenderTexture(ref _leftRenderTexture);
             ReleaseRenderTexture(ref _rightRenderTexture);
             _rigRoot = null;
+            _leftPainter.Release();
+            _leftCanvas = null;
             _leftCamera = null;
             _rightCamera = null;
             _slotImages = null;
@@ -565,6 +570,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
             hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
             hdrp.backgroundColorHDR = camera.backgroundColor;
+            hdrp.volumeLayerMask = 0;
             // The compositor draws one world-space UI canvas; the Core profile
             // strips the post, lighting and custom-pass work HDRP would otherwise run for it.
             // The profile's registry entry dies with the camera, so teardown needs no release.
@@ -664,7 +670,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             _targetOutlinesActive = true;
             CctvOutlineManager.Tick(null, false);
-            CctvScreenOutlineOverlay.Tick(true);
+            CctvTargetCache.RefreshIfDue();
+        }
+
+        /// <summary>The target boxes are placed only for a frame the left screen is about to show.</summary>
+        private static void PlaceTargetOutlines()
+        {
+            if (_targetOutlinesActive)
+                CctvScreenOutlineOverlay.Tick(true);
         }
 
         private static bool ShouldRunTargetOutlines()

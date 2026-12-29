@@ -91,14 +91,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 new ConfigDefinition(CameraPlacementSection, "Minimum Cameras"),
                 12,
                 new ConfigDescription(
-                    "If room selection finds fewer cameras than this, corridors are added back until the count is reached or none are left. The default is 12; 0 turns the minimum off, and Maximum Cameras wins if it is lower. Host decides.",
+                    "If room selection finds fewer cameras than this, corridors are planned from the start until the count is reached or none are left. Free slots up to Maximum Cameras are filled from other rooms and corridors either way. The default is 12; 0 turns the minimum off, and Maximum Cameras wins if it is lower. Host decides.",
                     new AcceptableValueRange<int>(0, 64)));
 
             MaximumCameraCount = cfg.BindSyncedEntry(
                 new ConfigDefinition(CameraPlacementSection, "Maximum Cameras"),
                 24,
                 new ConfigDescription(
-                    "The most cameras one building can have, counting cameras built into the interior; when there are too many, Camera Budget Priority decides which to keep. The default is 24; 0 turns off cameras inside buildings. Host decides.",
+                    "The most cameras one building can have, counting cameras built into the interior; when a room has no usable wall its camera goes to another room or corridor, and when there are too many, Camera Budget Priority decides which to keep. The default is 24; 0 turns off cameras inside buildings. Host decides.",
                     new AcceptableValueRange<int>(0, 64)));
 
             CameraBudgetPriority = cfg.BindSyncedEntry(

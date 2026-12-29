@@ -92,8 +92,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return clone;
         }
 
-        private static TextMeshPro CreateCameraLabel(Transform parent, int slotIndex, TMP_FontAsset fontAsset)
+        private static TextMeshPro CreateCameraLabel(SpawnBuild b, int slotIndex, TMP_FontAsset fontAsset)
         {
+            Transform parent = b.Root.transform;
             // Match CreateQuadrant's local-offset math so the label tracks each quad's
             // top-left interior corner, with a tiny +Z forward offset so it sits in
             // front of the quad's display mesh (not co-planar, not embedded behind it).
@@ -134,17 +135,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 rt.pivot = new Vector2(0f, 1f);
             }
 
-            // Cull-off on the per-instance fontMaterial. Setting _CullMode alone left the
-            // page indicator invisible under suspicion-2 (cull keyword not honoured); set
-            // the matching keyword too. fontMaterial is the auto-clone — never mutate
-            // fontSharedMaterial here, that would corrupt the TMP font asset across all
-            // labels (and across the page indicator, which holds a separate clone via the
-            // same getter).
-            if (tmp.fontMaterial != null)
-            {
-                tmp.fontMaterial.SetFloat("_CullMode", 0f);
-                tmp.fontMaterial.EnableKeyword("_FACE_CULLING_OFF");
-            }
+            // Reuse the build's tracked cull-off TMP material (with _FACE_CULLING_OFF) via
+            // fontSharedMaterial so we never leak per-label fontMaterial clones or mutate the
+            // shared TMP font asset. CleanupBuild / Despawn destroys the tracked material.
+            Material sharedFontMaterial = EnsureFocusChromeFontMaterial(b, fontAsset);
+            if (sharedFontMaterial != null)
+                tmp.fontSharedMaterial = sharedFontMaterial;
 
             // Force the text mesh to build immediately so layout is correct before
             // the first render.
@@ -179,15 +175,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // 2m × 0.3m rect comfortably fits "Page NN / NN" at 0.15m font size.
                 var rt = go.GetComponent<RectTransform>();
                 if (rt != null) rt.sizeDelta = new Vector2(QUADRANT_WIDTH_M * 2f, 0.3f);
-                // TMP's mesh has front/back faces and the
-                // shader culls one by default; depending on which direction the player views
-                // the monitor from, the indicator could face away. Use fontMaterial (the
-                // per-instance auto-cloned material) rather than fontSharedMaterial so we
-                // don't mutate the shared TMP font asset.
-                if (tmp.fontMaterial != null)
-                {
-                    tmp.fontMaterial.SetFloat("_CullMode", 0f);
-                }
+                // Reuse the build's tracked cull-off TMP material (with _FACE_CULLING_OFF) via
+                // fontSharedMaterial so the page indicator stays visible from either side without
+                // leaking an unowned fontMaterial clone or mutating the shared font asset.
+                Material sharedFontMaterial = EnsureFocusChromeFontMaterial(b, fontAsset);
+                if (sharedFontMaterial != null)
+                    tmp.fontSharedMaterial = sharedFontMaterial;
                 b.PageIndicator = tmp;
                 SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] Page indicator created (TextMeshPro 3D, font='{fontAsset.name}', fontSize={PAGE_INDICATOR_FONT_SIZE}).");
             }

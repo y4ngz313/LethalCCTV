@@ -245,6 +245,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void ClearResidualFocusAnimation(PlayerControllerB player, string reason)
         {
             if (player == null) return;
+            if (player.inAnimationWithEnemy != null) return;
             if (player.inTerminalMenu) return;
             if (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen) return;
             if (player.isTypingChat) return;
@@ -620,8 +621,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             QuadMonitor.SetFocusScreenTexture(null, false);
             QuadMonitor.SetPhysicalDisplayBlanked(QuadCameraAssignment.TotalCameraCount == 0);
-            Cursor.lockState = CursorLockMode.Locked;
-            Cursor.visible = false;
+            if (!HasBlockingUiInputContext(exitingPlayer))
+            {
+                Cursor.lockState = CursorLockMode.Locked;
+                Cursor.visible = false;
+            }
             PaneHighlight.ClearAll();
             HideCameraScanOverlay();
             _stationCameraControlActive = false;
@@ -696,17 +700,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnExitFocusPerformed(InputAction.CallbackContext context)
         {
+            bool isEscape = context.action == _inputActions?.ExitFocusKeyEscape;
+            TryLeaveFocus(isEscape, !isEscape);
+        }
+
+        private static void TryLeaveFocus(bool isEscape, bool isInteract)
+        {
             if (IsFocused)
             {
-                bool isEscape = context.action == _inputActions?.ExitFocusKeyEscape;
                 // Pressing [E] on the access button sets IsFocused=true during Interact_performed;
                 // ignore the same key-down reaching ExitFocusKey ([E]) on the entry frame/debounce window.
-                if (!isEscape &&
-                    (Time.frameCount <= _focusEnteredFrame + 1 ||
-                     Time.unscaledTime < _focusEnteredAt + 0.25f))
+                if (!CctvSeatKeyPolicy.Leaves(isEscape, isInteract,
+                        Time.frameCount - _focusEnteredFrame, Time.unscaledTime - _focusEnteredAt))
                 {
                     return;
                 }
+                if (ChatHoldsKeys)
+                    return;
                 if (CctvDeviceCommandLine.ConsumesInput)
                 {
                     WasActiveThisFrame = true;

@@ -357,14 +357,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
             int damage = Mathf.Max(1, force);
             _health -= damage;
-            if (playHitSFX)
-                PlayHitSfx();
-            if (_hitSparks != null)
-            {
-                _hitSparks.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-                _hitSparks.Play();
-            }
-            PlayHitFeedback(hitDirection);
+            PresentHit(hitDirection, playHitSFX);
 
             // The first hit on each camera always logs, verbose or not. "I swung and
             // nothing happened" is indistinguishable in a log from "the hitbox was never
@@ -385,6 +378,29 @@ namespace Y4NGZCompany.Facility.Cameras
                 CctvCameraShutdownSync.RequestPhysicalBreak(_camera.CameraIndex);
             }
             return true;
+        }
+
+        /// <summary>
+        /// A gunshot on a machine that does not count it: sparks, clank, flicker and kick, no damage and
+        /// no break request. The host counts gunshots and sends the break.
+        /// </summary>
+        internal void ShowHit(Vector3 hitDirection)
+        {
+            if (_broken || _camera == null || !CctvSecurityConfig.Current.BreakableCamerasEnabled)
+                return;
+            PresentHit(hitDirection, playSfx: true);
+        }
+
+        private void PresentHit(Vector3 hitDirection, bool playSfx)
+        {
+            if (playSfx)
+                PlayHitSfx();
+            if (_hitSparks != null)
+            {
+                _hitSparks.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                _hitSparks.Play();
+            }
+            PlayHitFeedback(hitDirection);
         }
 
         private void ApplyBreakLocal()
@@ -460,7 +476,9 @@ namespace Y4NGZCompany.Facility.Cameras
 
         // Alongside the hit sparks, a registered swing glitches the lens, kicks the
         // head, and starts smoke past half damage. These are local to the client that
-        // registered the hit, as with vanilla's shovel and shotgun damage passes.
+        // registered the hit, as with vanilla's shovel and shotgun damage passes; a Better
+        // Armory shot, traced on every machine, shows them everywhere (ShowHit). The smoke
+        // follows this machine's own count, so gunshots start it on the host only.
         private void PlayHitFeedback(Vector3 hitDirection)
         {
             float damage01 = Mathf.Clamp01(1f - Mathf.Max(0f, _health) / Mathf.Max(1f, _maxHealth));

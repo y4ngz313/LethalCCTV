@@ -8,6 +8,7 @@ using Y4NGZCore.Modules.Objectives;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Facility.Stash;
+using EnemyDisplayNames = Y4NGZCompany.Contracts._Shared.EnemyDisplayNames;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -20,6 +21,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // item/enemy/player in a level costs 60-142ms in one pass, so a rebuild processes at most
         // this many roots per RefreshIfDue call and publishes only when complete.
         private const int MaxRootsPerRefreshSlice = 32;
+        // A root can hold one renderer or a hundred, so the walk also stops on time.
+        private const float RootSliceBudgetMs = 0.5f;
         // Classifying every item in one collector pass spikes at 55-94ms, so classification runs
         // this many items per pass; the scan itself is a copy of CctvTargetRegistry.Items.
         private const int MaxItemsPerRefreshSlice = 64;
@@ -291,9 +294,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             try
             {
                 int end = Mathf.Min(_pendingRootIndex + MaxRootsPerRefreshSlice, _pendingRoots.Count);
-                for (; _pendingRootIndex < end; _pendingRootIndex++)
+                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() +
+                    (long)(System.Diagnostics.Stopwatch.Frequency * (RootSliceBudgetMs / 1000f));
+                while (_pendingRootIndex < end)
                 {
-                    PendingRootWork work = _pendingRoots[_pendingRootIndex];
+                    PendingRootWork work = _pendingRoots[_pendingRootIndex++];
+                    // Only live roots are queued, so a missing one despawned while it waited.
+                    if (work.Root == null) continue;
                     AddRootTarget(
                         work.Root,
                         work.Kind,
@@ -301,6 +308,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         work.FallbackRadius,
                         work.Label,
                         work.TryParentForRenderers);
+                    if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline) break;
                 }
             }
             finally
@@ -484,9 +492,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (enemy.isInsidePlayerShip || enemy.isOutside) return;
             if (enemy.gameObject == null || !enemy.gameObject.activeInHierarchy) return;
             TargetKind kind = IsObjectiveTarget(enemy, enemy.transform.position) ? TargetKind.Objective : TargetKind.Hostile;
-            string label = enemy.enemyType != null && !string.IsNullOrWhiteSpace(enemy.enemyType.enemyName)
-                ? enemy.enemyType.enemyName
-                : enemy.GetType().Name;
+            string label = EnemyDisplayNames.Resolve(enemy.enemyType != null ? enemy.enemyType.enemyName : null);
+            if (label.Length == 0)
+                label = enemy.GetType().Name;
             AddRootTarget(enemy.gameObject, kind, enemy.transform.position + Vector3.up, 1.0f, label);
         }
 

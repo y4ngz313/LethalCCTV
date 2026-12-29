@@ -174,6 +174,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static Texture2D _texture;
         private static Material _material;
         private static Mesh _mesh;
+        private static GameObject _prefabContainer;
 
         internal static GameObject Prefab { get; private set; }
         internal static Item ItemProperties { get; private set; }
@@ -246,12 +247,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
+        private static GameObject EnsurePrefabContainer()
+        {
+            if (_prefabContainer != null)
+                return _prefabContainer;
+
+            _prefabContainer = new GameObject("LethalCCTV_StickyNotePrefabContainer");
+            _prefabContainer.hideFlags = HideFlags.HideAndDontSave;
+            _prefabContainer.SetActive(false);
+            UnityEngine.Object.DontDestroyOnLoad(_prefabContainer);
+            return _prefabContainer;
+        }
+
         private static GameObject BuildPrefab()
         {
+            // Keep activeSelf == true under an inactive HideAndDontSave container (mirroring
+            // SecurityDroneAssets.BuildDroneCorePrefab and ExteriorEntranceCameraAnchor): the
+            // template stays dormant in the hierarchy while every Instantiate — including
+            // client-side Netcode replication — produces an immediately active clone whose
+            // NetworkBehaviour runs OnNetworkSpawn and binds its real NetworkObjectId.
             GameObject root = new GameObject(PrefabName);
-            root.SetActive(false);
-            root.hideFlags = HideFlags.HideAndDontSave;
-            UnityEngine.Object.DontDestroyOnLoad(root);
+            root.transform.SetParent(EnsurePrefabContainer().transform, false);
             root.transform.localScale = Vector3.one * VanillaNoteScale;
             SetTagSafe(root, "PhysicsProp");
             root.layer = ResolveLayer("Props", ResolveLayer("InteractableObject", 6));
@@ -261,7 +277,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             networkObject.SceneMigrationSynchronization = true;
             networkObject.SpawnWithObservers = true;
             networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
+            // Match every vanilla GrabbableObject: vanilla reparents dropped and ship-synced items
+            // locally on every peer (SetObjectAsNoLongerHeld, SyncShipUnlockablesClientRpc), which
+            // throws NotServerException on clients when AutoObjectParentSync is true.
+            networkObject.AutoObjectParentSync = false;
             CctvFixtureAssets.AssignStableNetworkHash(networkObject, "StickyNote", PrefabName);
 
             // Mesh and material are both left empty here: neither exists until
@@ -1110,10 +1129,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 note.hideFlags = HideFlags.None;
                 note.SetActive(true);
 
-                // Scale is authored BEFORE Spawn() on purpose: Netcode replicates
-                // the transform once, in the spawn payload. A localScale written
-                // after the spawn call only ever exists on the host, and every
-                // client would keep the prefab's default size (#582 review).
+                // Position, rotation, and scale are authored BEFORE Spawn() on purpose: with
+                // AutoObjectParentSync off, Netcode replicates the transform once in the
+                // CreateObjectMessage spawn payload (position, rotation, lossyScale) to all
+                // connected and late-joining clients while keeping the host's elevator parent.
                 CCTVStickyNoteProp prop = note.GetComponent<CCTVStickyNoteProp>();
                 prop?.AdoptAuthoredScale(anchor.localScale);
 
@@ -1231,19 +1250,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static bool IsExistingNoteCandidate(CCTVStickyNoteProp candidate)
         {
-            // The disabled prefab template lives in the same object space and
-            // would otherwise read as an existing note forever.
+            // The prefab template lives under an inactive container in the DontDestroyOnLoad
+            // scene and would otherwise read as an existing note forever.
             if (candidate == null || Prefab != null && candidate.gameObject == Prefab)
+                return false;
+            if (_prefabContainer != null && candidate.transform.IsChildOf(_prefabContainer.transform))
                 return false;
             // Assets and prefab templates report an invalid or unloaded scene.
             UnityEngine.SceneManagement.Scene scene = candidate.gameObject.scene;
             return scene.IsValid() && scene.isLoaded;
         }
 
+        internal static bool IsInsideShipBounds(StartOfRound round, Vector3 worldPosition)
+        {
+            if (round == null)
+                return false;
+            if (round.shipInnerRoomBounds != null && round.shipInnerRoomBounds.bounds.Contains(worldPosition))
+                return true;
+            return round.shipBounds != null && round.shipBounds.bounds.Contains(worldPosition);
+        }
+
         private static void AdoptExistingNote(CCTVStickyNoteProp note)
         {
             RegisterLiveNote(note);
             NormalizeRestoredNote(note.gameObject);
+            note.EnsureClientShipParent();
             if (CCTVOperatorStation.IsBuilding)
             {
                 _pendingPoseRepairNote = note;
@@ -1322,6 +1353,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 : Quaternion.Euler(VanillaFlatRestingEuler);
             note.transform.rotation = ship != null ? ship.rotation * repairedLocal : repairedLocal;
             note.floorYRot = Mathf.RoundToInt(repairedLocal.eulerAngles.y);
+            if (onAnchor)
+                note.AdoptAuthoredScale(anchor.localScale);
 
             SurveillanceBootstrap.Log?.LogInfo(
                 "[LethalCCTV] Restored CCTV sticky note came back from the save with no rotation; re-applied the " +
@@ -1329,19 +1362,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// #1418 — puts a save-restored note back under the ship. The loader
-        /// instantiates it under elevatorTransform, but NetworkObject.Spawn strips
-        /// that parent: with AutoObjectParentSync on and no network parent recorded,
-        /// NGO's spawn-time ApplyNetworkParenting detaches the object and keeps its
-        /// world pose (NetworkSpawnManager.SpawnNetworkObjectLocallyCommon). A fresh
-        /// note survives only because <see cref="PlaceAtAnchor"/> re-parents it
-        /// after Spawn; a restored note never went through it, so it stayed in world
-        /// space and was left behind when the ship flew.
-        ///
-        /// HangarShip carries a spawned scene NetworkObject, so this server-side
-        /// SetParent is accepted and replicated by NGO itself: a ParentSyncMessage
-        /// to connected peers and the parent in the spawn payload for late joiners,
-        /// exactly as for the fresh note.
+        /// #1418 — ensures a save-restored note stays under the ship on the host. With
+        /// AutoObjectParentSync off (matching every vanilla GrabbableObject), NetworkObject.Spawn
+        /// preserves the instantiate-time elevator parent on the host, and clients attach unparented
+        /// in-ship notes locally in <see cref="CCTVStickyNoteProp.EnsureClientShipParent"/> and
+        /// vanilla's <c>SyncShipUnlockablesClientRpc</c>. This server-side check still repairs any
+        /// detached host note (e.g., restored outside elevatorTransform).
         ///
         /// One-shot at adoption, after the rotation repair. The decision itself is
         /// <see cref="CctvStickyNoteRestorePolicy.DecideParentRepair"/>.
@@ -1507,10 +1533,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (grabbable == null)
                 return;
 
-            // Pose and scale go on before the parent so the ParentSyncMessage the
-            // re-parent below sends already carries them: clients apply that
-            // message's position, rotation and scale, and nothing else replicates a
-            // transform write on this note.
+            // Pose and scale go on the host transform; for fresh spawns SpawnNote already applied
+            // them prior to NetworkObject.Spawn so NGO's CreateObjectMessage carries them to all
+            // connected and late-joining clients.
             note.transform.SetPositionAndRotation(anchor.position, anchor.rotation);
             // The station root and the elevator are both authored at unit scale, so
             // the anchor's local scale is already the note's scale in ship space.
@@ -1522,11 +1547,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 note.transform.localScale = anchor.localScale;
 
             Transform ship = StartOfRound.Instance != null ? StartOfRound.Instance.elevatorTransform : null;
-            // Re-parenting is a replicated operation (AutoObjectParentSync), so it
-            // is server-only. It is needed on every spawn: Spawn() itself detaches
-            // the note from the instantiate-time elevator parent (#1418, see
-            // RepairRestoredNoteParent), and HangarShip's scene NetworkObject is what
-            // lets NGO accept and replicate this one.
+            // Server-side ship parenting (clients attach locally in CCTVStickyNoteProp.EnsureClientShipParent
+            // and vanilla SyncShipUnlockablesClientRpc because AutoObjectParentSync is off).
             NetworkManager network = NetworkManager.Singleton;
             bool isServer = network != null && network.IsServer && network.IsListening;
             if (isServer && ship != null && note.transform.parent != ship)

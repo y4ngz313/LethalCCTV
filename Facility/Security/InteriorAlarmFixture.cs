@@ -109,11 +109,26 @@ namespace Y4NGZCompany.Facility.Security
             InteriorAlarmAudio.Release(Siren);
             if (Registered.Remove(this))
                 RegistryVersion++;
-            if (Registered.Count == 0)
-            {
-                InteriorAlarmAudio.Reset();
-                _audioFrame = -1;
-            }
+            ResetSirenWhenUnused();
+        }
+
+        /// <summary>The last bar or camera voice to leave stops the shared siren and its clock.</summary>
+        internal static void ResetSirenWhenUnused()
+        {
+            if (Registered.Count > 0 || CameraSirenVoice.Registered.Count > 0)
+                return;
+
+            InteriorAlarmAudio.Reset();
+            _audioFrame = -1;
+        }
+
+        private void OnDestroy()
+        {
+            // Destroy only per-fixture _AlarmInstance clones created by FireExitLightBarLocator;
+            // static cached fallback/repaired materials are shared across fixtures and kept intact.
+            FireExitLightBarLocator.DestroyCloneMaterials(gameObject);
+            _alarmMaterials = Array.Empty<Material>();
+            _alarmRenderers = Array.Empty<Renderer>();
         }
 
         internal void Initialize(bool repairImportedMaterials = true, bool scaleNativeEmissive = false)
@@ -150,14 +165,20 @@ namespace Y4NGZCompany.Facility.Security
 
             ApplyAlarmEmission(0f);
 
-            if (Siren == null) Siren = gameObject.AddComponent<AudioSource>();
-            Siren.spatialBlend = 1f;
-            Siren.loop = true;
-            Siren.playOnAwake = false;
-            Siren.rolloffMode = AudioRolloffMode.Linear;
-            Siren.minDistance = 3f;
-            Siren.maxDistance = 42f;
-            Siren.dopplerLevel = 0f;
+            if (Siren == null) Siren = AddSiren(gameObject);
+        }
+
+        /// <summary>A source with the wall siren's reach, for a bar or for a camera in a room without one.</summary>
+        internal static AudioSource AddSiren(GameObject owner)
+        {
+            AudioSource siren = owner.AddComponent<AudioSource>();
+            siren.spatialBlend = 1f;
+            siren.loop = true;
+            siren.playOnAwake = false;
+            siren.rolloffMode = AudioRolloffMode.Linear;
+            siren.minDistance = 3f;
+            siren.maxDistance = 42f;
+            siren.dopplerLevel = 0f;
 
             // The persistent host completes the shared decode even if the first bar is pooled.
             if (!_loadStarted && SurveillanceBootstrap.Instance != null)
@@ -169,6 +190,8 @@ namespace Y4NGZCompany.Facility.Security
                     _loudnessEnvelope = BuildLoudnessEnvelope(clip);
                 });
             }
+
+            return siren;
         }
 
         private void EnsureAlarmVisualVisible()
@@ -452,16 +475,7 @@ namespace Y4NGZCompany.Facility.Security
             // the meltdown warning; it ends at the lock's end on the server clock.
             bool tripRed = ResolveTripRed(active);
 
-            // Meltdown alone is silent. A simultaneous protocol pulse keeps its full duration.
-            if (_audioFrame != Time.frameCount)
-            {
-                _audioFrame = Time.frameCount;
-                StartOfRound round = StartOfRound.Instance;
-                bool burst = securityActive && !MainframeProtocolDirector.IsProtocolAlarmVisualActive
-                    && CctvSecurityDirector.IsBurstAlarmActive;
-                _loudness = InteriorAlarmAudio.Tick(securityActive, burst ? CctvSecurityDirector.AlarmRemainingSeconds : -1f,
-                    round != null ? round.audioListener : null, _alarmClip, _loudnessEnvelope, CctvSecurityConfig.Current.AlarmAudioVolume);
-            }
+            TickSiren(securityActive);
 
             float pulse = securityActive ? Mathf.Lerp(0.25f, 1f, _loudness) : (meltdownActive ? 1f : 0f);
 
@@ -508,6 +522,21 @@ namespace Y4NGZCompany.Facility.Security
                 return;
 
             ApplyAlarmEmission(nativePulse);
+        }
+
+        /// <summary>Steps the one shared siren, once per frame whichever bar or camera voice asks first.
+        /// Meltdown alone is silent. A simultaneous protocol pulse keeps its full duration.</summary>
+        internal static void TickSiren(bool securityActive)
+        {
+            if (_audioFrame == Time.frameCount)
+                return;
+
+            _audioFrame = Time.frameCount;
+            StartOfRound round = StartOfRound.Instance;
+            bool burst = securityActive && !MainframeProtocolDirector.IsProtocolAlarmVisualActive
+                && CctvSecurityDirector.IsBurstAlarmActive;
+            _loudness = InteriorAlarmAudio.Tick(securityActive, burst ? CctvSecurityDirector.AlarmRemainingSeconds : -1f,
+                round != null ? round.audioListener : null, _alarmClip, _loudnessEnvelope, CctvSecurityConfig.Current.AlarmAudioVolume);
         }
 
         /// <summary>

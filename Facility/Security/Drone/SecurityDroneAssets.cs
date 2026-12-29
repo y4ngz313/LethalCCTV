@@ -468,6 +468,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
 
             NetworkObject networkObject = root.AddComponent<NetworkObject>();
             networkObject.SynchronizeTransform = true;
+            networkObject.AutoObjectParentSync = false;
             CctvFixtureAssets.AssignStableNetworkHash(networkObject, NetworkHashScope, DroneCorePrefabName);
 
             // Vanilla items are kinematic; GrabbableObject's own fall lerp places them.

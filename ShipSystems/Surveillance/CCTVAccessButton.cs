@@ -41,7 +41,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private const float StateRefreshIntervalSeconds = 0.2f;
         private const float PressSfxVolume = 0.9f;
         private const string ScanNodeName = "LethalCCTV_AccessButtonScanNode";
-        private const string ScanNodeHeader = "CCTV Station";
+        private const string ScanNodeHeader = "CCTV Terminal";
         private const string ScanNodeSubText = "View cameras";
 
         private static GameObject _root;

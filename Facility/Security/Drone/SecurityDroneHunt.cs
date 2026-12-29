@@ -89,8 +89,22 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 return false;
             if (marked)
                 return true;
-            float limit = knownBefore ? breakOffMeters : breakOffMeters - ReacquireMarginMeters;
-            return lineClear && distanceMeters <= limit;
+            return lineClear && distanceMeters <= SightLimit(knownBefore, breakOffMeters);
+        }
+
+        // The farthest a clear line counts for a player who is not marked.
+        private static float SightLimit(bool knownBefore, float breakOffMeters) =>
+            knownBefore ? breakOffMeters : breakOffMeters - ReacquireMarginMeters;
+
+        /// <summary>
+        /// The line a drone has to a player's head once worn gear counts: clear, and the gear does not hide its wearer from
+        /// machines. The gear is asked only where <see cref="Knows"/> uses the line, because every ask drains its battery:
+        /// about a clear line to a player who is not marked, within the distance that counts for them.
+        /// </summary>
+        internal static bool LineSeen<TPlayer>(bool lineClear, bool marked, bool knownBefore, float distanceMeters, float breakOffMeters,
+            TPlayer player, System.Func<TPlayer, bool> gearHides)
+        {
+            return lineClear && (marked || distanceMeters > SightLimit(knownBefore, breakOffMeters) || !gearHides(player));
         }
 
         /// <summary>This interval's sight check (<see cref="Knows"/>), remembered for the next.</summary>

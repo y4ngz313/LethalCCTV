@@ -270,7 +270,9 @@ namespace Y4NGZCompany.Facility.Cameras
             }
 
             string localPath = LocalProfilePath;
-            if (File.Exists(localPath))
+            // A player's own file would make that peer choose different cameras than the host, so it
+            // counts only while placements are being debugged.
+            if (SurveillanceBootstrap.Config?.PlacementDebugLoggingEnabled?.Value == true && File.Exists(localPath))
             {
                 var localReviews = new List<CameraPlacementReviewRecord>();
                 LoadProfile(localPath, localReviews);

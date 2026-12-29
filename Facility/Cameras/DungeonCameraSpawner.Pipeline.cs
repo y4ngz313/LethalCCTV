@@ -76,8 +76,8 @@ namespace Y4NGZCompany.Facility.Cameras
             // that spawn them, identically on every peer.
             CollectSpawnMarkerInputs(s_markerPads, s_markerApparatus);
 
-            // Build the entrance and fire-exit tile sets via closest-center-always
-            // attribution. The filter consults these because EntranceTeleport components
+            // Build the entrance and fire-exit tile sets (EntrancePadRoom).
+            // The filter consults these because EntranceTeleport components
             // live under Environment/Teleports/, not in a tile's own subtree.
             (HashSet<Tile> entranceTiles, HashSet<Tile> fireExitTiles) =
                 BuildEntranceTileSets(allTiles, s_markerPads);
@@ -173,6 +173,8 @@ namespace Y4NGZCompany.Facility.Cameras
             orderedPicks = ApplyObjectivePromotion(allTiles, orderedPicks);
             orderedPicks = ApplyFireExitPromotion(allTiles, orderedPicks, fireExitTiles);
 
+            RefillQueue refill = BuildRefillQueue(allTiles, rawPicks, orderedPicks, entranceTiles, fireExitTiles);
+
             // Selection ends here; the camera-spawn line times placement from this stamp.
             _placementStartedAt = System.Diagnostics.Stopwatch.GetTimestamp();
 
@@ -222,11 +224,12 @@ namespace Y4NGZCompany.Facility.Cameras
             CameraPlacementSafety.Prepare(allTiles);
             foreach (var authored in authoredCameraPoses)
                 CameraPlacementSafety.PrepareFloor(authored.Tile);
+            // Every other room's floor is built when its first mount survives (SurfaceMount).
+            if (placementDebugLogging)
             foreach (CameraPick safetyPick in orderedPicks)
             {
                 CameraPlacementSafety.PrepareFloor(safetyPick.Tile);
-                if (placementDebugLogging)
-                    SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV][PlacementSafety] tile='{safetyPick.Tile?.name}' " +
+                SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV][PlacementSafety] tile='{safetyPick.Tile?.name}' " +
                         CameraPlacementSafety.DescribeFloor(safetyPick.Tile));
             }
 
@@ -336,7 +339,10 @@ namespace Y4NGZCompany.Facility.Cameras
                     $"pos=({authored.WorldPosition.x:F2},{authored.WorldPosition.y:F2},{authored.WorldPosition.z:F2}) yaw={authored.WorldRotation.eulerAngles.y:F1}");
             }
 
-            for (int sortedIndex = 0; sortedIndex < orderedPicks.Count; sortedIndex++)
+            int plannedPicks = orderedPicks.Count;
+            for (int sortedIndex = 0;
+                 sortedIndex < orderedPicks.Count || TryDrawRefill(refill, orderedPicks, acceptedPoses);
+                 sortedIndex++)
             {
                 if (_spawnedCameras.Count >= _config.NormalizedMaximumCameraCount)
                 {
@@ -353,7 +359,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 // and any skip that still defeats one is logged as a warning so
                 // a missing guaranteed camera is diagnosable from one log line.
                 bool promotedPick = IsPromotedPick(pick.Reason);
-                if (occupiedCameraTiles.Contains(tile))
+                if (occupiedCameraTiles.Contains(tile) && !refill.Focus.HasValue)
                 {
                     SurveillanceBootstrap.Log.LogInfo(
                         $"[LethalCCTV] SURFACE_SKIP tile={sortedIndex} name={tile?.name} reason=tile-already-has-camera");
@@ -393,16 +399,15 @@ namespace Y4NGZCompany.Facility.Cameras
                     : worldAabbLocal;
                 // Promoted semantic rooms watch the object that justified their
                 // guaranteed camera rather than falling back to a generic room-center view.
-                Vector3? semanticFocus = null;
-                if (_hasMainEntrancePad && ReferenceEquals(tile, _mainEntranceTile))
-                    semanticFocus = _mainEntrancePadWorld + Vector3.up * 1.0f;
-                else if (_hasApparatusTarget && ReferenceEquals(tile, _apparatusTile))
-                    semanticFocus = _apparatusWorldPosition + Vector3.up * 0.8f;
+                Vector3? semanticFocus = refill.Focus;
+                if (!semanticFocus.HasValue && TryGetGuaranteedFocus(tile, out Vector3 guaranteedFocus))
+                    semanticFocus = guaranteedFocus;
 
                 CameraSemanticContext semantic = CameraSemanticContextBuilder.Build(
                     tile,
                     box,
-                    semanticFocus);
+                    semanticFocus,
+                    requireFocus: refill.Focus.HasValue);
 
                 // Cross-instance dedup: a non-promoted pick does not repeat the tile-local
                 // view of an earlier instance of the same tile prefab while another view exists.
@@ -414,6 +419,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 bool dedupAffected = false;
                 bool deferredReviewed = false;
 
+                refill.Searched = true;
                 patchRejects.Reset();
                 List<SurfaceMount.Candidate> candidates = null;
                 bool usingExpandedFallback = false;
@@ -421,10 +427,11 @@ namespace Y4NGZCompany.Facility.Cameras
                 string candidateTier = "strict";
                 if (box.size.sqrMagnitude >= 1e-6f)
                 {
+                    SurfaceMount.RelaxedPassMayDiffer = false;
                     candidates = SurfaceMount.Compute(
                         tile, box, sortedIndex, in placementParams, in placementMasks, in semantic,
                         relaxed: false, debug: placementDebugLogging, patchRejects);
-                    if (candidates.Count == 0)
+                    if (candidates.Count == 0 && SurfaceMount.RelaxedPassMayDiffer)
                     {
                         // Relaxed pass — allow a shorter useful center distance
                         // ("unless no alternative exists"), while still hard-
@@ -439,10 +446,11 @@ namespace Y4NGZCompany.Facility.Cameras
                         expandedFallbackAttempts++;
                         usingExpandedFallback = true;
                         candidateTier = "expanded";
+                        SurfaceMount.RelaxedPassMayDiffer = false;
                         candidates = SurfaceMount.Compute(
                             tile, box, sortedIndex, in placementParams, in expandedPlacementMasks, in semantic,
                             relaxed: false, debug: placementDebugLogging, patchRejects);
-                        if (candidates.Count == 0)
+                        if (candidates.Count == 0 && SurfaceMount.RelaxedPassMayDiffer)
                         {
                             candidateTier = "expanded-relaxed";
                             candidates = SurfaceMount.Compute(
@@ -453,7 +461,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 }
 
                 int grandRoomIndex = -1;
-                if (box.size.sqrMagnitude >= 1e-6f &&
+                if (box.size.sqrMagnitude >= 1e-6f && !refill.Focus.HasValue &&
                     SurfaceMount.TryComputeGrandRoomOverview(
                         tile, box, sortedIndex, in placementMasks,
                         placementDebugLogging, patchRejects, out SurfaceMount.Candidate grandRoomCandidate))
@@ -509,6 +517,11 @@ namespace Y4NGZCompany.Facility.Cameras
                     for (int ci = 0; ci < candidates.Count; ci++)
                     {
                         string r = null;
+                        if (refill.Focus.HasValue && TooCloseToCamera(candidates[ci].WorldPos, acceptedPoses))
+                        {
+                            lastRedundantReason = "beside another camera";
+                            continue;
+                        }
                         if (promotedPick || !IsRedundant(candidates[ci], acceptedPoses, pick, out r))
                         {
                             if (CameraPlacementReviewStore.ShouldRejectCandidate(
@@ -595,7 +608,10 @@ namespace Y4NGZCompany.Facility.Cameras
                             $"[LethalCCTV] SURFACE_SKIP tile={sortedIndex} name={tile?.name} reason=no-structural-candidate " +
                             $"patchRejects={patchRejects.Format()}");
                         if (promotedPick)
+                        {
                             WarnPromotedPickUnmounted(pick, "no-structural-candidate");
+                            if (!refill.Focus.HasValue) QueueExitViews(refill, allTiles, pick);
+                        }
                     }
                     else
                     {
@@ -605,7 +621,10 @@ namespace Y4NGZCompany.Facility.Cameras
                             SurveillanceBootstrap.Log.LogInfo(
                                 $"[LethalCCTV] SURFACE_SKIP tile={sortedIndex} name={tile?.name} reason=all-review-rejected {lastReviewRejectReason}");
                             if (promotedPick)
+                            {
                                 WarnPromotedPickUnmounted(pick, $"all-review-rejected {lastReviewRejectReason}");
+                                if (!refill.Focus.HasValue) QueueExitViews(refill, allTiles, pick);
+                            }
                         }
                         else
                         {
@@ -631,12 +650,16 @@ namespace Y4NGZCompany.Facility.Cameras
                         $"[LethalCCTV] SURFACE_SKIP tile={sortedIndex} name={tile?.name} " +
                         "reason=fixture-reservation-conflict source=surface-candidate");
                     if (promotedPick)
+                    {
                         WarnPromotedPickUnmounted(pick, "fixture-reservation-conflict");
+                        if (!refill.Focus.HasValue) QueueExitViews(refill, allTiles, pick);
+                    }
                     continue;
                 }
 
                 CameraPlacementReviewStore.ApplyCandidateDiagnostics(
                     holder, chosen, usingExpandedFallback ? "expanded" : "strict", chosenTier);
+                holder.WatchesMainEntrance = refill.Focus.HasValue && refill.FocusIsMainEntrance;
                 _spawnedCameras.Add(holder);
                 occupiedCameraTiles.Add(tile);
                 var acceptedPose = new AcceptedPose(
@@ -672,7 +695,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
             int skippedTotal = skippedNoCandidate + skippedRedundant;
             SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] Spawned {_spawnedCameras.Count} cameras (interior picks={orderedPicks.Count}, " +
+                $"[LethalCCTV] Spawned {_spawnedCameras.Count} cameras (interior picks={plannedPicks}, refills={refill.Drawn}, " +
                 $"skipped {skippedTotal}: {skippedNoCandidate} no-surface, {skippedRedundant} redundant, " +
                 $"expandedFallback={expandedFallbackAccepted}/{expandedFallbackAttempts}) " +
                 $"of {totalTiles} total tiles");
@@ -936,18 +959,22 @@ namespace Y4NGZCompany.Facility.Cameras
             return a.srcIndex.CompareTo(b.srcIndex);
         }
 
+        private static int ComparePads(Vector3 a, Vector3 b)
+        {
+            int cmp = QuantizeDm(a.x).CompareTo(QuantizeDm(b.x));
+            if (cmp == 0) cmp = QuantizeDm(a.z).CompareTo(QuantizeDm(b.z));
+            if (cmp == 0) cmp = QuantizeDm(a.y).CompareTo(QuantizeDm(b.y));
+            return cmp;
+        }
+
         private static int QuantizeDm(float v) => (int)Mathf.Round(v * 10f);
 
-        // Build the entrance-tile and fire-exit-tile sets via closest-center
-        // attribution. Algorithm:
+        // Build the entrance-tile and fire-exit-tile sets. Algorithm:
         //   - The dungeon-side pads come from the SpawnSyncedObject markers
         //     (CollectSpawnMarkerInputs), which already skips ship-side scripts
         //     (isEntranceToBuilding == true) and null entrancePoints.
-        //   - For each pad, find the tile whose Placement.Bounds.center is
-        //     closest to it (deterministic across runs).
-        //   - Bounds.Contains is a sanity check only — if the closest tile's
-        //     bounds don't contain the pad, log a warning (orphaned teleport)
-        //     and skip attribution rather than attribute to a near-miss tile.
+        //   - EntrancePadRoom.Find picks the tile for each pad; a pad inside no
+        //     tile logs a warning (orphaned teleport) and is skipped.
         //   - entranceId == 0 → entrance set; otherwise fire-exit set. The
         //     discriminator literal is Cecil-verified against
         //     RoundManager.FindMainEntranceScript IL.
@@ -958,6 +985,7 @@ namespace Y4NGZCompany.Facility.Cameras
             var fireExit = new HashSet<Tile>();
             _mainEntranceTile = null;
             _hasMainEntrancePad = false;
+            _fireExitPads.Clear();
             _mainEntrancePadWorld = Vector3.zero;
             bool reconLogging = _config.ReconLoggingEnabled.Value;
             bool placementDebugLogging = _config.PlacementDebugLoggingEnabled.Value;
@@ -973,31 +1001,14 @@ namespace Y4NGZCompany.Facility.Cameras
                 Vector3 padWorld = pad.PadWorld;
                 string kind = pad.IsMain ? "entrance" : "fire-exit";
 
-                Tile closestTile = null;
-                int closestIndex = -1;
-                float closestSqr = float.PositiveInfinity;
-                for (int j = 0; j < allTiles.Count; j++)
-                {
-                    Tile t = allTiles[j];
-                    Vector3 center = t.Placement.Bounds.center;
-                    float sqr = (center - padWorld).sqrMagnitude;
-                    if (sqr < closestSqr)
-                    {
-                        closestSqr = sqr;
-                        closestTile = t;
-                        closestIndex = j;
-                    }
-                }
-                if (closestTile == null) continue;
-
-                if (!closestTile.Placement.Bounds.Contains(padWorld))
+                Tile closestTile = EntrancePadRoom.Find(allTiles, padWorld, out int closestIndex);
+                if (closestTile == null)
                 {
                     if (placementDebugLogging)
                     {
                         SurveillanceBootstrap.Log.LogWarning(
                             $"[LethalCCTV] EntranceTeleport {kind} pad at " +
-                            $"({padWorld.x:F2},{padWorld.y:F2},{padWorld.z:F2}) is outside closest tile " +
-                            $"{closestTile.name} bounds; skipping attribution");
+                            $"({padWorld.x:F2},{padWorld.y:F2},{padWorld.z:F2}) is inside no tile; skipping attribution");
                     }
                     skippedOrphan++;
                     continue;
@@ -1016,10 +1027,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     bool better = _mainEntranceTile == null || closestIndex < mainEntranceSrcIndex;
                     if (!better && closestIndex == mainEntranceSrcIndex)
                     {
-                        int cmp = QuantizeDm(padWorld.x).CompareTo(QuantizeDm(_mainEntrancePadWorld.x));
-                        if (cmp == 0) cmp = QuantizeDm(padWorld.z).CompareTo(QuantizeDm(_mainEntrancePadWorld.z));
-                        if (cmp == 0) cmp = QuantizeDm(padWorld.y).CompareTo(QuantizeDm(_mainEntrancePadWorld.y));
-                        better = cmp < 0;
+                        better = ComparePads(padWorld, _mainEntrancePadWorld) < 0;
                     }
                     if (better)
                     {
@@ -1032,6 +1040,10 @@ namespace Y4NGZCompany.Facility.Cameras
                 else
                 {
                     fireExit.Add(closestTile);
+                    // Two exits in one room: the lowest quantized position (x, z, y) wins on every peer.
+                    if (!_fireExitPads.TryGetValue(closestTile, out Vector3 known)
+                        || ComparePads(padWorld, known) < 0)
+                        _fireExitPads[closestTile] = padWorld;
                     attributedFireExit++;
                 }
 

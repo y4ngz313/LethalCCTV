@@ -3,6 +3,7 @@ using UnityEngine;
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Facility.Lockdown;
+using Y4NGZCompany.Facility.Mainframe;
 namespace Y4NGZCompany.Facility.Security
 {
     internal static class MainframeProtocolDirector
@@ -21,6 +22,13 @@ namespace Y4NGZCompany.Facility.Security
         // wave voice lines), so the window needs no networking of its own.
         private static float _wavePulseVisualUntil;
 
+        private const float DrillAlarmSeconds = 10f;
+        // A drill older than this was running before this player joined: the doors are shut, without slam or tip.
+        private const float DrillNewsSeconds = 3f;
+        // Joined players: the mainframe that replicates the host's drill, and the drill already acted on.
+        private static MainframeSupport _followedMainframe;
+        private static float _followedDrill;
+
         internal static bool IsProtocolAlarmVisualActive =>
             (_activeEvent != MainframeProtocolEvent.None && Time.unscaledTime < _activeUntil)
             || Time.unscaledTime < _wavePulseVisualUntil;
@@ -31,6 +39,7 @@ namespace Y4NGZCompany.Facility.Security
             _activeUntil = 0f;
             _alarmLockdownEngaged = false;
             _wavePulseVisualUntil = 0f;
+            ShareDrillServer(0f);
             LockdownGates.End();
             // The lock's tile flicker and bar red end before the pulse restores, so
             // neither restore meets the other's lights.
@@ -53,6 +62,8 @@ namespace Y4NGZCompany.Facility.Security
         internal static void Tick()
         {
             CctvSecurityLightPulse.Tick();
+            FollowDrill();
+            EndDrillOpenedElsewhere();
             CctvSecurityConfig config = CctvSecurityConfig.Current;
             if (!config.Enabled)
                 return;
@@ -106,7 +117,55 @@ namespace Y4NGZCompany.Facility.Security
 
             _activeEvent = MainframeProtocolEvent.None;
             _activeUntil = 0f;
+            ShareDrillServer(0f);
             CctvSecurityLightPulse.Restore();
+        }
+
+        // Only the host is asked for a drill; joined players take it from the round's mainframe, late joiners too.
+        private static void ShareDrillServer(float beganAt)
+        {
+            MainframeSupport mainframe = MainframeSupport.Active;
+            if (mainframe != null)
+                mainframe.SetLockdownDrillServer(beganAt);
+        }
+
+        private static void FollowDrill()
+        {
+            MainframeSupport mainframe = MainframeSupport.Active;
+            if (mainframe == null || !mainframe.IsSpawned || mainframe.IsServer)
+                return;
+
+            if (_followedMainframe != mainframe)
+            {
+                _followedMainframe = mainframe;
+                _followedDrill = 0f;
+            }
+
+            float beganAt = mainframe.LockdownDrillBeganAt;
+            if (beganAt == _followedDrill)
+                return;
+
+            _followedDrill = beganAt;
+            if (beganAt <= 0f)
+            {
+                EndManualEvent(MainframeProtocolEvent.LockdownDrill);
+                return;
+            }
+
+            float age = Mathf.Max(0f, MainframeSupport.ServerTimeNow() - beganAt);
+            BeginEvent(MainframeProtocolEvent.LockdownDrill, DrillAlarmSeconds - age, quiet: age > DrillNewsSeconds);
+        }
+
+        // A Containment Breach that ends opens the shared gates whoever else holds them. The host ends the drill with them:
+        // left running, it would shut the doors for the next player who joins and keep a later alarm from opening them.
+        private static void EndDrillOpenedElsewhere()
+        {
+            if (_activeEvent != MainframeProtocolEvent.LockdownDrill || LockdownGates.Active)
+                return;
+
+            MainframeSupport mainframe = MainframeSupport.Active;
+            if (mainframe == null || !mainframe.IsSpawned || mainframe.IsServer)
+                EndManualEvent(MainframeProtocolEvent.LockdownDrill);
         }
 
         internal static bool BeginManualEvent(MainframeProtocolEvent evt)
@@ -114,7 +173,8 @@ namespace Y4NGZCompany.Facility.Security
             switch (evt)
             {
                 case MainframeProtocolEvent.LockdownDrill:
-                    BeginEvent(MainframeProtocolEvent.LockdownDrill, 10f);
+                    BeginEvent(MainframeProtocolEvent.LockdownDrill, DrillAlarmSeconds);
+                    ShareDrillServer(MainframeSupport.ServerTimeNow());
                     return true;
                 default:
                     return false;
@@ -123,6 +183,7 @@ namespace Y4NGZCompany.Facility.Security
 
         internal static bool EndManualEvent(MainframeProtocolEvent evt)
         {
+            ShareDrillServer(0f);
             if (evt == MainframeProtocolEvent.LockdownDrill && CanReleaseSharedGates())
                 LockdownGates.End();
 
@@ -136,17 +197,24 @@ namespace Y4NGZCompany.Facility.Security
 
             return false;
         }
-        private static void BeginEvent(MainframeProtocolEvent evt, float duration)
+
+        private static void BeginEvent(MainframeProtocolEvent evt, float duration, bool quiet = false)
         {
             _activeEvent = evt;
             _activeUntil = Time.unscaledTime + duration;
             CctvSecurityLightPulse.StartPulse(duration);
-            Announce(evt);
+            if (!quiet)
+                Announce(evt);
 
             switch (evt)
             {
                 case MainframeProtocolEvent.LockdownDrill:
                     LockdownGates.Prepare();
+                    if (quiet)
+                    {
+                        LockdownGates.ResumeLockdown();
+                        break;
+                    }
                     LockdownGates.Begin();
                     LockdownGates.PlaySlam();
                     break;

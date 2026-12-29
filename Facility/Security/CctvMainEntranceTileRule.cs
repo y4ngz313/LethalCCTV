@@ -17,9 +17,10 @@ namespace Y4NGZCompany.Facility.Security
     ///
     /// The tile is resolved the way <c>DungeonCameraSpawner.BuildEntranceTileSets</c> does it:
     /// the facility-side <see cref="EntranceTeleport"/> with entranceId 0, its pad attributed
-    /// to the closest tile whose bounds contain it. Cameras expose their DunGen tile through an
+    /// by the same <see cref="Cameras.Placement.EntrancePadRoom"/>. Cameras expose their DunGen tile through an
     /// <c>OwningTile</c> property; cameras without one (supplementary injections) fall back to
-    /// the tile whose bounds contain their position. Unconditional by design - no config.
+    /// the tile whose bounds contain their position. A camera next door that watches the entrance
+    /// because its room had no mount is excluded too. Unconditional by design - no config.
     /// </summary>
     internal static class CctvMainEntranceTileRule
     {
@@ -61,13 +62,14 @@ namespace Y4NGZCompany.Facility.Security
                     continue;
 
                 Tile owning = ReadOwningTile(state.CameraComponent) ?? FindTileContaining(state.Transform);
-                if (!ReferenceEquals(owning, _mainEntranceTile))
+                bool watchesEntrance = state.CameraComponent is Cameras.CCTVCamera camera && camera.WatchesMainEntrance;
+                if (!watchesEntrance && !ReferenceEquals(owning, _mainEntranceTile))
                     continue;
 
                 state.SecurityExclusionReason = ExclusionReason;
                 state.ClearActive();
                 CctvModuleConfig.Log?.LogInfo(
-                    $"[MoonContracts.CctvSecurity] Camera '{state.Label}' sits in the main-entrance tile '{owning.name}'; excluded from the security rotation.");
+                    $"[MoonContracts.CctvSecurity] Camera '{state.Label}' in tile '{owning?.name}' watches the main entrance; excluded from the security rotation.");
             }
         }
 
@@ -92,22 +94,8 @@ namespace Y4NGZCompany.Facility.Security
                 if (et == null || et.isEntranceToBuilding || et.entranceId != 0 || et.entrancePoint == null)
                     continue;
 
-                Vector3 pad = et.entrancePoint.position;
-                Tile closest = null;
-                float closestSqr = float.PositiveInfinity;
-                for (int j = 0; j < tiles.Count; j++)
-                {
-                    Tile t = tiles[j];
-                    if (t == null || t.Placement == null) continue;
-                    float sqr = (t.Placement.Bounds.center - pad).sqrMagnitude;
-                    if (sqr < closestSqr)
-                    {
-                        closestSqr = sqr;
-                        closest = t;
-                    }
-                }
-
-                if (closest != null && closest.Placement.Bounds.Contains(pad))
+                Tile closest = Cameras.Placement.EntrancePadRoom.Find(tiles, et.entrancePoint.position, out _);
+                if (closest != null)
                 {
                     _mainEntranceTile = closest;
                     _resolved = true;

@@ -548,6 +548,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// Button press clip from the station props bundle, shared by the taken-over
         /// vanilla monitor bezel buttons (CCTVVanillaMonitorButtons).
         /// </summary>
+        internal static bool NeedsButtonPressClip => !_accessButtonPressClipLoadAttempted;
+
         internal static AudioClip GetButtonPressClip()
         {
             if (_accessButtonPressClipLoadAttempted)

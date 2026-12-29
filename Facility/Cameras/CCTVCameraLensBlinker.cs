@@ -15,7 +15,6 @@ namespace Y4NGZCompany.Facility.Cameras
 {
     internal sealed class CCTVCameraLensBlinker : MonoBehaviour
     {
-        private const string BlinkAudioDirectory = "Audio";
         private const string BlinkAudioFileName = "freesoundsxx-button-press-beep-269718.mp3";
         private const string ActivePulseAudioFileName = "analog_computer_beep_1.ogg";
         // Distinct confirmed-detection cue for non-siren locks without a drone dispatch (separate
@@ -146,8 +145,6 @@ namespace Y4NGZCompany.Facility.Cameras
         private static readonly int EmissionColorId = Shader.PropertyToID("_EmissionColor");
 
         private static AudioClip _blinkClip;
-        private static bool _blinkClipLoadStarted;
-        private static bool _blinkClipLoadFailed;
 
         private Renderer _renderer;
         private MaterialPropertyBlock _properties;
@@ -205,7 +202,7 @@ namespace Y4NGZCompany.Facility.Cameras
             FacilityAudioClipLoader.Request(this, ActiveLoopAudioFileName, clip => _activeLoopClip = clip);
             FacilityAudioClipLoader.Request(this, RotationAudioFileName, clip => _rotationClip = clip);
             FacilityAudioClipLoader.Request(this, LockToneAudioFileName, clip => _lockToneClip = clip);
-            // The bootstrap owns the load, so a camera destroyed mid-load cannot strand it.
+            // The bootstrap owns the request: a Core older than the loader's own host runs the load on the requester.
             FacilityAudioClipLoader.Request(SurveillanceBootstrap.Instance != null ? (MonoBehaviour)SurveillanceBootstrap.Instance : this,
                 DroneAlertAudioFileName, clip => _droneAlertClip = clip);
         }
@@ -831,68 +828,11 @@ namespace Y4NGZCompany.Facility.Cameras
                 _audioSource.PlayOneShot(_blinkClip, scaledVolume);
         }
 
+        // Shared by every camera; the loader answers from its cache, or once, when the file is in.
         private void EnsureBlinkClipLoading()
         {
-            if (_blinkClip != null || _blinkClipLoadStarted || _blinkClipLoadFailed)
-                return;
-
-            string path = ResolveBlinkAudioPath();
-            if (string.IsNullOrEmpty(path))
-            {
-                _blinkClipLoadFailed = true;
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][CameraVisual] Blink audio missing: {BlinkAudioFileName}");
-                return;
-            }
-
-            _blinkClipLoadStarted = true;
-            StartCoroutine(LoadBlinkClip(path));
-        }
-
-        private IEnumerator LoadBlinkClip(string path)
-        {
-            using (UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(new Uri(path).AbsoluteUri, AudioType.MPEG))
-            {
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    _blinkClipLoadFailed = true;
-                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][CameraVisual] Failed loading blink audio '{path}': {request.error}");
-                    yield break;
-                }
-
-                AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                if (clip == null)
-                {
-                    _blinkClipLoadFailed = true;
-                    SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][CameraVisual] Blink audio decoded null: {path}");
-                    yield break;
-                }
-
-                clip.name = "LethalCCTV_CameraTipBlink";
-                _blinkClip = clip;
-                SurveillanceBootstrap.Log?.LogInfo($"[LethalCCTV][CameraVisual] Loaded camera blink audio from '{path}'.");
-            }
-        }
-
-        private static string ResolveBlinkAudioPath()
-        {
-            string pluginDir = null;
-            try
-            {
-                pluginDir = Path.GetDirectoryName(typeof(SurveillanceBootstrap).Assembly.Location);
-            }
-            catch (Exception ex)
-            {
-                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][CameraVisual] Blink audio plugin-dir resolve failed: {ex.Message}");
-            }
-
-            if (string.IsNullOrEmpty(pluginDir)) return null;
-
-            string nested = Path.Combine(pluginDir, BlinkAudioDirectory, BlinkAudioFileName);
-            if (File.Exists(nested)) return nested;
-
-            string flat = Path.Combine(pluginDir, BlinkAudioFileName);
-            return File.Exists(flat) ? flat : null;
+            if (_blinkClip == null)
+                FacilityAudioClipLoader.Request(this, BlinkAudioFileName, clip => _blinkClip = clip);
         }
     }
 }

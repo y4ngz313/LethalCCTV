@@ -52,12 +52,10 @@ namespace Y4NGZCompany.Facility.Security
             {
                 if (SpawnedAlarms[i] != null)
                 {
-                    Object.Destroy(SpawnedAlarms[i]);
-                    // #1433: the bar's meshes leave its tile; a respawn on the same doorway
-                    // must not find the old tile bounds still memoised. The invalidation runs before
-                    // the deferred Destroy, so it relies on the bar being a direct tile child (the
-                    // end-of-frame child-count drop forces the recompute).
+                    // #1433: invalidate before deferred Destroy, and free any per-instance
+                    // _AlarmInstance material clones even if the fixture never initialized.
                     Y4NGZCompany.Facility.Cameras.DungeonCameraSpawner.InvalidateContainingTileAabb(SpawnedAlarms[i].transform);
+                    FireExitLightBarLocator.DestroyClone(SpawnedAlarms[i]);
                 }
             }
             SpawnedAlarms.Clear();
@@ -234,8 +232,9 @@ namespace Y4NGZCompany.Facility.Security
                     }
                     else
                     {
-                        MarkTileCameras(tile, hasAlarmFixture: false);
-                        CctvModuleConfig.Log?.LogWarning($"[MoonContracts.CctvSecurity] No valid {AlarmPlacementRole} mount in camera tile '{tile.name}' or its neighbors; tile cameras excluded from hostile security.");
+                        // Such a room's cameras still hunt: the lens is their light, and they carry the siren.
+                        MarkTileCameras(tile, hasAlarmFixture: true, ownSiren: true);
+                        CctvModuleConfig.Log?.LogInfo($"[MoonContracts.CctvSecurity] No valid {AlarmPlacementRole} mount in camera tile '{tile.name}' or its neighbors; its cameras raise the alarm with their own lens and siren.");
                     }
                     CctvChildTiming.Record(served ? "InteriorAlarmSpawner.Spawn.CameraTile.Success"
                         : "InteriorAlarmSpawner.Spawn.CameraTile.Failed", startedAt, 1);
@@ -895,7 +894,7 @@ namespace Y4NGZCompany.Facility.Security
             if (!hasBounds)
             {
                 reason = "clone-no-renderers";
-                Object.Destroy(root);
+                FireExitLightBarLocator.DestroyClone(root);
                 return null;
             }
 
@@ -911,7 +910,7 @@ namespace Y4NGZCompany.Facility.Security
                 reason = "clone-centre-mismatch";
                 CctvModuleConfig.Log?.LogWarning(
                     $"[MoonContracts.CctvSecurity] LIGHTBAR_CENTRE_REJECT doorway='{doorway.name}' lateral={lateralError:0.000} vertical={verticalError:0.000} depth={depthError:0.000}.");
-                Object.Destroy(root);
+                FireExitLightBarLocator.DestroyClone(root);
                 return null;
             }
 
@@ -940,7 +939,7 @@ namespace Y4NGZCompany.Facility.Security
             return prop != null ? prop.GetValue(camera) as Tile : null;
         }
 
-        private static void MarkTileCameras(Tile tile, bool hasAlarmFixture)
+        private static void MarkTileCameras(Tile tile, bool hasAlarmFixture, bool ownSiren = false)
         {
             IReadOnlyList<CctvSecurityCameraState> cameras = CctvSecurityCameraRegistry.RegisteredCameras;
             if (cameras == null) return;
@@ -949,8 +948,9 @@ namespace Y4NGZCompany.Facility.Security
             {
                 CctvSecurityCameraState state = cameras[i];
                 if (state?.CameraComponent == null) continue;
-                if (ReadOwningTile(state.CameraComponent) == tile)
-                    CctvSecurityCameraRegistry.SetCameraHasAlarmFixture(state.CameraComponent, hasAlarmFixture);
+                if (ReadOwningTile(state.CameraComponent) != tile) continue;
+                if (ownSiren) CameraSirenVoice.Ensure(state.CameraComponent);
+                CctvSecurityCameraRegistry.SetCameraHasAlarmFixture(state.CameraComponent, hasAlarmFixture);
             }
         }
 

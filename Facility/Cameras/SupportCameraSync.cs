@@ -21,16 +21,21 @@ namespace Y4NGZCompany.Facility.Cameras
         private static CctvMessageChannel<ulong> _request;
         private static CctvMessageChannel<SupportCameraSnapshot> _response;
         private static IReadOnlyList<CCTVCamera> _base;
+        private static Vector3[] _basePositions;
         private static Dungeon _dungeon;
         private static float _nextPull;
         private static int _attempts;
         private static bool _settled, _orderDirty;
+        // Added cameras still waiting for the view limit every other camera has.
+        private static readonly Queue<CCTVCamera> Unlimited = new Queue<CCTVCamera>();
+        private const double LimitBudgetMs = 1.0;
+        private static System.Collections.IEnumerator _limiting;
 
         internal static void Initialize()
         {
             _request = new CctvMessageChannel<ulong>("y4ngz_cctv_support_pull_v1",
                 (writer, ticket) => writer.WriteValueSafe(ticket), ReadTicket, OnRequest, null);
-            _response = new CctvMessageChannel<SupportCameraSnapshot>("y4ngz_cctv_support_v1",
+            _response = new CctvMessageChannel<SupportCameraSnapshot>("y4ngz_cctv_support_v2",
                 SupportCameraSnapshot.Write, SupportCameraSnapshot.Read, null, OnSnapshot);
         }
 
@@ -50,6 +55,7 @@ namespace Y4NGZCompany.Facility.Cameras
         internal static void BaseReady(IReadOnlyList<CCTVCamera> cameras)
         {
             _base = cameras;
+            _basePositions = MountPositions(cameras);
             Dungeon dungeon = RoundManager.Instance?.dungeonGenerator?.Generator?.CurrentDungeon;
             if (!ReferenceEquals(_dungeon, null) && !ReferenceEquals(_dungeon, dungeon)) ResetDecisions();
             _dungeon = dungeon;
@@ -101,6 +107,8 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private static void ClearMaterialized()
         {
+            Unlimited.Clear();
+            _limiting = null;
             foreach (Action restore in Restore) restore();
             Restore.Clear();
             foreach (CCTVCamera camera in Added)
@@ -142,7 +150,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
             _response.SendClient(client, new SupportCameraSnapshot
             {
-                Ticket = ticket, BaseCount = _base.Count, Poses = Decisions.ToArray()
+                Ticket = ticket, BaseCount = _base.Count, BasePositions = _basePositions, Poses = Decisions.ToArray()
             });
         }
 
@@ -150,11 +158,29 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (_base == null || _dungeon == null || !Replay.Waiting || snapshot == null || snapshot.Ticket != Replay.Ticket)
                 return;
+            int differs = SupportCameraSnapshot.FirstDifference(snapshot.BasePositions, _basePositions);
+            if (differs >= 0)
+                SurveillanceBootstrap.Log?.LogWarning(
+                    $"[LethalCCTV] CAMERA_PEER_MISMATCH host={snapshot.BaseCount} client={_base.Count} " +
+                    $"first={differs}: this client placed its cameras differently from the host, " +
+                    "so feeds and alarms may not line up. Usual causes: different mod versions, a local camera " +
+                    "placement file, or contract objectives that reached this client late.");
+            else
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV] CAMERA_PEER_MATCH cameras={_base.Count}");
             if (!Replay.Accept(snapshot, _base.Count, Matches))
             {
                 Replay.Reset();
                 SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV] Support camera replay rejected a mismatched dungeon or base assignment.");
             }
+        }
+
+        private static Vector3[] MountPositions(IReadOnlyList<CCTVCamera> cameras)
+        {
+            var positions = new Vector3[cameras.Count];
+            for (int i = 0; i < positions.Length; i++)
+                if (cameras[i] != null) positions[i] = cameras[i].transform.position;
+            return positions;
         }
 
         private static bool Matches(SupportCameraPose pose)
@@ -170,6 +196,7 @@ namespace Y4NGZCompany.Facility.Cameras
         internal static void Tick()
         {
             if (_base == null || _dungeon == null) return;
+            LimitAddedViews();
             if (_orderDirty && !_settled && CctvNetworkRole.IsServer()) return;
             if (Replay.Waiting && Time.unscaledTime >= _nextPull)
             {
@@ -214,6 +241,40 @@ namespace Y4NGZCompany.Facility.Cameras
             }
             if (assign)
                 CCTVMonitorFeedSync.ApplyFeedToDisplay();
+        }
+
+        // A client has no floor for the rooms of the added cameras, so it is built in slices of a
+        // millisecond a frame; on the host the support search already built it.
+        private static void LimitAddedViews()
+        {
+            if (_limiting == null)
+            {
+                if (Unlimited.Count == 0) return;
+                _limiting = LimitView(Unlimited.Dequeue());
+            }
+            if (!_limiting.MoveNext()) _limiting = null;
+        }
+
+        private static System.Collections.IEnumerator LimitView(CCTVCamera camera)
+        {
+            if (camera == null) yield break;
+            long slice = System.Diagnostics.Stopwatch.GetTimestamp();
+            long budget = (long)(LimitBudgetMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
+            System.Collections.IEnumerator floor = CameraPlacementSafety.PrepareFloorBudgeted(camera.OwningTile,
+                () => System.Diagnostics.Stopwatch.GetTimestamp() - slice >= budget);
+            while (floor.MoveNext())
+            {
+                yield return null;
+                slice = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            if (camera == null) yield break;
+            // A resting view that fails the shared gate (an emergency mount) keeps the plain angle
+            // clamp: a limit around it would hold the camera still for the whole round.
+            if (CameraPlacementSafety.TryEnvelope(camera.OwningTile, camera.transform.position,
+                Quaternion.Euler(camera.BasePitchDeg, camera.BaseYawDeg, 0f), out CameraPanEnvelope envelope, out string reason))
+                camera.SafetyEnvelope = envelope;
+            SurveillanceBootstrap.Log?.LogInfo(
+                $"[LethalCCTV] SUPPORT_VIEW_LIMIT cam={camera.CameraIndex} limited={envelope != null} reason={reason ?? "none"}");
         }
 
         internal static List<CCTVCamera> CameraSnapshot()
@@ -279,7 +340,10 @@ namespace Y4NGZCompany.Facility.Cameras
             holder.Cam.fieldOfView = MonitorFocus.ResolveFeedFov(holder);
             holder.PlacementSource = pose.Retarget ? "support-retarget" : "support";
             if (!pose.Retarget)
+            {
                 CctvSecurityCameraRegistry.RegisterSupplementaryCamera(holder);
+                Unlimited.Enqueue(holder);
+            }
             else
             {
                 // Offsets and cached safe sectors are relative to the previous baseline.

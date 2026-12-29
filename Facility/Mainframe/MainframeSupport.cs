@@ -44,6 +44,11 @@ namespace Y4NGZCompany.Facility.Mainframe
             Security.CctvSecurityDirector.BurstReason,
         };
 
+        internal const string ScanHeaderText = "Facility Mainframe";
+        internal const string ScanSubTextLockedOut = "locked out";
+        internal const string ScanSubTextAccessGranted = "access granted";
+        internal const string ScanSubTextSecured = "secured";
+
         public bool IsHacked => _isHacked.Value;
         public bool IsLockedOut => SecurityTimeSeconds() < _lockoutEndTime.Value;
         public float LockoutRemaining => Mathf.Max(0f, _lockoutEndTime.Value - SecurityTimeSeconds());
@@ -51,6 +56,15 @@ namespace Y4NGZCompany.Facility.Mainframe
         public bool IsSecurityAlarmActive => _securityAlarmEndTime.Value > 0f && SecurityTimeSeconds() < _securityAlarmEndTime.Value;
         public float SecurityAlarmRemaining => Mathf.Max(0f, _securityAlarmEndTime.Value - SecurityTimeSeconds());
         public string SecurityAlarmReason => DecodeSecurityAlarmReason(_securityAlarmReasonCode.Value);
+
+        internal string ResolveScanSubText() => ResolveScanSubText(IsLockedOut, IsHacked);
+
+        internal static string ResolveScanSubText(bool isLockedOut, bool isHacked)
+        {
+            if (isLockedOut)
+                return ScanSubTextLockedOut;
+            return isHacked ? ScanSubTextAccessGranted : ScanSubTextSecured;
+        }
 
         private void OnEnable()
         {
@@ -67,10 +81,12 @@ namespace Y4NGZCompany.Facility.Mainframe
             base.OnNetworkSpawn();
             if (Active == null) Active = this;
             OnActionsNetworkSpawn();
+            OnScanNodeNetworkSpawn();
         }
 
         public override void OnNetworkDespawn()
         {
+            OnScanNodeNetworkDespawn();
             OnActionsNetworkDespawn();
             base.OnNetworkDespawn();
             if (Active == this) Active = null;
@@ -78,6 +94,9 @@ namespace Y4NGZCompany.Facility.Mainframe
 
         partial void OnActionsNetworkSpawn();
         partial void OnActionsNetworkDespawn();
+        partial void OnScanNodeNetworkSpawn();
+        partial void OnScanNodeNetworkDespawn();
+        partial void TickScanNode();
 
         // The splice overlay's entry point. The host accepts it only from a player at this
         // physical mainframe and runs the Login action's success path

@@ -58,6 +58,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static readonly Texture[] _targetTextures = new Texture[SlotCount];
         private static readonly bool[] _viewKnown = new bool[SlotCount];
         private static readonly bool[] _surfaceViewed = new bool[SlotCount];
+        private static readonly bool[] _slotWarmed = new bool[SlotCount];
+        private static Vector3 _lastViewForward;
+        private static bool _hasLastViewForward;
         // Mirror of each renderer's own render cadence while the gate holds it off, so the
         // skipped counts are in the same units as the profiler's render counts.
         private static readonly float[] _shadowElapsed = new float[SlotCount];
@@ -167,8 +170,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!ReferenceEquals(startOfRound, _startOfRound))
                 ResetForStartOfRound(startOfRound);
 
+            // Once vanilla has enabled the camera at least once for this lobby, one frame has
+            // rendered into its RenderTexture and normal visibility gating can take over.
+            if (!_slotWarmed[slot] && __instance.cam != null && __instance.cam.enabled)
+                _slotWarmed[slot] = true;
+
             float now = Time.unscaledTime;
-            if (now >= _nextRefreshAt)
+            if (now >= _nextRefreshAt || HasViewTurned(startOfRound))
                 RefreshVisibility(startOfRound, now);
 
             bool inTerminalMenu = player != null && player.inTerminalMenu;
@@ -178,7 +186,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 __instance.cam != __instance.mapCamera || MonitorFocus.IsBodycamFeedActive);
             if (VanillaMonitorRenderGatePolicy.AllowsRender(
                     gateEnabled, _viewKnown[slot], inTerminalMenu, MonitorFocus.IsFocused, _surfaceViewed[slot],
-                    displacedMap, externalView))
+                    displacedMap, externalView, _slotWarmed[slot]))
             {
                 // The skipped count restarts cleanly the next time the gate holds this slot.
                 _shadowElapsed[slot] = 0f;
@@ -232,10 +240,22 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _targetTextures[slot] = null;
                 _viewKnown[slot] = false;
                 _surfaceViewed[slot] = false;
+                _slotWarmed[slot] = false;
                 _shadowElapsed[slot] = 0f;
             }
+            _lastViewForward = Vector3.zero;
+            _hasLastViewForward = false;
             _nextRediscoveryAt = 0f;
             _nextRefreshAt = 0f;
+        }
+
+        private static bool HasViewTurned(StartOfRound startOfRound)
+        {
+            Camera view = ResolveViewCamera(startOfRound);
+            if (view == null)
+                return false;
+            float dot = _hasLastViewForward ? Vector3.Dot(_lastViewForward, view.transform.forward) : 0f;
+            return VanillaMonitorRenderGatePolicy.ShouldForceVisibilityRefresh(_hasLastViewForward, dot);
         }
 
         /// <summary>Re-evaluates which slots have a display surface in view. Runs at most
@@ -257,8 +277,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 // No view camera: every slot stays unknown, which fails open.
                 Camera view = ResolveViewCamera(startOfRound);
                 if (view == null)
+                {
+                    _hasLastViewForward = false;
                     return;
+                }
 
+                _lastViewForward = view.transform.forward;
+                _hasLastViewForward = true;
                 GeometryUtility.CalculateFrustumPlanes(view, _planes);
                 Vector3 viewPosition = view.transform.position;
 
@@ -344,7 +369,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _candidates.Add(renderer);
         }
 
-        private static Camera ResolveViewCamera(StartOfRound startOfRound)
+        /// <summary>The camera the local player looks through: their own, or the spectate camera.</summary>
+        internal static Camera ResolveViewCamera(StartOfRound startOfRound)
         {
             Camera active = startOfRound.activeCamera;
             if (active != null && active.isActiveAndEnabled)

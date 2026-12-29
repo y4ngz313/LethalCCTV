@@ -13,6 +13,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             cfg.Bind(DiagnosticsSection, "Low Light Revision", 1, "Internal marker for a one-time settings upgrade, set to 1 once it has run; do not edit. Your own setting.");
             cfg.Bind(DiagnosticsSection, "Machine Vision Revision", 1, "Internal marker for a one-time settings upgrade, set to 1 once it has run; do not edit. Your own setting.");
+            cfg.Bind(DiagnosticsSection, "Clear Feed Revision", 1, "Internal marker for a one-time settings upgrade, set to 1 once it has run; do not edit. Your own setting.");
             // === Phase 1.7 — Display ===
             // Display-side night-vision treatment applied to the per-quad clone material's
             // shader. Bool toggle bypasses both grayscale and gain; set false
@@ -22,13 +23,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 ShipMonitorSection,
                 "Night Vision Enabled",
                 true,
-                "Lets camera feeds switch to night vision, which brightens dark rooms and turns the picture mostly black and white. On by default; turn it off to see every feed in plain colour with no extra brightening. Your own setting.");
+                "Lets camera feeds switch to night vision, which brightens dark rooms and slightly mutes their colour. On by default; turn it off to see every feed in plain colour with no extra brightening. Your own setting.");
 
             NightVisionGain = cfg.Bind(
                 ShipMonitorSection,
                 "Night Vision Gain",
-                4.0f,
-                "How strongly night vision brightens a dark camera feed: with Night Vision Auto Gain on this is the most it will brighten, with it off every feed is brightened by exactly this much. The default is 4.0, and the mod keeps it between 0.5 and 8. Your own setting.");
+                2.0f,
+                "How strongly night vision brightens a dark camera feed: with Night Vision Auto Gain on this is the most it will brighten, with it off every feed is brightened by exactly this much. The default is 2.0, and the mod keeps it between 0.5 and 8. Your own setting.");
 
             NightVisionAutoGain = cfg.Bind(
                 ShipMonitorSection,
@@ -59,20 +60,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             FeedColorRetention = cfg.Bind(
                 ShipMonitorSection,
                 "Feed Color Retention",
-                0.08f,
-                "How much colour stays in a feed once night vision takes over in a dark room, from 0 for pure black and white to 1 for full colour; it also limits how coloured the fringes from Feed Chromatic Aberration look. The default of 0.08 keeps a little colour, and it has no effect while Night Vision Enabled is off. Your own setting.");
+                0.75f,
+                "How much colour stays in a feed once night vision takes over in a dark room, from 0 for pure black and white to 1 for full colour; it also limits how coloured the fringes from Feed Chromatic Aberration look. The default of 0.75 keeps most of the colour, and it has no effect while Night Vision Enabled is off. Your own setting.");
 
             FeedScanlineStrength = cfg.Bind(
                 ShipMonitorSection,
                 "Feed Scanline Strength",
-                0.018f,
-                "How dark the fine horizontal lines across the monitor picture are, like an old tube TV. At the default of 0.018 they are barely visible and 0 removes them; high values can shimmer against Feed Interlace Strength. Your own setting.");
+                0.008f,
+                "How dark the fine horizontal lines across the monitor picture are, like an old tube TV. At the default of 0.008 they are barely visible and 0 removes them; high values can shimmer against Feed Interlace Strength. Your own setting.");
 
             FeedNoiseStrength = cfg.Bind(
                 ShipMonitorSection,
                 "Feed Noise Strength",
-                0.006f,
-                "How much flickering grain covers the monitor picture. At the default of 0.006 the grain is faint, and 0 removes it. Your own setting.");
+                0f,
+                "How much flickering grain covers the monitor picture. Off at the default of 0; raise it a little for a rougher picture. Your own setting.");
 
             FeedVignetteStrength = cfg.Bind(
                 ShipMonitorSection,
@@ -174,29 +175,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 1.0f,
                 "Size of the camera bodies on walls and ceilings. The default of 1.0 is normal size, and the mod keeps it between 0.05 and 10. Your own setting.");
 
-            SecuritySweepEnabled = cfg.Bind(
-                CctvModuleConfig.SecuritySystemsSection,
-                "Security Sweep Enabled",
+            SecuritySweepEnabled = cfg.BindSyncedEntry(
+                new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Security Sweep Enabled"),
                 true,
-                "Makes working cameras slowly turn from side to side when nobody is steering them, and turn to follow a player they have spotted, so they watch more of the room. On by default; with it off cameras hold still and only see what is straight ahead of them. Host decides.");
+                new ConfigDescription("Makes working cameras slowly turn from side to side when nobody is steering them, and turn to follow a player they have spotted, so they watch more of the room. On by default; with it off cameras hold still and only see what is straight ahead of them. Host decides."));
 
-            SecuritySweepYawDegrees = cfg.Bind(
-                CctvModuleConfig.SecuritySystemsSection,
-                "Security Sweep Degrees",
+            SecuritySweepYawDegrees = cfg.BindSyncedEntry(
+                new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Security Sweep Degrees"),
                 44.0f,
-                "How far a camera turns to each side during its sweep, in degrees. At the default of 44 it covers 88 degrees in total, and it never turns past the 90 degrees its mount allows. Host decides.");
+                new ConfigDescription("How far a camera turns to each side during its sweep, in degrees. At the default of 44 it covers 88 degrees in total, and it never turns past the 90 degrees its mount allows. Host decides."));
 
-            SecuritySweepSeconds = cfg.Bind(
-                CctvModuleConfig.SecuritySystemsSection,
-                "Security Sweep Seconds",
+            SecuritySweepSeconds = cfg.BindSyncedEntry(
+                new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Security Sweep Seconds"),
                 14.0f,
-                "How many seconds one full sweep takes, from one side to the other and back. At the default of 14 cameras turn slowly; lower values sweep faster. Host decides.");
+                new ConfigDescription("How many seconds one full sweep takes, from one side to the other and back. At the default of 14 cameras turn slowly; lower values sweep faster. Host decides."));
 
-            SecurityTrackDegreesPerSecond = cfg.Bind(
-                CctvModuleConfig.SecuritySystemsSection,
-                "Security Track Degrees Per Second",
+            SecurityTrackDegreesPerSecond = cfg.BindSyncedEntry(
+                new ConfigDefinition(CctvModuleConfig.SecuritySystemsSection, "Security Track Degrees Per Second"),
                 38.0f,
-                "The fastest a camera can turn, in degrees per second, while it follows a player it has spotted; its sweep never goes faster than this either. The default is 38. Host decides.");
+                new ConfigDescription("The fastest a camera can turn, in degrees per second, while it follows a player it has spotted; its sweep never goes faster than this either. The default is 38. Host decides."));
 
             SecurityDetectionIndicatorIntensity = cfg.Bind(
                 CctvModuleConfig.SecuritySystemsSection,

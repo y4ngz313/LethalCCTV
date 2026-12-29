@@ -89,6 +89,24 @@ namespace Y4NGZCompany.Facility.Security
         /// <summary>Host: <see cref="EndServer"/> has scheduled the power restore. Always false on a client.</summary>
         internal static bool PowerRestorePending => _powerRestoreAt >= 0f;
 
+        private const float BreakerMissRetrySeconds = 2f;
+        private static BreakerBox _breaker;
+        private static float _breakerMissUntil;
+
+        // The interior's breaker box, kept while it exists. Light pulses and tile reactions read
+        // KeepsLightsOff, so a miss (an interior without one) is not searched again for a moment.
+        private static BreakerBox FindBreaker()
+        {
+            if (_breaker != null && _breaker.isActiveAndEnabled)
+                return _breaker;
+            if (Time.unscaledTime < _breakerMissUntil)
+                return null;
+
+            _breaker = UnityEngine.Object.FindObjectOfType<BreakerBox>();
+            _breakerMissUntil = _breaker == null ? Time.unscaledTime + BreakerMissRetrySeconds : 0f;
+            return _breaker;
+        }
+
         /// <summary>
         /// Every peer: a siren pulse's restore leaves the facility lights dark. The shutdown holds, or
         /// the power stays off (<see cref="SecurityPowerRule.LightsStayOff"/>): the apparatus is out,
@@ -106,7 +124,7 @@ namespace Y4NGZCompany.Facility.Security
                 if (round == null)
                     return false;
 
-                BreakerBox breaker = UnityEngine.Object.FindObjectOfType<BreakerBox>();
+                BreakerBox breaker = FindBreaker();
                 return SecurityPowerRule.LightsStayOff(round.powerOffPermanently, breaker != null,
                     breaker != null ? breaker.leversSwitchedOff : 0, _facilityPowerOn, PowerRestorePending);
             }
@@ -186,7 +204,7 @@ namespace Y4NGZCompany.Facility.Security
             bool refusedPowerOn = _refusedPowerOn;
             _refusedPowerOn = false;
             RoundManager round = RoundManager.Instance;
-            BreakerBox breaker = UnityEngine.Object.FindObjectOfType<BreakerBox>();
+            BreakerBox breaker = FindBreaker();
             bool restore = round != null && SecurityPowerRule.RestoresAtEnd(powerCut, _powerWasOnAtBegin, refusedPowerOn,
                 round.powerOffPermanently, breaker != null, breaker != null ? breaker.leversSwitchedOff : 0);
             if (restore)
@@ -347,7 +365,7 @@ namespace Y4NGZCompany.Facility.Security
             if (round == null)
                 return;
 
-            BreakerBox breaker = UnityEngine.Object.FindObjectOfType<BreakerBox>();
+            BreakerBox breaker = FindBreaker();
             bool leversDown = breaker != null && breaker.leversSwitchedOff > 0;
             if (!SecurityPowerRule.HeldOffByVanilla(round.powerOffPermanently, breaker != null,
                     breaker != null ? breaker.leversSwitchedOff : 0))

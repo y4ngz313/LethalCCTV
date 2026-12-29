@@ -50,6 +50,21 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 failureReason = "local-player-unavailable";
                 return false;
             }
+            if (player.isPlayerDead || !player.isPlayerControlled)
+            {
+                failureReason = "player-not-controlled";
+                return false;
+            }
+            if (player.inAnimationWithEnemy != null)
+            {
+                failureReason = "enemy-grab";
+                return false;
+            }
+            if (player.inSpecialMenu)
+            {
+                failureReason = "special-menu-open";
+                return false;
+            }
             if (player.inTerminalMenu)
             {
                 failureReason = "terminal-menu-open";
@@ -599,6 +614,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return "local-player-changed";
             if (player.teleportedLastFrame)
                 return "player-teleported";
+            if (player.inAnimationWithEnemy != null)
+                return "enemy-grab";
+            if (player.isInsideFactory || !player.isInHangarShipRoom)
+                return player.isInsideFactory ? "entered-factory" : "left-ship-room";
             if (!CCTVMonitorFeedSync.IsShipLandedForCctv())
                 return "round-ended";
             if (!CCTVMonitorFeedSync.IsLocalOperator)

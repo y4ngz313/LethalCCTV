@@ -22,6 +22,13 @@ namespace Y4NGZCompany.Facility.Cameras
     {
         private const string Source = "cctv-camera-pipeline";
 
+        // Older Core versions only expose the ordinary fixture claim.
+        private delegate bool ReserveAccessory(string label, string source, FixtureFootprint footprint,
+            Vector3 position, Quaternion rotation, out FixtureReservationHandle handle, out FixtureReservationConflict conflict);
+        private static readonly ReserveAccessory ReserveCamera =
+            typeof(FixtureReservationRegistry).GetMethod("TryReserveAccessory")?.CreateDelegate(typeof(ReserveAccessory)) as ReserveAccessory
+            ?? FixtureReservationRegistry.TryReserve;
+
         private static readonly FixtureFootprint CameraFootprint = new FixtureFootprint(
             Vector3.forward,
             Vector3.back,
@@ -109,7 +116,7 @@ namespace Y4NGZCompany.Facility.Cameras
         // depends on host-only reservations.
         private static bool TryReserve(Claim claim)
         {
-            if (FixtureReservationRegistry.TryReserve(
+            if (ReserveCamera(
                     $"CCTV camera {claim.CameraIndex}",
                     Source,
                     CameraFootprint,

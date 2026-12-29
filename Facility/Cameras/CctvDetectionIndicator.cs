@@ -63,7 +63,22 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private const float MaxPlayerConeDistanceSqr = 38f * 38f;
 
+        // Where the player at this machine looks from, and whether that is inside. Looked up once
+        // per frame for all cameras.
+        private static int _viewerFrame = -1;
+        private static bool _viewerInside;
+        private static Vector3 _viewerPosition;
+
         private void LateUpdate()
+        {
+            UpdateBeam();
+            // The head stops 30 degrees from its mount's facing while the feed turns further. Detection
+            // follows the feed, so the beam does too.
+            if (_beamLight != null && _beamLight.enabled)
+                _beamLight.transform.rotation = transform.rotation;
+        }
+
+        private void UpdateBeam()
         {
             if (_camera == null || _camera.IsSecurityBroken)
             {
@@ -71,7 +86,7 @@ namespace Y4NGZCompany.Facility.Cameras
                 return;
             }
 
-            // Disable volumetric cone spotlight when no local player is inside nearby and CCTV focus is off,
+            // Disable volumetric cone spotlight when the local viewer is not inside nearby and CCTV focus is off,
             // preventing 6-15+ simultaneous HDRP volumetric cones from rendering while the player is outside/in ship.
             if (!ShouldRenderConeNearLocalViewer())
             {
@@ -116,12 +131,41 @@ namespace Y4NGZCompany.Facility.Cameras
             if (MonitorFocus.IsFocused)
                 return true;
 
-            PlayerControllerB localPlayer = GameNetworkManager.Instance?.localPlayerController
-                                            ?? StartOfRound.Instance?.localPlayerController;
-            if (localPlayer == null || !localPlayer.isInsideFactory)
-                return false;
+            int frame = Time.frameCount;
+            if (_viewerFrame != frame)
+            {
+                _viewerFrame = frame;
+                ResolveViewer();
+            }
+            return _viewerInside
+                && (transform.position - _viewerPosition).sqrMagnitude <= MaxPlayerConeDistanceSqr;
+        }
 
-            return (transform.position - localPlayer.transform.position).sqrMagnitude <= MaxPlayerConeDistanceSqr;
+        /// <summary>
+        /// A living player counts where he stands. The game parks a dead player's body outside the map
+        /// and calls him outside, so he counts where his camera is, and inside when the player he watches
+        /// is. A ghost that flies its own camera (Y4NGZAfterlife) keeps the dead player's own inside flag
+        /// true to that camera, so that one counts as well. While he watches nobody, distance decides.
+        /// </summary>
+        private static void ResolveViewer()
+        {
+            _viewerInside = false;
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController
+                                       ?? round?.localPlayerController;
+            if (player == null)
+                return;
+
+            _viewerInside = player.isInsideFactory;
+            _viewerPosition = player.transform.position;
+            if (!player.isPlayerDead)
+                return;
+
+            PlayerControllerB watched = player.spectatedPlayerScript;
+            _viewerInside |= watched == null || watched.isInsideFactory;
+            Camera view = round != null ? round.activeCamera : null;
+            if (view != null)
+                _viewerPosition = view.transform.position;
         }
 
         private static float Multiplier(float? configured)
@@ -172,9 +216,8 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             if (_beamLight != null) return _beamLight;
             GameObject go = new GameObject("LethalCCTV_DetectionIndicator");
-            // Mount the beam on the visible dome head (its +Z is the lens per
-            // the split-model contract) so the cone shines from the prop the
-            // player sees; fall back to the invisible feed transform when the
+            // Mount the beam on the visible dome head so the cone shines from the
+            // prop the player sees (LateUpdate aims it); fall back to the invisible feed transform when the
             // physical visual has not built.
             Transform head = CCTVCameraVisual.TryGetRotatingHead(_camera);
             go.transform.SetParent(head != null ? head : transform, false);

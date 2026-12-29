@@ -166,6 +166,14 @@ namespace Y4NGZCompany.Facility.Security
         {
             CctvTripTileReaction.EndFlicker();
 
+            // Every round reset comes through here. With no lights held there is nothing to give back,
+            // and KeepsLightsOff may search the whole scene for the breaker box.
+            if (!_usedRoundPoweredLights && AffectedLights.Count == 0 && AffectedAnimators.Count == 0)
+            {
+                FinishRestore();
+                return;
+            }
+
             if (SecurityShutdownService.KeepsLightsOff)
             {
                 ParkForShutdown();

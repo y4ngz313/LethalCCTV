@@ -33,6 +33,8 @@ namespace Y4NGZCompany.Bootstrap
         internal const string DriverRegistry = "SurveillanceBootstrap.ShipStage.DriverRegistry";
         internal const string FocusChromeFontWarm = "SurveillanceBootstrap.ShipStage.FocusChromeFontWarm";
 
+        internal const string FirstEntryWarm = "SurveillanceBootstrap.ShipStage.FirstEntryWarm";
+
         private static int _claimedFrame = -1;
 
         /// <summary>Claims this frame for one heavy stage. False when another stage already did.</summary>

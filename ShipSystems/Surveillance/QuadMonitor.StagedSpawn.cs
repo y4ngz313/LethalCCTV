@@ -328,7 +328,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (labelFont != null)
                     {
                         for (int i = 0; i < 4; i++)
-                            b.CameraLabels[i] = CreateCameraLabel(b.Root.transform, i, labelFont);
+                            b.CameraLabels[i] = CreateCameraLabel(b, i, labelFont);
                     }
                     else
                     {

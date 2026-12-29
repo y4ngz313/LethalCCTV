@@ -112,13 +112,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 float floorSeconds = CctvRenderQueue.ResolveUnfocusedFloorSeconds(
                     MonitorFocus.IsFocused,
                     QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
-                bool sharedFloor = CCTVMonitorFeedSync.HasOperator;
 
                 // A callback that finds nothing to render does not spend the frame's
                 // render, so the next-oldest request gets it. Bounded by ClientCount.
                 for (int attempt = 0; attempt < ClientCount; attempt++)
                 {
-                    int chosen = Queue.SelectForFrame(now, frame, floorSeconds, sharedFloor);
+                    int chosen = Queue.SelectForFrame(now, frame, floorSeconds);
                     if (chosen < 0)
                         break;
                     if (Serve(chosen, now, frame))

@@ -147,6 +147,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void Postfix(ManualCameraRenderer __instance, bool __runOriginal)
         {
+            CCTVVanillaMonitorDisplay.ObserveDriver(__instance);
             if (!__runOriginal)
                 return;
             if (!CCTVVanillaMonitorDisplay.ShouldSuppressVanillaMonitorRendererUpdate(__instance))

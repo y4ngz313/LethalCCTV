@@ -24,7 +24,7 @@ After landing, sit at the ship's CCTV station to watch the cameras and a radar o
 
 ### The Cameras
 
-Cameras inside the facility feed the CCTV station. When security is active, a camera that spots you can call in a security drone. See Camera security and heat below.
+Up to 24 cameras inside the facility feed the CCTV station, with one at the main entrance and one at each fire exit where a wall allows it. When security is active, a camera that spots you can call in a security drone. See Camera security and heat below.
 
 ![A player walking into view of the main entrance camera on the CCTV station monitor](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/operator-feed.webp)
 
@@ -34,7 +34,7 @@ Cameras inside the facility feed the CCTV station. When security is active, a ca
 
 ### The mainframe
 
-Hacking into the mainframe will allow players to disable security, speak on an intercom, unlock stashes, stop monsters from coming out of vents for four minutes, highlight all loot, and more.
+Hacking into the mainframe will allow players to disable security, speak on an intercom, unlock stashes, stop monsters from coming out of vents for four minutes, highlight all loot, and more. Its CAMERAS page shows the camera feeds inside the facility too.
 
 ![LethalCCTV mainframe hacking](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/lethalcctv/mainframe-hacking.webp)
 
@@ -93,7 +93,8 @@ the mainframe and the stashes.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Contracted**          | Contract objectives show on the CCTV radar and feeds. The moon's contract risk sets how likely security is, and cameras cannot trip security during a Containment Breach.                                                                   |
 | **Y4NGZ Upgrades**      | The Chameleon perk makes cameras slower to spot you. The Field Operations tablet lists the cameras, can switch one off and shows the stash codes. The Supervisor minimap marks the cameras, and the Employee File counts your time on CCTV. |
-| **Better Armory**       | Its guns and ammo are in the default stash loot, and its gunfire damages cameras.                                                                                                                                                           |
+| **Better Armory**       | Its guns and ammo are in the default stash loot, and its gunfire damages cameras.                                                                                                                                                            |
+| **Type05**              | Every Type-05 body is a feed at the station: what its head sees and who it hunts.                                                                                                                                                            |
 | **OpenBodyCams**        | Every connected player gets their own named bodycam feed at the start of the CCTV station's feed list.                                                                                                                                      |
 | **GeneralImprovements** | With Better Monitors, the camera feed and radar use its big screens.                                                                                                                                                                        |
 

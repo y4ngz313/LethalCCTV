@@ -19,11 +19,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         // An invisible upgrade marker that keeps the vanilla ship-upgrade spawn plumbing
         // intact. The name feeds the NetworkObject hash, so it stays stable.
-        private const string PrefabName = "Y4NGZ_CCTVTerminal_Furniture";
+        private const string PrefabName = CCTVTerminalUnlockableIdRule.PrefabName;
+        private const string PlaceableHandleName = CCTVTerminalUnlockableIdRule.PlaceableHandleName;
         private const int PlaceableObjectLayer = 26;
         private static readonly Vector3 PlacementColliderSize = new Vector3(1.12f, 0.82f, 0.36f);
 
         private static bool _registrationAttempted;
+        private static GameObject _prefabContainer;
         private static GameObject _prefab;
         private static UnlockableItem _unlockable;
         private static MethodInfo _spawnUnlockableMethod;
@@ -110,6 +112,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _freeFurnitureEnsured = false;
             _vanillaStoreSpawnTipShown = false;
             ResetRuntimeOwnership();
+            if (start != null)
+                SyncResolvedUnlockableId(start);
         }
 
         internal static void BeforeLoadUnlockables()
@@ -156,6 +160,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             _ownershipReady = true;
             InvalidatePurchaseCache();
+            SyncResolvedUnlockableId();
             ApplyFreeEntitlement();
         }
 
@@ -176,6 +181,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             if (!TryFindUnlockable(out int id, out UnlockableItem item))
                 return;
+
+            // Keep both the prefab template and any live client/host clones stamped with the
+            // true unlockablesList index before returning on clients.
+            SyncPrefabAndLiveUnlockableId(id);
 
             // SaveGameValues includes hasBeenUnlockedByPlayer even for alreadyUnlocked
             // items in UnlockedShipObjects. SyncShipUnlockables sends that same flag.
@@ -244,13 +253,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         /// <summary>
         /// Points the store's request and confirm nodes at the unlockable's real list index
-        /// (DawnLibCompat.SyncShopUnlockableIds). Runs at Terminal.Start: after DawnLib numbered
-        /// the nodes in Terminal.Awake, before anyone can open the terminal to browse or buy.
+        /// (DawnLibCompat.SyncShopUnlockableIds), and stamps the same list index onto the
+        /// prefab template and any already-spawned live clones so client NGO replicas never
+        /// keep DawnLib's stale purchase-counter ID (e.g. colliding with Fuel Chute).
+        /// Runs at Terminal.Start: after DawnLib numbered the nodes in Terminal.Awake, before
+        /// anyone can open the terminal to browse or buy.
         /// </summary>
         internal static void SyncStorePurchaseIds()
         {
             if (!_soldInVanillaStore || _unlockable == null)
+            {
+                SyncResolvedUnlockableId();
                 return;
+            }
 
             try
             {
@@ -267,11 +282,132 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 {
                     SurveillanceBootstrap.Log?.LogDebug("[LethalCCTV] CCTV Terminal store purchase ID not checked: the unlockable or its store node is not in the unlockables list.");
                 }
+
+                if (listIndex >= 0)
+                    SyncPrefabAndLiveUnlockableId(listIndex);
+                else
+                    SyncResolvedUnlockableId();
             }
             catch (Exception ex)
             {
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to check the CCTV Terminal store purchase ID: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Resolves the CCTV Terminal's real index in <c>StartOfRound.unlockablesList</c> and
+        /// stamps both <see cref="_prefab"/> and any already-spawned live clones (host or client).
+        /// Client-safe and idempotent: runs after scene Awakes, before <c>StartOfRound.Start</c>,
+        /// at <c>Terminal.Start</c>, and before <c>StartOfRound.SyncShipUnlockablesClientRpc</c>.
+        /// </summary>
+        internal static void SyncResolvedUnlockableId(StartOfRound start = null)
+        {
+            try
+            {
+                if (TryFindUnlockable(start ?? StartOfRound.Instance, out int id, out _))
+                    SyncPrefabAndLiveUnlockableId(id);
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Failed to sync CCTV Terminal unlockable ID on prefab and live instances: {ex.Message}");
+            }
+        }
+
+        private static void SyncPrefabAndLiveUnlockableId(int id)
+        {
+            if (id < 0)
+                return;
+
+            StampUnlockableId(_prefab, id);
+
+            int stampedLive = StampLiveFurnitureInstances(id);
+            if (stampedLive > 0)
+            {
+                SurveillanceBootstrap.Log?.LogInfo(
+                    $"[LethalCCTV] Stamped unlockables list index {id} onto {stampedLive} live CCTV Terminal furniture instance(s).");
+            }
+        }
+
+        private static int StampLiveFurnitureInstances(int id)
+        {
+            if (id < 0)
+                return 0;
+
+            int changedCount = 0;
+
+            StartOfRound start = StartOfRound.Instance;
+            if (start != null &&
+                start.SpawnedShipUnlockables != null &&
+                start.SpawnedShipUnlockables.TryGetValue(id, out GameObject tracked) &&
+                tracked != null &&
+                !IsPrefabTemplateRoot(tracked) &&
+                StampUnlockableId(tracked, id))
+            {
+                changedCount++;
+            }
+
+            uint expectedPrefabHash = 0u;
+            if (_prefab != null)
+            {
+                NetworkObject templateNet = _prefab.GetComponent<NetworkObject>();
+                if (templateNet != null)
+                    expectedPrefabHash = templateNet.PrefabIdHash;
+            }
+
+            NetworkManager network = NetworkManager.Singleton;
+            NetworkSpawnManager spawns = network != null ? network.SpawnManager : null;
+            if (spawns != null)
+            {
+                foreach (NetworkObject netObj in spawns.SpawnedObjectsList)
+                {
+                    if (netObj == null)
+                        continue;
+
+                    GameObject candidate = netObj.gameObject;
+                    if (!CCTVTerminalUnlockableIdRule.IsLiveFurnitureInstance(
+                            IsPrefabTemplateRoot(candidate),
+                            expectedPrefabHash,
+                            netObj.PrefabIdHash,
+                            candidate.name,
+                            candidateHandleName: null))
+                    {
+                        continue;
+                    }
+
+                    if (StampUnlockableId(candidate, id))
+                        changedCount++;
+                }
+            }
+
+            PlaceableShipObject[] placeables = UnityEngine.Object.FindObjectsByType<PlaceableShipObject>(
+                FindObjectsInactive.Include,
+                FindObjectsSortMode.None);
+            for (int i = 0; i < placeables.Length; i++)
+            {
+                PlaceableShipObject placeable = placeables[i];
+                if (placeable == null)
+                    continue;
+
+                GameObject candidateRoot = placeable.parentObject != null
+                    ? placeable.parentObject.gameObject
+                    : placeable.gameObject;
+                NetworkObject candidateNet = candidateRoot.GetComponent<NetworkObject>();
+                uint candidateHash = candidateNet != null ? candidateNet.PrefabIdHash : 0u;
+                if (!CCTVTerminalUnlockableIdRule.IsLiveFurnitureInstance(
+                        IsPrefabTemplateRoot(candidateRoot),
+                        expectedPrefabHash,
+                        candidateHash,
+                        candidateRoot.name,
+                        placeable.gameObject.name))
+                {
+                    continue;
+                }
+
+                if (StampUnlockableId(candidateRoot, id))
+                    changedCount++;
+            }
+
+            return changedCount;
         }
 
         /// <summary>
@@ -342,6 +478,19 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
+        /// The purchase as vanilla announces it to everybody. Only the host's machine spawns the unlockable, so a
+        /// joined player, who may be the one who bought it, is told from here.
+        /// </summary>
+        internal static void AfterPurchaseAnnounced(int unlockableIndex)
+        {
+            if (!_soldInVanillaStore || ShipStartsWithTerminal || !TryFindUnlockable(out int id, out _) || id != unlockableIndex)
+                return;
+
+            InvalidatePurchaseCache();
+            AnnounceVanillaStoreInstall();
+        }
+
+        /// <summary>
         /// Standalone (Contracted-less) profiles buy the terminal from the vanilla
         /// ship store, which gives no feedback of its own beyond the credit deduction.
         /// Since the purchase spawns no furniture at all, the only thing it adds is the
@@ -357,8 +506,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             try
             {
                 HUDManager.Instance?.DisplayTip(
-                    "CCTV Terminal installed",
-                    "Press the red access button in front of the ship's monitor wall to view the cameras.",
+                    "CCTV Terminal",
+                    "Red button at the monitor wall.",
                     isWarning: false);
             }
             catch (Exception ex)
@@ -451,12 +600,26 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
+        private static GameObject EnsurePrefabContainer()
+        {
+            if (_prefabContainer != null)
+                return _prefabContainer;
+
+            _prefabContainer = new GameObject("LethalCCTV_TerminalFurniturePrefabContainer");
+            _prefabContainer.hideFlags = HideFlags.HideAndDontSave;
+            _prefabContainer.SetActive(false);
+            UnityEngine.Object.DontDestroyOnLoad(_prefabContainer);
+            return _prefabContainer;
+        }
+
         private static void BuildPrefab()
         {
+            // Keep activeSelf == true under an inactive HideAndDontSave container so the
+            // template never wakes in the scene (which previously triggered AutoParentToShip.Awake
+            // and an inactive-GameObject StartCoroutine error when toggled for SpawnUnlockable),
+            // while both host and client Netcode clones instantiate immediately active.
             GameObject root = new GameObject(PrefabName);
-            root.SetActive(false);
-            root.hideFlags = HideFlags.HideAndDontSave;
-            UnityEngine.Object.DontDestroyOnLoad(root);
+            root.transform.SetParent(EnsurePrefabContainer().transform, false);
 
             NetworkObject networkObject = root.AddComponent<NetworkObject>();
             networkObject.SynchronizeTransform = true;
@@ -486,7 +649,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Bounds placementBounds = CalculateLocalBounds(root.transform, placementMesh.transform);
             _defaultPlaceableYOffset = Mathf.Max(0f, -(placementBounds.center.y - placementBounds.extents.y));
 
-            GameObject handle = new GameObject("CCTVTerminal_PlaceableHandle");
+            GameObject handle = new GameObject(PlaceableHandleName);
             handle.transform.SetParent(root.transform, worldPositionStays: false);
             handle.transform.localPosition = placementBounds.center;
             handle.transform.localRotation = Quaternion.identity;
@@ -543,21 +706,30 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _prefab = root;
         }
 
-        private static void StampUnlockableId(GameObject root, int id)
+        private static bool StampUnlockableId(GameObject root, int id)
         {
             if (root == null || id < 0)
-                return;
+                return false;
 
+            bool changed = false;
             AutoParentToShip parent = root.GetComponent<AutoParentToShip>();
-            if (parent != null)
+            if (parent != null && CCTVTerminalUnlockableIdRule.NeedsStamp(parent.unlockableID, id))
+            {
                 parent.unlockableID = id;
+                changed = true;
+            }
 
             PlaceableShipObject[] placeables = root.GetComponentsInChildren<PlaceableShipObject>(includeInactive: true);
             for (int i = 0; i < placeables.Length; i++)
             {
-                if (placeables[i] != null)
+                if (placeables[i] != null && CCTVTerminalUnlockableIdRule.NeedsStamp(placeables[i].unlockableID, id))
+                {
                     placeables[i].unlockableID = id;
+                    changed = true;
+                }
             }
+
+            return changed;
         }
 
         /// <summary>
@@ -701,7 +873,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static bool IsPrefabTemplateRoot(GameObject root)
         {
-            if (root == null || _prefab == null)
+            if (root == null)
+                return false;
+
+            if (_prefabContainer != null &&
+                (ReferenceEquals(root, _prefabContainer) || root.transform.IsChildOf(_prefabContainer.transform)))
+            {
+                return true;
+            }
+
+            if (_prefab == null)
                 return false;
 
             if (ReferenceEquals(root, _prefab))
@@ -749,6 +930,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             try
             {
+                StampUnlockableId(_prefab, id);
                 if (ShouldUseDefaultPose(item))
                     ApplyDefaultFurniturePose(_prefab);
 
@@ -860,10 +1042,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static bool TryFindUnlockable(out int id, out UnlockableItem item)
         {
+            return TryFindUnlockable(StartOfRound.Instance, out id, out item);
+        }
+
+        private static bool TryFindUnlockable(StartOfRound start, out int id, out UnlockableItem item)
+        {
             id = -1;
             item = null;
 
-            var unlockables = StartOfRound.Instance?.unlockablesList?.unlockables;
+            var unlockables = start?.unlockablesList?.unlockables;
             if (unlockables == null)
                 return false;
 
@@ -944,13 +1131,38 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVTerminalUnlockable.BeginOwnershipSession(__instance);
         }
 
+        // DawnLib's Terminal.Awake hook inserts the CCTV Terminal entry into unlockablesList but stamps
+        // its purchase-counter ID (e.g. 40, colliding with Fuel Chute) onto the prefab template when
+        // hidden unlockables precede it. Re-stamp the prefab with its true list index immediately after
+        // Terminal.Awake so Netcode instantiates joining clients' clones with the true ID.
+        [HarmonyPatch(typeof(Terminal), "Awake")]
+        [HarmonyPostfix]
+        private static void AfterTerminalAwake()
+        {
+            CCTVTerminalUnlockable.SyncResolvedUnlockableId();
+        }
+
+        // Client-safe pre-Start sync so both host and clients hold the real list index on the prefab
+        // and any already-spawned clone before LoadUnlockables or SyncShipUnlockablesClientRpc runs.
+        [HarmonyPatch(typeof(StartOfRound), "Start")]
+        [HarmonyPrefix]
+        private static void BeforeStartOfRoundStart(StartOfRound __instance)
+        {
+            CCTVTerminalUnlockable.SyncResolvedUnlockableId(__instance);
+        }
+
+        // High priority so runtime ownership is ALWAYS reset before DawnLib's Normal-priority
+        // SaveDataPatch prefix replaces StartOfRound.LoadUnlockables and returns false.
         [HarmonyPatch(typeof(StartOfRound), "LoadUnlockables")]
         [HarmonyPrefix]
+        [HarmonyPriority(Priority.High)]
         private static void BeforeLoadUnlockables()
         {
             CCTVTerminalUnlockable.BeforeLoadUnlockables();
         }
 
+        // Runs whether vanilla or DawnLib executed the unlockables load; marks ownership ready
+        // and applies free entitlement without duplicating furniture already spawned or stored.
         [HarmonyPatch(typeof(StartOfRound), "LoadUnlockables")]
         [HarmonyPostfix]
         private static void AfterLoadUnlockables()
@@ -968,11 +1180,27 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CCTVTerminalUnlockable.SyncStorePurchaseIds();
         }
 
+        // Guarantee any client NGO clone carries the true unlockablesList index before vanilla's
+        // SyncShipUnlockablesClientRpc matches PlaceableShipObject.unlockableID against list indices.
+        [HarmonyPatch(typeof(StartOfRound), "SyncShipUnlockablesClientRpc")]
+        [HarmonyPrefix]
+        private static void BeforeSyncUnlockables(StartOfRound __instance)
+        {
+            CCTVTerminalUnlockable.SyncResolvedUnlockableId(__instance);
+        }
+
         [HarmonyPatch(typeof(StartOfRound), "SyncShipUnlockablesClientRpc")]
         [HarmonyPostfix]
         private static void AfterSyncUnlockables()
         {
             CCTVTerminalUnlockable.AfterSyncUnlockables();
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "BuyShipUnlockableClientRpc")]
+        [HarmonyPostfix]
+        private static void AfterPurchaseMessage(int unlockableID)
+        {
+            CCTVTerminalUnlockable.AfterPurchaseAnnounced(unlockableID);
         }
 
         [HarmonyPatch(typeof(StartOfRound), "ResetShipFurniture")]

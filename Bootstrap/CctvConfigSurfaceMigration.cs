@@ -16,6 +16,9 @@ namespace Y4NGZCompany.Bootstrap
         private const string StashLootBackupSuffix = ".pre-stash-loot.bak";
         private const string SecurityDefaultsBackupSuffix = ".pre-security-balance.bak";
         private const string BodycamRenderBackupSuffix = ".pre-bodycam-render.bak";
+        private const string ClearFeedBackupSuffix = ".pre-clear-feed.bak";
+
+        private const string ClearFeedRevision = "Clear Feed Revision";
 
         private const string ShutdownLadder = "drone,drone+mark,drone+siren,shutdown";
         private const string MeltdownLadder = "drone,drone+mark,drone+siren,meltdown";
@@ -353,6 +356,10 @@ namespace Y4NGZCompany.Bootstrap
                 // defaults; deliberately customized strengths survive this migration.
                 // The value passes act on v2 names; the v3 pass below moves the results.
                 Dictionary<string, MigratedValue> display = GetOrAddSection(sections, sectionOrder, "Display and Lighting");
+                // Before the two older passes, which write the current defaults and their own markers.
+                bool clearFeedChanged = MigrateClearFeedDefaults(sections);
+                if (clearFeedChanged)
+                    SetRevisionMarker(sections, sectionOrder, ClearFeedRevision);
                 if (!HasRevisionMarker(sections, "Display and Lighting", "Machine Vision Revision"))
                 {
                     MigrateDisplayDefault(display, "Feed Curvature Strength", 0.12f, 0f);
@@ -361,9 +368,10 @@ namespace Y4NGZCompany.Bootstrap
                     MigrateDisplayDefault(display, "Feed Roll Bar Strength", 0.10f, 0f);
                     MigrateDisplayDefault(display, "Feed Interlace Strength", 0.06f, 0f);
                     MigrateDisplayDefault(display, "Feed Dropout Strength", 0.04f, 0f);
-                    MigrateDisplayDefault(display, "Feed Scanline Strength", 0.055f, 0.018f);
-                    MigrateDisplayDefault(display, "Feed Noise Strength", 0.018f, 0.006f);
+                    MigrateDisplayDefault(display, "Feed Scanline Strength", 0.055f, 0.008f);
+                    MigrateDisplayDefault(display, "Feed Noise Strength", 0.018f, 0f);
                     SetRevisionMarker(sections, sectionOrder, "Machine Vision Revision");
+                    SetRevisionMarker(sections, sectionOrder, ClearFeedRevision);
                     string displayBackup = path + ".pre-machine-vision.bak";
                     if (!File.Exists(displayBackup)) File.Copy(path, displayBackup);
                     v2Changed = true;
@@ -389,10 +397,11 @@ namespace Y4NGZCompany.Bootstrap
 
                 if (!HasRevisionMarker(sections, "Display and Lighting", "Low Light Revision"))
                 {
-                    MigrateDisplayDefault(display, "Night Vision Gain", 2f, 4f);
-                    MigrateDisplayDefault(display, "Feed Color Retention", 0.35f, 0.08f);
+                    // The gain of 2 this build shipped is the current default again, so it stays.
+                    MigrateDisplayDefault(display, "Feed Color Retention", 0.35f, 0.75f);
                     MigrateDisplayDefault(performance, "Far Clip Plane", 40f, 120f);
                     SetRevisionMarker(sections, sectionOrder, "Low Light Revision");
+                    SetRevisionMarker(sections, sectionOrder, ClearFeedRevision);
                     string lightBackup = path + ".pre-low-light.bak";
                     if (!File.Exists(lightBackup)) File.Copy(path, lightBackup);
                     v2Changed = true;
@@ -440,7 +449,7 @@ namespace Y4NGZCompany.Bootstrap
                 if (securityDefaultsChanged)
                     SetRevisionMarker(current, currentOrder, "Security Defaults Revision");
                 bool bodycamRenderChanged = MigrateBodycamRenderDefault(current);
-                if (!v2Changed && !v3Changed && !stationHudRetired && !stashPoolChanged && !securityDefaultsChanged && !bodycamRenderChanged)
+                if (!v2Changed && !v3Changed && !stationHudRetired && !stashPoolChanged && !securityDefaultsChanged && !bodycamRenderChanged && !clearFeedChanged)
                     return;
 
                 // Both backups hold the file as it was on disk when this launch began.
@@ -462,6 +471,9 @@ namespace Y4NGZCompany.Bootstrap
                 string bodycamRenderBackupPath = path + BodycamRenderBackupSuffix;
                 if (bodycamRenderChanged && !File.Exists(bodycamRenderBackupPath))
                     File.Copy(path, bodycamRenderBackupPath, overwrite: false);
+                string clearFeedBackupPath = path + ClearFeedBackupSuffix;
+                if (clearFeedChanged && !File.Exists(clearFeedBackupPath))
+                    File.Copy(path, clearFeedBackupPath, overwrite: false);
 
                 var output = new StringBuilder();
                 for (int sectionIndex = 0; sectionIndex < currentOrder.Count; sectionIndex++)
@@ -498,6 +510,9 @@ namespace Y4NGZCompany.Bootstrap
                 if (bodycamRenderChanged)
                     logger?.LogInfo(
                         $"[LethalCCTV] Updated the untouched [Ship Monitor] Bodycam Render Hz default (15 -> 24) and saved backup '{Path.GetFileName(bodycamRenderBackupPath)}'.");
+                if (clearFeedChanged)
+                    logger?.LogInfo(
+                        $"[LethalCCTV] Updated the untouched [Ship Monitor] feed picture defaults (colour, gain, grain, scanlines) and saved backup '{Path.GetFileName(clearFeedBackupPath)}'.");
             }
             catch (Exception exception)
             {
@@ -567,12 +582,47 @@ namespace Y4NGZCompany.Bootstrap
                 entries[key] = new MigratedValue { Value = "false", Priority = 1 };
         }
 
-        private static void MigrateDisplayDefault(Dictionary<string, MigratedValue> entries, string key, float oldValue, float newValue)
+        private static bool MigrateDisplayDefault(Dictionary<string, MigratedValue> entries, string key, float oldValue, float newValue)
         {
-            if (entries.TryGetValue(key, out var entry) &&
-                float.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) &&
-                Math.Abs(value - oldValue) < 0.00001f)
-                entry.Value = newValue.ToString(CultureInfo.InvariantCulture);
+            if (!entries.TryGetValue(key, out var entry) ||
+                !float.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) ||
+                Math.Abs(value - oldValue) >= 0.00001f)
+                return false;
+
+            entry.Value = newValue.ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        // Moves the darker, almost colourless feed defaults to the clear ones, once. A value counts as a
+        // shipped default only if the file comes from a build that shipped it: the Low Light marker arrived
+        // with gain 4 and retention 0.08, the Machine Vision marker with scanlines 0.018 and noise 0.006.
+        // In a file without that marker the same number is the player's own choice. The Ship Monitor names
+        // are newer than both markers, so values under them always qualify.
+        private static bool MigrateClearFeedDefaults(Dictionary<string, Dictionary<string, MigratedValue>> sections)
+        {
+            if (HasRevisionMarker(sections, RevisionMarkerSection, ClearFeedRevision))
+                return false;
+
+            bool changed = false;
+            foreach (string section in new[] { "Display and Lighting", "Ship Monitor" })
+            {
+                if (!sections.TryGetValue(section, out Dictionary<string, MigratedValue> entries))
+                    continue;
+
+                bool currentNames = section == "Ship Monitor";
+                if (currentNames || HasRevisionMarker(sections, "Display and Lighting", "Low Light Revision"))
+                {
+                    changed |= MigrateDisplayDefault(entries, "Night Vision Gain", 4f, 2f);
+                    changed |= MigrateDisplayDefault(entries, "Feed Color Retention", 0.08f, 0.75f);
+                }
+                if (currentNames || HasRevisionMarker(sections, "Display and Lighting", "Machine Vision Revision"))
+                {
+                    changed |= MigrateDisplayDefault(entries, "Feed Scanline Strength", 0.018f, 0.008f);
+                    changed |= MigrateDisplayDefault(entries, "Feed Noise Strength", 0.006f, 0f);
+                }
+            }
+
+            return changed;
         }
 
         // Runs after the legacy names are normalised and the current key has won over its legacy

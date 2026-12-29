@@ -69,18 +69,21 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             {
                 if (tile == null) continue;
                 var room = new Room { Tile = tile };
+                // Walk a collider's parents only for what this room or an object above it holds.
+                bool mayKill = InFamily<KillLocalPlayer>(tile), maySink = InFamily<QuicksandTrigger>(tile);
+                bool mayNetwork = InFamily<Unity.Netcode.NetworkObject>(tile), mayGrab = InFamily<GrabbableObject>(tile);
                 solids.Clear();
                 bool first = true;
                 foreach (Collider collider in tile.GetComponentsInChildren<Collider>(true))
                 {
                     if (collider == null || !collider.enabled || !collider.gameObject.activeInHierarchy) continue;
-                    QuicksandTrigger sinking = collider.GetComponentInParent<QuicksandTrigger>();
-                    bool kill = collider.GetComponentInParent<KillLocalPlayer>() != null;
+                    QuicksandTrigger sinking = maySink ? collider.GetComponentInParent<QuicksandTrigger>() : null;
+                    bool kill = mayKill && collider.GetComponentInParent<KillLocalPlayer>() != null;
                     if (kill || (sinking != null && (!sinking.isWater || sinking.isInsideWater)))
                     { room.Hazards.Add(new Hazard(collider, !kill && sinking != null && sinking.isWater)); continue; }
                     if (collider.isTrigger || collider.attachedRigidbody != null ||
-                        collider.GetComponentInParent<Unity.Netcode.NetworkObject>() != null ||
-                        collider.GetComponentInParent<GrabbableObject>() != null) continue;
+                        (mayNetwork && collider.GetComponentInParent<Unity.Netcode.NetworkObject>() != null) ||
+                        (mayGrab && collider.GetComponentInParent<GrabbableObject>() != null)) continue;
                     var solid = new Solid(collider);
                     solids.Add(solid);
                     if (first) { room.Bounds = solid.Bounds; first = false; }
@@ -101,8 +104,12 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             BuildGrid();
         }
 
+        private static bool InFamily<T>(Tile tile) where T : Component =>
+            tile.GetComponentInChildren<T>(true) != null || tile.GetComponentInParent<T>(true) != null;
+
         internal static void PrepareFloor(Tile tile)
         {
+            if (tile == null || !ByTile.TryGetValue(tile, out Room room) || room.FloorReady) return;
             var search = PrepareFloorBudgeted(tile, null);
             while (search.MoveNext()) { }
         }
@@ -138,6 +145,8 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 room.Floor.Add(floor);
                 foreach (Vector3 direction in directions)
                 {
+                    // First in, first out: the patches already waiting fill the quota.
+                    if (room.Floor.Count + pending.Count >= MaxFloorPatches) break;
                     if (shouldYield != null && shouldYield()) yield return null;
                     if (TryFloorStep(room, floor, direction, queued, out Vector3 supported))
                         pending.Enqueue(supported);
@@ -206,9 +215,10 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             Vector3 next = floor + direction * FloorStep;
             if (next.x < room.Bounds.min.x || next.x > room.Bounds.max.x ||
                 next.z < room.Bounds.min.z || next.z > room.Bounds.max.z ||
-                !TryFloor(room, next, out supported)) return false;
+                !TryFloorPoint(next, out supported)) return false;
+            // The key needs only the centre ray; a known patch skips its foot and hazard probes.
             Vector3Int key = FloorKey(room.Tile, supported);
-            return !queued.Contains(key) && Connected(room, floor, supported) && queued.Add(key);
+            return !queued.Contains(key) && HasFooting(supported) && Connected(room, floor, supported) && queued.Add(key);
         }
 
         private static bool Connected(Room room, Vector3 floor, Vector3 supported)
@@ -220,12 +230,20 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         }
 
         // ReadHazardBounds must precede either floor search.
-        private static bool TryFloor(Room room, Vector3 near, out Vector3 floor)
+        private static bool TryFloor(Room room, Vector3 near, out Vector3 floor) =>
+            TryFloorPoint(near, out floor) && HasFooting(floor);
+
+        private static bool TryFloorPoint(Vector3 near, out Vector3 floor)
         {
             floor = default;
             if (!Raycast(near + Vector3.up * 0.55f, Vector3.down, 1.05f, out RaycastHit hit) || hit.normal.y < 0.55f)
                 return false;
             floor = hit.point;
+            return true;
+        }
+
+        private static bool HasFooting(Vector3 floor)
+        {
             for (int o = 0; o < FootOffsets.Length; o++)
                 if (!Raycast(floor + FootOffsets[o] + Vector3.up * 0.35f, Vector3.down, 0.65f, out RaycastHit edge) || edge.normal.y < 0.55f)
                     return false;
@@ -267,8 +285,22 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             }
         }
 
+        // Most view rays reach 120 m but end on a wall close by. The room grid answers only short
+        // rays, so those are cast short first: a hit there is already the nearest one.
+        private const float FirstReachM = 12f;
+
         internal static bool Raycast(Vector3 origin, Vector3 direction, float distance, out RaycastHit closest)
         {
+            if (distance > FirstReachM)
+            {
+                var near = new Cast(origin, direction, FirstReachM);
+                if (VisitGridRooms(ref near) && near.Found)
+                {
+                    closest = near.Closest;
+                    return true;
+                }
+            }
+
             var cast = new Cast(origin, direction, distance);
             if (!VisitGridRooms(ref cast))
                 for (int r = 0; r < Rooms.Count; r++) Visit(Rooms[r], ref cast);
@@ -336,18 +368,30 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         internal static Vector3 AimAtPlayablePatch(Tile tile, Vector3 origin, Vector3 preferred)
         {
             if (tile == null || !ByTile.TryGetValue(tile, out Room room)) return preferred;
-            Vector3 best = preferred;
-            float score = -1f;
-            foreach (Vector3 patch in room.Floor)
+            // Try patches from the best direction down and stop at the first one in clear view; the
+            // earlier patch wins a tie.
+            int count = room.Floor.Count;
+            if (_aimScores.Length < count) _aimScores = new float[count];
+            Vector3 wanted = preferred.normalized;
+            for (int i = 0; i < count; i++)
             {
-                Vector3 delta = patch + Vector3.up * 0.6f - origin;
-                float candidate = Vector3.Dot(preferred.normalized, delta.normalized);
-                if (delta.magnitude < 2f || candidate <= score ||
-                    Raycast(origin, delta.normalized, delta.magnitude - 0.1f, out _)) continue;
-                score = candidate; best = delta;
+                Vector3 delta = room.Floor[i] + Vector3.up * 0.6f - origin;
+                _aimScores[i] = delta.magnitude < 2f ? -1f : Vector3.Dot(wanted, delta.normalized);
             }
-            return best;
+            while (true)
+            {
+                int next = -1;
+                float score = -1f;
+                for (int i = 0; i < count; i++)
+                    if (_aimScores[i] > score) { score = _aimScores[i]; next = i; }
+                if (next < 0) return preferred;
+                Vector3 delta = room.Floor[next] + Vector3.up * 0.6f - origin;
+                if (!Raycast(origin, delta.normalized, delta.magnitude - 0.1f, out _)) return delta;
+                _aimScores[next] = -1f;
+            }
         }
+
+        private static float[] _aimScores = Array.Empty<float>();
 
         internal static bool ValidateView(Vector3 origin, Quaternion rotation, float paddingDegrees,
             out float requiredDistance, out string reason, bool runtimePan = false)
@@ -417,6 +461,10 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
         // zero raycasts once every visited cell is known.
         private readonly Dictionary<Vector2Int, float> _exactPoses = new Dictionary<Vector2Int, float>();
         private const int MaxValidationsPerFrame = 2;
+        // Every camera's automatic sweep shares this many checks a frame. A camera whose next angle
+        // is unchecked holds still until its turn.
+        private const int SweepValidationsPerFrame = 4;
+        private static int _sweepFrame = -1, _sweepLeft;
         private float _yaw, _pitch;
         internal float RequiredDistance { get; private set; }
 
@@ -430,7 +478,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             RequiredDistance = distance;
         }
 
-        internal void Constrain(ref float yaw, ref float pitch, bool observerSnapshot)
+        internal void Constrain(ref float yaw, ref float pitch, bool observerSnapshot, bool sweep = false)
         {
             yaw = Mathf.Clamp(yaw, -90f, 90f);
             pitch = Mathf.Clamp(_basePitch + pitch, -5f, 75f) - _basePitch;
@@ -441,6 +489,12 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
             // same two validations on its sector and exact endpoint even on a cold peer.
             int steps = observerSnapshot ? 1 : Mathf.Max(1, Mathf.CeilToInt(Mathf.Max(Mathf.Abs(yaw - fromYaw), Mathf.Abs(pitch - fromPitch)) / 2f));
             int budget = MaxValidationsPerFrame;
+            if (sweep)
+            {
+                if (_sweepFrame != Time.frameCount) { _sweepFrame = Time.frameCount; _sweepLeft = SweepValidationsPerFrame; }
+                budget = Mathf.Min(budget, _sweepLeft);
+            }
+            int granted = budget;
             for (int i = 1; i <= steps; i++)
             {
                 float y = Mathf.Lerp(fromYaw, yaw, i / (float)steps);
@@ -486,6 +540,7 @@ namespace Y4NGZCompany.Facility.Cameras.Placement
                 // exactResult >=0f: cached valid; RequiredDistance already grew on first validation.
                 _yaw = y; _pitch = p;
             }
+            if (sweep) _sweepLeft -= granted - budget;
             yaw = _yaw; pitch = _pitch;
         }
     }

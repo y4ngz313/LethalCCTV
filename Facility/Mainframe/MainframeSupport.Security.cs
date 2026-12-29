@@ -65,6 +65,10 @@ namespace Y4NGZCompany.Facility.Mainframe
         private NetworkVariable<float> _markEndsAt = new NetworkVariable<float>(0f,
             NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
 
+        // Server time the tablet's lockdown drill began, 0 while none runs. MainframeProtocolDirector writes and follows it.
+        private NetworkVariable<float> _lockdownDrillBeganAt = new NetworkVariable<float>(0f,
+            NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+
         // #1741 Y1: one entry per camera with a sighting onset or a running lock. Field-initialised
         // like the variables above rather than in Awake: the alarm-owner prefab is an inactive
         // template, NGO does not activate a client's clone of it, and that clone's spawn still
@@ -77,6 +81,7 @@ namespace Y4NGZCompany.Facility.Mainframe
         internal int MarkedPlayerIndex => _markedPlayer.Value;
         internal float MarkEndsAt => _markEndsAt.Value;
         internal float GraceEndsAt => _profileGraceEndsAt.Value;
+        internal float LockdownDrillBeganAt => _lockdownDrillBeganAt.Value;
 
         // Indexed reads only: a foreach over a NetworkList boxes its enumerator.
         internal int SightingCount => _sightings.Count;
@@ -192,6 +197,12 @@ namespace Y4NGZCompany.Facility.Mainframe
         {
             if (!IsServer) return;
             if (_shutdownDoorsLocked.Value != locked) _shutdownDoorsLocked.Value = locked;
+        }
+
+        internal void SetLockdownDrillServer(float beganAtServerTime)
+        {
+            if (!IsServer) return;
+            if (_lockdownDrillBeganAt.Value != beganAtServerTime) _lockdownDrillBeganAt.Value = beganAtServerTime;
         }
 
         internal void SetMarkServer(int playerIndex, float endsAtServerTime)

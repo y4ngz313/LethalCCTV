@@ -199,6 +199,31 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
         }
 
+        private const float UNEXPECTED_DISPLACEMENT_MAX_DISTANCE_M = 4.0f;
+
+        internal static bool HasUnexpectedPlayerDisplacement(PlayerControllerB player)
+        {
+            if (player == null)
+                return false;
+
+            Vector3 anchorPos;
+            if (_stationPlayerPoseLockActive)
+            {
+                anchorPos = _stationPlayerPoseTargetPosition;
+            }
+            else if (CCTVOperatorStation.PlayerRootAnchor != null)
+            {
+                anchorPos = CCTVOperatorStation.PlayerRootAnchor.position;
+            }
+            else
+            {
+                return false;
+            }
+
+            Vector3 delta = player.transform.position - anchorPos;
+            return delta.sqrMagnitude > UNEXPECTED_DISPLACEMENT_MAX_DISTANCE_M * UNEXPECTED_DISPLACEMENT_MAX_DISTANCE_M;
+        }
+
         private static void ApplyStationPlayerPoseLock()
         {
             if (!_stationPlayerPoseLockActive)
@@ -207,6 +232,23 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             PlayerControllerB player = _stationPlayerPosePlayer;
             if (player == null)
                 return;
+
+            if (player.isPlayerDead
+                || !player.isPlayerControlled
+                || player.inAnimationWithEnemy != null
+                || player.teleportedLastFrame
+                || player.isInsideFactory
+                || !player.isInHangarShipRoom)
+            {
+                string abortReason = player.isPlayerDead ? "player-death"
+                    : player.inAnimationWithEnemy != null ? "enemy-grab"
+                    : player.teleportedLastFrame ? "player-teleported"
+                    : player.isInsideFactory ? "entered-factory"
+                    : !player.isInHangarShipRoom ? "left-ship-room"
+                    : "player-not-controlled";
+                ForceExit(abortReason);
+                return;
+            }
 
             try
             {
@@ -261,25 +303,38 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                         player.thisController.enabled = _stationPlayerPoseSavedControllerEnabled;
                     }
 
-                    if (!UseVanillaStationCamera)
+                    bool enemyGrab = player.inAnimationWithEnemy != null;
+                    bool skipPositionRestore = player.isPlayerDead
+                        || enemyGrab
+                        || player.teleportedLastFrame
+                        || player.isInsideFactory
+                        || !player.isInHangarShipRoom;
+
+                    if (!UseVanillaStationCamera && !skipPositionRestore)
                     {
                         player.transform.SetPositionAndRotation(
                             _stationPlayerPoseSavedPosition,
                             _stationPlayerPoseHandbackRotation);
                     }
-                    player.serverPlayerPosition = _stationPlayerPoseSavedServerPosition;
+                    if (!skipPositionRestore)
+                        player.serverPlayerPosition = _stationPlayerPoseSavedServerPosition;
+                    else
+                        player.serverPlayerPosition = player.transform.localPosition;
                     player.snapToServerPosition = _stationPlayerPoseSavedSnapToServerPosition;
                     player.disableSyncInAnimation = _stationPlayerPoseSavedDisableSyncInAnimation;
                     player.freeRotationInInteractAnimation = _stationPlayerPoseSavedFreeRotationInInteractAnimation;
-                    player.inSpecialInteractAnimation = _stationPlayerPoseSavedInSpecialInteractAnimation;
-                    player.enteringSpecialAnimation = _stationPlayerPoseSavedEnteringSpecialAnimation;
-                    if (player.isCrouching != _stationPlayerPoseSavedWasCrouching)
-                        player.Crouch(_stationPlayerPoseSavedWasCrouching);
-                    if (!_stationPlayerPoseSavedInSpecialInteractAnimation)
-                        player.UpdateSpecialAnimationValue(false, 0);
+                    if (!enemyGrab)
+                    {
+                        player.inSpecialInteractAnimation = _stationPlayerPoseSavedInSpecialInteractAnimation;
+                        player.enteringSpecialAnimation = _stationPlayerPoseSavedEnteringSpecialAnimation;
+                        if (player.isCrouching != _stationPlayerPoseSavedWasCrouching)
+                            player.Crouch(_stationPlayerPoseSavedWasCrouching);
+                        if (!_stationPlayerPoseSavedInSpecialInteractAnimation)
+                            player.UpdateSpecialAnimationValue(false, 0);
+                    }
                     player.ResetFallGravity();
                     Transform cameraContainer = ResolveCameraContainerTransform(player);
-                    if (_stationPlayerCameraBaselineCaptured && cameraContainer != null)
+                    if (_stationPlayerCameraBaselineCaptured && cameraContainer != null && !skipPositionRestore)
                     {
                         Vector3 targetWorld = player.transform.TransformPoint(_stationPlayerCameraPlayerLocalPosition);
                         cameraContainer.position += CctvCameraStabilizerMath.ComputeContainerWorldDelta(

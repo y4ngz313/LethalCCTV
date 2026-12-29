@@ -66,6 +66,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
+            WarmFirstEntry();
             if (!_cctvModeActive || QuadMonitor.QuadRTs == null)
             {
                 CancelCompositorRenders();
@@ -239,14 +240,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Unmanned: true once for each idle camera frame the left screen has not asked for yet.
+        /// Not at the station: true once for each wall camera frame the left screen has not asked for yet.
         /// HDRP renders a camera enabled this frame only after this LateUpdate, so only the
         /// frames counted by the previous Tick (<c>_idleWallCameraLastTick</c>) are in the feed
         /// a repaint this frame composites.
         /// </summary>
         private static bool TakeIdleWallCameraFrame()
         {
-            if (MonitorFocus.IsFocused || CCTVMonitorFeedSync.HasOperator ||
+            if (MonitorFocus.IsFocused ||
                 _idleWallCameraLastTick <= _idleWallCameraRequested)
                 return false;
             _idleWallCameraRequested = _idleWallCameraLastTick;
@@ -254,7 +255,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Recon Logging only: while nobody is at the station and the wall is in view, one line
+        /// Recon Logging only: while the local player only watches the wall, one line
         /// per 10 s with the idle camera's frames, the left and right compositor repaints and the
         /// left repaints that showed a camera frame no earlier repaint had shown.
         /// </summary>
@@ -278,7 +279,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _idleWallCameraLastTick = camera;
 
             bool counting = monitorVisible && _cctvModeActive && !MonitorFocus.IsFocused &&
-                            !CCTVMonitorFeedSync.HasOperator &&
                             SurveillanceBootstrap.Config?.ReconLoggingEnabled?.Value == true;
             if (!counting)
             {
@@ -302,7 +302,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[LethalCCTV] Idle wall {now - _idleWallWindowStartedAt:F1}s: cameraFrames={camera - _idleWallWindowCamera} " +
                 $"leftRepaints={left - _idleWallWindowLeft} freshRepaints={_idleWallFresh - _idleWallWindowFresh} " +
-                $"rightRepaints={right - _idleWallWindowRight} idleHz={QuadCameraAssignment.ResolveUnmannedIdleCameraFps():0.##}");
+                $"rightRepaints={right - _idleWallWindowRight} idleHz={QuadCameraAssignment.ResolveUnmannedIdleCameraFps():0.##} operator={CCTVMonitorFeedSync.HasOperator}");
             _idleWallWindowStartedAt = now;
             _idleWallWindowCamera = camera;
             _idleWallWindowLeft = left;
@@ -426,8 +426,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// </summary>
         private static bool ShouldRequestCompositor(bool monitorVisible)
         {
-            // Observability is checked BEFORE the dirty flag on purpose. The two rig
-            // Camera.Render calls cost 7-10ms a pass, and _compositorDirty is set by the
+            // Observability is checked BEFORE the dirty flag on purpose. A repaint
+            // costs milliseconds when a rig camera draws it, and _compositorDirty is set by the
             // 1s maintenance pass whenever anything changed - SyncSlotTextures flips as
             // the facility cameras cycle, RefreshLeftCameraLabel sets it directly - so
             // checking dirty first would let an unobserved repaint run about once a second
@@ -459,19 +459,44 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return MonitorFocus.IsStationCameraFeedInteractionActive
                     ? FocusedCompositorInteractiveIntervalSeconds
                     : FocusedCompositorPassiveIntervalSeconds;
-            if (!CCTVMonitorFeedSync.HasOperator)
-                return CctvRenderQueue.ResolveUnfocusedFloorSeconds(
-                    false, QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
-            return VisibleAmbientCompositorIntervalSeconds;
+            return CctvRenderQueue.ResolveUnfocusedFloorSeconds(
+                false, QuadCameraAssignment.ResolveUnmannedIdleCameraFps());
         }
+
+        private static readonly Plane[] _viewPlanes = new Plane[6];
+        private static int _workVisibleFrame = -1;
+        private static bool _workVisible;
+        // The wall counts as seen this far outside the picture, so a turn towards it finds a live feed.
+        private const float ViewMarginMeters = 1.5f;
 
         private static bool IsMonitorWorkVisible()
         {
             if (MonitorFocus.IsFocused)
                 return true;
+            if (_workVisibleFrame == Time.frameCount)
+                return _workVisible;
+            _workVisibleFrame = Time.frameCount;
+            return _workVisible = ResolveMonitorWorkVisible();
+        }
 
-            // Mirror VanillaMonitorRenderGate: Renderer.isVisible can be tripped by secondary
-            // cameras/probes, so require the local player to be near or inside the ship first.
+        private static bool ResolveMonitorWorkVisible()
+        {
+            // The view the player really looks through, spectating included.
+            Camera view = StartOfRound.Instance != null
+                ? VanillaMonitorRenderGate.ResolveViewCamera(StartOfRound.Instance)
+                : null;
+            bool bound = _lowerLeftBinding.IsBound || _lowerRightBinding.IsBound || _lowerRightAuxBinding.IsBound;
+            if (view != null && bound)
+            {
+                GeometryUtility.CalculateFrustumPlanes(view, _viewPlanes);
+                Vector3 eye = view.transform.position;
+                return IsInView(_lowerLeftBinding.Renderer, eye) ||
+                       IsInView(_lowerRightBinding.Renderer, eye) ||
+                       IsInView(_lowerRightAuxBinding.Renderer, eye);
+            }
+
+            // No view or nothing bound yet. Renderer.isVisible is also true for any other camera or
+            // probe, so require the local player to be near or inside the ship first.
             var player = GameNetworkManager.Instance != null
                 ? GameNetworkManager.Instance.localPlayerController
                 : null;
@@ -495,7 +520,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             // Before first bind, do a conservative ship-room fallback so the first
             // visible frame is already painted when a player walks up to the wall.
-            if (_lowerLeftBinding.IsBound || _lowerRightBinding.IsBound || _lowerRightAuxBinding.IsBound)
+            if (bound)
                 return false;
 
             if (!player.isInHangarShipRoom && !player.isInElevator)
@@ -510,6 +535,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             Transform monitorWall = ship.Find(MonitorWallLookup.WallShipPath);
             Vector3 target = monitorWall != null ? monitorWall.position : ship.position;
             return (player.transform.position - target).sqrMagnitude <= 144f;
+        }
+
+        private static bool IsInView(Renderer renderer, Vector3 eye)
+        {
+            if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)
+                return false;
+            Bounds bounds = renderer.bounds;
+            if (bounds.SqrDistance(eye) > VanillaMonitorRenderGatePolicy.MaxViewDistanceSqr)
+                return false;
+            bounds.Expand(ViewMarginMeters * 2f);
+            return GeometryUtility.TestPlanesAABB(_viewPlanes, bounds);
         }
 
         private static bool IsRendererVisible(Renderer renderer)

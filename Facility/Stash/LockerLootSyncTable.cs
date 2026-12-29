@@ -23,6 +23,8 @@ namespace Y4NGZCompany.Facility.Stash
     /// clobbering items already carried to the ship/elevator, revision tombstones against
     /// duplicate/out-of-order RPCs, and clean round-reset teardown — without ever calling
     /// <c>RoundManager.SyncScrapValuesClientRpc</c> or overwriting <c>totalScrapValueInLevel</c>.
+    /// Each item's value is added to that total once, when its message arrives: the host adds it just before
+    /// it sends the message, so the game's own total sync falls on the same side of both additions.
     /// </summary>
     internal sealed class LockerLootClientSyncTable
     {
@@ -46,7 +48,8 @@ namespace Y4NGZCompany.Facility.Stash
             ulong revision,
             int scrapValue,
             bool isInFactory,
-            Func<ulong, TTarget> tryResolveTarget)
+            Func<ulong, TTarget> tryResolveTarget,
+            Action<int> addToLevelTotal)
             where TTarget : class, ILockerLootClientTarget
         {
             if (revision == 0UL)
@@ -62,6 +65,7 @@ namespace Y4NGZCompany.Facility.Stash
                 IsInFactory = isInFactory,
                 Applied = false,
             };
+            addToLevelTotal(entry.ScrapValue);
 
             TTarget target = tryResolveTarget?.Invoke(networkObjectId);
             if (target != null)

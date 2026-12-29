@@ -496,7 +496,7 @@ namespace Y4NGZCompany.Facility.Cameras
 
         private static MethodBase Resolve()
         {
-            Type playback = AccessTools.TypeByName(PlaybackTypeName);
+            Type playback = Y4NGZCore.Interop.TypeLookup.Find(PlaybackTypeName);
             return playback != null
                 ? AccessTools.Method(playback, FilterMethodName, new[] { typeof(float[]), typeof(int) })
                 : null;

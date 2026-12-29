@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using GameNetcodeStuff;
 using UnityEngine;
 using Y4NGZCompany.Bootstrap;
@@ -62,6 +64,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static MethodInfo _tryStop;
         private static MethodInfo _isActive;
         private static MethodInfo _trySetLayerWeight;
+        // Weights each running session already has: most stay at 0 or 1 and are asked for every frame.
+        private static readonly ConditionalWeakTable<object, Dictionary<int, float>> _sentWeights =
+            new ConditionalWeakTable<object, Dictionary<int, float>>();
         private static MethodInfo _trySetLayerTime;
         private static MethodInfo _trySetPlaybackSpeed;
         private static MethodInfo _tryRestartLayer;
@@ -283,7 +288,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         internal static void BindHands(object handle, PlayerControllerB player, Transform anchor,
-            bool local, bool keyboard, Func<StationPose> sample)
+            bool local, bool keyboard, Func<StationPose> sample,
+            float entryCameraPitch = 0f, Transform screenCenter = null)
         {
             if (anchor == null || player.playerBodyAnimator == null) return;
             try
@@ -294,7 +300,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 Type callback = bind.GetParameters()[1].ParameterType;
                 MethodInfo apply = typeof(StationHands).GetMethod(nameof(StationHands.Apply))
                     .MakeGenericMethod(callback.GetGenericArguments()[0]);
-                var hands = new StationHands(player, anchor, local, keyboard, sample);
+                var hands = new StationHands(player, anchor, local, keyboard, sample, entryCameraPitch, screenCenter);
                 if (!(bool)bind.Invoke(null, new[] { handle, Delegate.CreateDelegate(callback, hands, apply) }))
                     SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][StationOverlay] Hand callback declined.");
             }
@@ -330,9 +336,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (handle == null || !EnsureApi() || _trySetLayerWeight == null)
                 return false;
+            weight = Mathf.Clamp01(weight);
+            Dictionary<int, float> sent = _sentWeights.GetOrCreateValue(handle);
+            if (sent.TryGetValue(layerIndex, out float last) && last == weight)
+                return true;
             try
             {
-                return (bool)_trySetLayerWeight.Invoke(null, new object[] { handle, layerIndex, Mathf.Clamp01(weight) });
+                bool accepted = (bool)_trySetLayerWeight.Invoke(null, new object[] { handle, layerIndex, weight });
+                if (accepted) sent[layerIndex] = weight;
+                else sent.Remove(layerIndex);
+                return accepted;
             }
             catch { return false; }
         }
@@ -363,6 +376,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (handle == null || !EnsureApi() || _tryRestartLayer == null)
                 return false;
+            if (_sentWeights.TryGetValue(handle, out Dictionary<int, float> sent)) sent.Remove(layerIndex);
             try
             {
                 return (bool)_tryRestartLayer.Invoke(null, new object[] { handle, layerIndex });
@@ -378,6 +392,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 reason = "handle_or_api_missing";
                 return false;
             }
+            _sentWeights.Remove(handle);
             try
             {
                 object[] args = { handle, null };
@@ -485,6 +500,15 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     "[LethalCCTV][StationOverlay] Y4NGZInteractions missing TryPlayClip/TrySetOverlayLayerWeight; falling back.");
             }
             return _apiReady;
+        }
+
+        /// <summary>Whether the first station entry would still read the animation bundle.</summary>
+        internal static bool NeedsClips => _bundle == null && !_bundleLoadAttempted;
+
+        /// <summary>Reads the station clips ahead of the first entry. Leaves the Interactions API alone.</summary>
+        internal static void WarmClips()
+        {
+            EnsureBundleLoaded();
         }
 
         private static bool EnsureBundleLoaded()

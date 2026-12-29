@@ -245,7 +245,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     ? VanillaRadarFeed.ResolveTexture()
                     : VanillaRadarFeed.PeekTexture();
                 bool schematic = texture == null;
-                if (schematic) texture = RadarOverlay.ResolveMapTexture();
+                if (schematic) texture = RadarOverlay.ResolveMapTexture(liveRadarMissing: allowRadarWork);
                 Rect view = schematic ? RadarOverlay.TrackedView() : new Rect(0f, 0f, 1f, 1f);
                 if (_rightRadarImage.uvRect != view)
                 {
@@ -428,9 +428,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             RecordPumpStep("Pump.Left.SyncRightMonitor", ref stepStartedAt);
             RefreshLeftCameraLabel(now, _scheduledMonitorVisible);
             RecordPumpStep("Pump.Left.Labels", ref stepStartedAt);
+            PlaceTargetOutlines();
+            RecordPumpStep("Pump.Left.TargetOutlines", ref stepStartedAt);
             try
             {
-                _leftCamera.Render();
+                PaintLeftScreen();
                 _observerRefresh.Repainted();
             }
             catch (Exception ex)
@@ -445,6 +447,30 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _compositorDirty = false;
             _lastCompositorRenderAt = now;
             return true;
+        }
+
+        /// <summary>
+        /// Draws the left canvas without a camera. The rig camera renders it instead when the canvas holds
+        /// a graphic the painter does not know, or after the painter threw once this session.
+        /// </summary>
+        private static void PaintLeftScreen()
+        {
+            if (!_leftPainterFailed)
+            {
+                try
+                {
+                    if (_leftPainter.TryPaint(_leftCanvas, new Vector2(MonitorWidth, MonitorHeight), Color.black, _leftRenderTexture))
+                        return;
+                    if (LogGate.Once("LethalCCTV.Monitor.leftPainterRefused", LogScope.Round))
+                        SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Left CCTV monitor drawn by its camera: the painter does not know '{_leftPainter.Unsupported ?? "no canvas"}'.");
+                }
+                catch (Exception ex)
+                {
+                    _leftPainterFailed = true;
+                    SurveillanceBootstrap.Log?.LogDebug($"[LethalCCTV] Left CCTV monitor painter failed; its camera draws the screen from now on: {ex}");
+                }
+            }
+            _leftCamera.Render();
         }
 
         /// <summary>CctvRenderScheduler callback for <see cref="CctvRenderClient.RightCompositor"/>.</summary>

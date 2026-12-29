@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.ShipSystems.Surveillance;
@@ -50,6 +51,12 @@ namespace Y4NGZCompany.Facility.Security
         // #1498 B5 - the narrowed stock scan's renderer buffer; cleared after every scan so it
         // holds no scene references between generations.
         private static readonly List<MeshRenderer> DungeonRenderers = new List<MeshRenderer>();
+        // Every renderer under a loaded scene's root objects, inactive included. Held from the
+        // prescan to the end of the lookup, so its passes share one collect. Walking the roots
+        // costs a few ms; one FindObjectsOfType call measured 60 ms, because it visits every loaded object.
+        private static readonly List<MeshRenderer> SceneRenderers = new List<MeshRenderer>();
+        private static readonly List<MeshRenderer> RootRenderers = new List<MeshRenderer>();
+        private static bool _sceneRenderersCollected;
         private const string SourceRoundCache = "source=round-cache";
         private const string SourceCrossRoundCache = "source=cross-round-scene-cache";
         private const string SourceStockProp = "source=vanilla-fireexit-prop";
@@ -74,6 +81,47 @@ namespace Y4NGZCompany.Facility.Security
             _stockPrescanResult = null;
             _stockPrescanScanned = 0;
             DungeonRenderers.Clear();
+            ReleaseSceneRenderers();
+        }
+
+        private static void ReleaseSceneRenderers()
+        {
+            _sceneRenderersCollected = false;
+            SceneRenderers.Clear();
+            RootRenderers.Clear();
+        }
+
+        private static List<GameObject> LoadedSceneRoots()
+        {
+            var roots = new List<GameObject>();
+            for (int i = 0; i < SceneManager.sceneCount; i++)
+            {
+                Scene scene = SceneManager.GetSceneAt(i);
+                if (scene.isLoaded)
+                    roots.AddRange(scene.GetRootGameObjects());
+            }
+            return roots;
+        }
+
+        private static void CollectRoot(GameObject root)
+        {
+            if (root == null) return;
+            root.GetComponentsInChildren(includeInactive: true, RootRenderers);
+            SceneRenderers.AddRange(RootRenderers);
+            RootRenderers.Clear();
+        }
+
+        /// <summary>The scene's renderers: the prescan's collect, or one made now.</summary>
+        private static List<MeshRenderer> CollectedSceneRenderers()
+        {
+            if (_sceneRenderersCollected)
+                return SceneRenderers;
+            SceneRenderers.Clear();
+            List<GameObject> roots = LoadedSceneRoots();
+            for (int i = 0; i < roots.Count; i++)
+                CollectRoot(roots[i]);
+            _sceneRenderersCollected = true;
+            return SceneRenderers;
         }
 
         /// <summary>
@@ -116,7 +164,14 @@ namespace Y4NGZCompany.Facility.Security
                 return _template;
             }
             _searched = true;
-            _template = FindTemplate();
+            try
+            {
+                _template = FindTemplate();
+            }
+            finally
+            {
+                ReleaseSceneRenderers();
+            }
             return _template;
         }
 
@@ -135,9 +190,10 @@ namespace Y4NGZCompany.Facility.Security
         internal static bool CloneWarmed => _cloneWarmed;
 
         /// <summary>
-        /// Runs the narrowed stock-lamp scan across frames: one native collect of the dungeon's
+        /// Runs the stock-lamp scan across frames: one native collect of the dungeon's
         /// renderers, then name checks until <paramref name="sliceBudgetMs"/> is spent per
-        /// frame. Yields between slices; the caller advances it once per frame. Does nothing when
+        /// frame. Without a hit there it goes on through the loaded scenes, root by root, and
+        /// keeps those renderers for the proximity pass. Yields between slices; the caller advances it once per frame. Does nothing when
         /// the template is already known or served from the cross-round cache.
         /// </summary>
         internal static IEnumerator PrescanStockLightBar(double sliceBudgetMs)
@@ -171,6 +227,32 @@ namespace Y4NGZCompany.Facility.Security
             }
 
             DungeonRenderers.Clear();
+            if (scan.Best == null)
+            {
+                yield return null;
+                SceneRenderers.Clear();
+                List<GameObject> roots = LoadedSceneRoots();
+                scan = new StockScan();
+                int nextRoot = 0;
+                while (true)
+                {
+                    childStartedAt = CctvChildTiming.Start();
+                    long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + sliceTicks;
+                    bool visited = scan.Step(SceneRenderers, deadline);
+                    while (visited && nextRoot < roots.Count && System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+                    {
+                        CollectRoot(roots[nextRoot++]);
+                        visited = scan.Step(SceneRenderers, deadline);
+                    }
+                    CctvChildTiming.Record("FireExitLightBarLocator.Template.SceneScan.Slice", childStartedAt, scan.Cursor);
+                    if (visited && nextRoot >= roots.Count)
+                        break;
+                    yield return null;
+                }
+                _sceneRenderersCollected = true;
+                total += SceneRenderers.Count;
+            }
+
             _stockPrescanResult = scan.Best;
             _stockPrescanScanned = total;
             _stockPrescanDone = true;
@@ -217,6 +299,8 @@ namespace Y4NGZCompany.Facility.Security
         // are stripped (InteriorAlarmFixture adds its own light/audio), and
         // materials are instanced so the alarm's emissive pulse can never
         // touch the shared vanilla material used by the real fire exits.
+        internal const string AlarmInstanceMaterialSuffix = "_AlarmInstance";
+
         internal static GameObject BuildClone()
         {
             GameObject template = TryGetTemplate();
@@ -251,13 +335,61 @@ namespace Y4NGZCompany.Facility.Security
                 for (int m = 0; m < materials.Length; m++)
                 {
                     if (materials[m] != null)
-                        materials[m] = new Material(materials[m]) { name = $"{materials[m].name}_AlarmInstance" };
+                        materials[m] = new Material(materials[m]) { name = $"{materials[m].name}{AlarmInstanceMaterialSuffix}" };
                 }
                 renderer.sharedMaterials = materials;
             }
 
             clone.SetActive(true);
             return clone;
+        }
+
+        internal static void DestroyCloneMaterials(GameObject root)
+        {
+            if (root == null) return;
+
+            MeshRenderer[] renderers = root.GetComponentsInChildren<MeshRenderer>(includeInactive: true);
+            List<Material> destroyed = null;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                MeshRenderer renderer = renderers[i];
+                if (renderer == null) continue;
+                Material[] materials = renderer.sharedMaterials;
+                if (materials == null) continue;
+                bool changed = false;
+                for (int m = 0; m < materials.Length; m++)
+                {
+                    Material mat = materials[m];
+                    if (mat == null) continue;
+                    if (!mat.name.EndsWith(AlarmInstanceMaterialSuffix, System.StringComparison.Ordinal))
+                        continue;
+
+                    materials[m] = null;
+                    changed = true;
+                    destroyed ??= new List<Material>(4);
+                    if (!destroyed.Contains(mat))
+                        destroyed.Add(mat);
+                }
+
+                if (changed)
+                    renderer.sharedMaterials = materials;
+            }
+
+            if (destroyed != null)
+            {
+                for (int i = 0; i < destroyed.Count; i++)
+                {
+                    if (destroyed[i] != null)
+                        Object.Destroy(destroyed[i]);
+                }
+            }
+        }
+
+        internal static void DestroyClone(GameObject root)
+        {
+            if (root == null) return;
+            DestroyCloneMaterials(root);
+            Object.Destroy(root);
         }
 
         // Bar frame in template-local space, world-scaled: thin axis is the
@@ -459,8 +591,8 @@ namespace Y4NGZCompany.Facility.Security
             int logged = 0;
             int evaluated = 0;
 
-            MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>();
-            for (int r = 0; r < renderers.Length; r++)
+            List<MeshRenderer> renderers = CollectedSceneRenderers();
+            for (int r = 0; r < renderers.Count; r++)
             {
                 MeshRenderer renderer = renderers[r];
                 if (renderer == null || !renderer.enabled) continue;
@@ -480,7 +612,7 @@ namespace Y4NGZCompany.Facility.Security
                         heightAbove = dy;
                     }
                 }
-                if (planar > radiusM) continue;
+                if (planar > radiusM || !renderer.gameObject.activeInHierarchy) continue;
 
                 string path = renderer.transform.GetHierarchyPath();
                 string lowerPath = path.ToLowerInvariant();
@@ -516,37 +648,34 @@ namespace Y4NGZCompany.Facility.Security
         //
         // #1498 B5 - the stock door art lives under the generated dungeon root (the door
         // connectors of its tiles), so that subtree, inactive included, is scanned first; the
-        // scene-wide sweep runs only when it holds no lamp. Names are matched without lowering a
+        // scene-wide sweep (the prescan's, when it ran) follows only when it holds no lamp. Names are matched without lowering a
         // copy of each one.
         private static GameObject FindVanillaFireExitLightBar(out int scanned)
         {
             scanned = 0;
             if (_stockPrescanDone)
             {
-                // The spawner already ran the narrowed scan across frames (PrescanStockLightBar).
+                // The spawner already ran the whole scan across frames (PrescanStockLightBar).
                 scanned = _stockPrescanScanned;
                 GameObject prescanned = _stockPrescanResult;
                 _stockPrescanDone = false;
                 _stockPrescanResult = null;
-                if (prescanned != null)
-                    return prescanned;
-            }
-            else
-            {
-                Transform dungeonRoot = ResolveDungeonRoot();
-                if (dungeonRoot != null)
-                {
-                    dungeonRoot.GetComponentsInChildren(includeInactive: true, DungeonRenderers);
-                    scanned = DungeonRenderers.Count;
-                    GameObject narrowed = PickVanillaFireExitLightBar(DungeonRenderers);
-                    DungeonRenderers.Clear();
-                    if (narrowed != null)
-                        return narrowed;
-                }
+                return prescanned;
             }
 
-            MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>(includeInactive: true);
-            scanned += renderers.Length;
+            Transform dungeonRoot = ResolveDungeonRoot();
+            if (dungeonRoot != null)
+            {
+                dungeonRoot.GetComponentsInChildren(includeInactive: true, DungeonRenderers);
+                scanned = DungeonRenderers.Count;
+                GameObject narrowed = PickVanillaFireExitLightBar(DungeonRenderers);
+                DungeonRenderers.Clear();
+                if (narrowed != null)
+                    return narrowed;
+            }
+
+            List<MeshRenderer> renderers = CollectedSceneRenderers();
+            scanned += renderers.Count;
             return PickVanillaFireExitLightBar(renderers);
         }
 
@@ -648,11 +777,11 @@ namespace Y4NGZCompany.Facility.Security
         // when the lookup ran.
         private static bool HasInteriorGeometry()
         {
-            MeshRenderer[] renderers = Object.FindObjectsOfType<MeshRenderer>();
-            for (int i = 0; i < renderers.Length; i++)
+            List<MeshRenderer> renderers = CollectedSceneRenderers();
+            for (int i = 0; i < renderers.Count; i++)
             {
                 MeshRenderer renderer = renderers[i];
-                if (renderer == null) continue;
+                if (renderer == null || !renderer.gameObject.activeInHierarchy) continue;
                 if (HasAncestorNameContaining(renderer.transform, DungeonRootToken))
                     return true;
             }

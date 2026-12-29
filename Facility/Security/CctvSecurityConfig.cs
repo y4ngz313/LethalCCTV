@@ -1,4 +1,5 @@
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCore.Modules.Security;
 namespace Y4NGZCompany.Facility.Security
@@ -102,8 +103,11 @@ namespace Y4NGZCompany.Facility.Security
             {
                 char tier = ContractsBridge.GetCurrentRiskTierCached();
                 return new CctvSecurityConfig(
-                    // A round the host's debug force turned on passes the host's own switches.
-                    SecurityTripDirector.ForcedOnThisRoundServer || ResolveEnabledForTier(tier),
+                    // Only the host's switches count. Its landing roll holds them, and every other machine
+                    // gets the result as SecurityTripDirector.DetectionAllowed, so a joined player's own file
+                    // cannot silence the host's cameras. Without a round (menu, after a disconnect) that is
+                    // false, and nothing runs. A round the host's debug force turned on passes the switches.
+                    !CctvNetworkRole.IsServer() || SecurityTripDirector.ForcedOnThisRoundServer || ResolveEnabledForTier(tier),
                     SurveillanceBootstrap.Config?.AllCamerasPassive?.Value ?? false,
                     CctvModuleConfig.CctvSecurityActiveCameraRatio?.Value ?? 0.20f,
                     CctvModuleConfig.CctvSecurityActiveCameraRatioRiskD?.Value ?? 0.10f,
@@ -196,11 +200,19 @@ namespace Y4NGZCompany.Facility.Security
         }
 
         /// <summary>
+        /// True when the switches and chances of the landing roll are the host's: on the host itself, and
+        /// on a joined player's machine once CSync has brought them (they arrive together). They stay out
+        /// when the host runs a version that does not send them, and CSync drops them with the lobby.
+        /// </summary>
+        internal static bool HostRollSettingsKnown =>
+            CctvNetworkRole.IsServer() || CctvModuleConfig.CctvSecurityEnabled?.ValueOverridden == true;
+
+        /// <summary>
         /// What the landing roll would do on a moon of <paramref name="tier"/>, for the terminal
         /// MOONS page (#1760): the same enabled switch and chance expression as
-        /// <c>SecurityTripDirector.RollProfileServer</c>, read from this machine's config, with the
-        /// chance rounded to whole percent. An unrecognized tier reports "?" and the unknown-risk
-        /// settings, exactly as the roll applies them.
+        /// <c>SecurityTripDirector.RollProfileServer</c>, with the chance rounded to whole percent.
+        /// The host's settings only while <see cref="HostRollSettingsKnown"/>. An unrecognized tier
+        /// reports "?" and the unknown-risk settings, exactly as the roll applies them.
         /// </summary>
         internal static MoonSecurity ResolveMoonSecurity(char tier)
         {

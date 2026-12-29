@@ -210,7 +210,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         {
             if (!CCTVTerminalUnlockable.IsPurchased())
             {
-                unavailableReason = "Requires CCTV terminal upgrade";
+                unavailableReason = "Buy the CCTV Terminal first";
                 return false;
             }
             if (!IsShipLandedForCctv())

@@ -55,20 +55,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     {
         internal const float MinPositiveUnmannedRadarFps = 0.5f;
 
-        /// <summary>
-        /// Only schedule the 30 s safety diff scan when the monitor wall is observable
-        /// (visible to the local player or in station focus). While the player is outside
-        /// or inside the facility, scanning the whole scene for ManualCameraRenderer costs
-        /// ~20-23 ms on the main thread for a wall nobody can see.
-        /// </summary>
-        internal static bool ShouldScheduleDriverSafetyScan(
-            bool driverScanPending,
-            bool observable,
-            float now,
-            float safetyScanAt)
-        {
-            return !driverScanPending && observable && now >= safetyScanAt;
-        }
+
 
         /// <summary>
         /// Only execute a pending driver-registry scan when the monitor wall is observable

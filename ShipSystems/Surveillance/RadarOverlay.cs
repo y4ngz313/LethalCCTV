@@ -216,10 +216,25 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// publishes or is cancelled; LateUpdate steps the prewarm only while it is set.</summary>
         internal static bool PrewarmPending => _prewarmStage != PrewarmStage.Idle;
 
-        internal static Texture ResolveMapTexture()
+        // The picture is only the fallback for a live radar that is off or failed. While the live
+        // radar is on, the prewarm stops after the parts both share and the raster waits for a need.
+        private static bool _rasterWaits;
+
+        /// <param name="liveRadarMissing">The live radar was asked for a picture and has none.</param>
+        internal static Texture ResolveMapTexture(bool liveRadarMissing)
         {
             // Do not expose a partial prewarm, or rasterize the static layer for a pulse.
             if (_prewarmStage != PrewarmStage.Idle || !_footprintsReady) return null;
+            if (_rasterWaits)
+            {
+                if (liveRadarMissing || !VanillaRadarFeed.IsEnabled)
+                {
+                    _rasterWaits = false;
+                    _publishCursor = 0;
+                    _prewarmStage = PrewarmStage.Texture;
+                }
+                return null;
+            }
             EnsureTexture();
             float now = Time.unscaledTime;
             if (now >= _nextDynamicRefreshTime) _dirty = true;
@@ -256,6 +271,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             System.Array.Clear(_unitCostTicks, 0, _unitCostTicks.Length);
             _prewarmArmedFrame = Time.frameCount;
             _prewarmStage = PrewarmStage.Footprints;
+            _rasterWaits = VanillaRadarFeed.IsEnabled;
             _publishCursor = 0;
         }
 
@@ -311,7 +327,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 case PrewarmStage.Footprints:
                 {
                     long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-                    if (StepFootprints(deadline)) _prewarmStage = PrewarmStage.Texture;
+                    if (StepFootprints(deadline))
+                        _prewarmStage = _rasterWaits ? PrewarmStage.ContractMarkers : PrewarmStage.Texture;
                     _footprintTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
                     return false;
                 }
@@ -354,10 +371,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     if (FacilityRadarMarkerProvider.StepRefresh(deadline))
                     {
                         _publishCursor = 0;
-                        _prewarmStage = PrewarmStage.PublishCopy;
+                        _prewarmStage = _rasterWaits ? PrewarmStage.Idle : PrewarmStage.PublishCopy;
                     }
                     _facilityMarkersTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
-                    return false;
+                    return _prewarmStage == PrewarmStage.Idle;
                 }
                 case PrewarmStage.PublishCopy:
                     if (StaticContextChanged())

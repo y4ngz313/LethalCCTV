@@ -9,18 +9,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal sealed class StationHands
     {
         private readonly PlayerControllerB _player;
-        private readonly Transform _anchor, _eye;
+        private readonly Transform _anchor, _eye, _screenCenter;
         private readonly Func<StationPose> _sample;
         private readonly Arm[] _arms;
         private readonly bool _keyboard;
+        private readonly float _entryCameraPitch;
+        private float _exitStartWorldPitch;
+        private bool _hasExitStartWorldPitch;
 
         internal StationHands(PlayerControllerB player, Transform anchor, bool local, bool keyboard,
-            Func<StationPose> sample)
+            Func<StationPose> sample, float entryCameraPitch = 0f, Transform screenCenter = null)
         {
             _player = player;
             _anchor = anchor;
             _sample = sample;
             _keyboard = keyboard;
+            _entryCameraPitch = entryCameraPitch;
+            _screenCenter = screenCenter;
+            _exitStartWorldPitch = entryCameraPitch;
             Transform rig = player.playerBodyAnimator.transform;
             if (local) _eye = rig.Find("CameraContainer");
             _arms = new Arm[(local ? 2 : 1) * (keyboard ? 2 : 1)];
@@ -41,6 +47,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             StationPose pose = _sample();
             if (_eye != null && !_keyboard)
                 MonitorFocus.ApplyOverlayEntryPitch(_player, _eye);
+            bool visorNeedsSnap = false;
             if (_eye != null && pose.Framing > 0f)
             {
                 // Cap forward travel at the settled eye. Leave the animated height,
@@ -51,14 +58,60 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 if (pullback > 0f)
                 {
                     _eye.position -= forward * pullback;
-                    MonitorFocus.SnapLocalVisorToCameraTarget(_player, "station-overlay");
+                    visorNeedsSnap = true;
                 }
             }
+            if (_eye != null && _keyboard && ApplyMainframeCameraPitch(pose))
+                visorNeedsSnap = true;
+            if (visorNeedsSnap)
+                MonitorFocus.SnapLocalVisorToCameraTarget(_player, _keyboard ? "mainframe-overlay" : "station-overlay");
             if (pose.Contact <= 0f) return;
             Vector3? grip = _keyboard ? null : Y4NGZPlayerAnimationBridge.ResolveLeverGripPoint();
             if (!_keyboard && !grip.HasValue) return;
             foreach (Arm arm in _arms)
                 arm?.Apply(_anchor, grip, pose.Contact);
+        }
+
+        // Cancels the Mainframe_Station_Enter CameraContainer keyboard glance (+24 deg)
+        // against child cameraUp so entering while looking down never overshoots downward,
+        // and levels the view smoothly onto MainframeScreenCenter so OPERATOR CONSOLE stays
+        // framed below the helmet visor brow.
+        private bool ApplyMainframeCameraPitch(in StationPose pose)
+        {
+            Camera gameplayCamera = _player.gameplayCamera;
+            Transform camera = gameplayCamera != null ? gameplayCamera.transform : null;
+            if (camera == null || camera.parent != _eye)
+                return false;
+
+            float desiredWorldPitch;
+            if (pose.Release > 0f)
+            {
+                float exitStart = _hasExitStartWorldPitch ? _exitStartWorldPitch : _entryCameraPitch;
+                desiredWorldPitch = StationPose.MainframeExitWorldPitch(exitStart, pose.Release);
+            }
+            else
+            {
+                float screenPitch = ResolveMainframeScreenPitch();
+                desiredWorldPitch = StationPose.MainframeWorldPitch(_entryCameraPitch, screenPitch, pose.Approach);
+                _exitStartWorldPitch = desiredWorldPitch;
+                _hasExitStartWorldPitch = true;
+            }
+
+            float containerPitch = MonitorFocus.GetSignedCameraPitchDegrees(_eye.rotation);
+            float localPitch = StationPose.CompensatedLocalPitch(desiredWorldPitch, containerPitch);
+            _player.cameraUp = localPitch;
+            Vector3 local = camera.localEulerAngles;
+            camera.localEulerAngles = new Vector3(localPitch, local.y, local.z);
+            return true;
+        }
+
+        private float ResolveMainframeScreenPitch()
+        {
+            if (_screenCenter == null || _eye == null)
+                return 0f;
+            Vector3 toScreen = _screenCenter.position - _eye.position;
+            float planar = Mathf.Sqrt(toScreen.x * toScreen.x + toScreen.z * toScreen.z);
+            return StationPose.TargetPitchDegrees(toScreen.y, planar);
         }
 
         private sealed class Arm

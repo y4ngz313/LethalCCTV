@@ -7,6 +7,7 @@ using TMPro;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Experience.Fonts;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -32,6 +33,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static GameObject _rigRoot;
         private static RenderTexture _leftRenderTexture;
         private static RenderTexture _rightRenderTexture;
+        // The left screen is painted without its camera; the camera is the fallback (PaintLeftScreen).
+        private static readonly MonitorCanvasPainter _leftPainter = new MonitorCanvasPainter();
+        private static bool _leftPainterFailed;
+        private static RectTransform _leftCanvas;
         private static Camera _leftCamera;
         private static Camera _rightCamera;
         private static RawImage[] _slotImages;
@@ -123,10 +128,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // need builds the registry itself.
         private const int DriverRegistryGateWaitFramesMax = 90;
         private static int _driverRegistryLastStepFrame = -1;
-        // Next time the registry is diffed against the scene so a newly created or activated
-        // driver is reached; set by every native scan (30 s).
-        private static float _driverSafetyScanAt;
-        private const float DriverSafetyScanIntervalSeconds = 30f;
+        // Instance IDs of the drivers the registry has seen, so ObserveDriver tells a newcomer from a
+        // known driver with one lookup. Refilled by every native scan.
+        private static readonly HashSet<int> _seenDriverIds = new HashSet<int>();
         // The DriverSnapshot.Query / DriverRegistry.Rebuild receipts' query number and
         // the time of the previous native query (also paces the lost-reference fallback).
         // Process-wide and never reset, so the gap spans rounds.
@@ -184,6 +188,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static void ResetDriverDiscovery()
         {
             _driverRegistry = Array.Empty<ManualCameraRenderer>();
+            _seenDriverIds.Clear();
             _driverRegistryBuilt = false;
             _driverScanPending = false;
             _driverScanIsFallback = false;
@@ -311,6 +316,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ScheduleDriverScan(fallback: false);
         }
 
+        /// <summary>
+        /// Every driver's own Update reports here, so one created or enabled after the round's scan
+        /// joins the registry on its first frame, without a scene search. One set lookup for a known driver.
+        /// </summary>
+        internal static void ObserveDriver(ManualCameraRenderer driver)
+        {
+            if (!_driverRegistryBuilt || !_seenDriverIds.Add(driver.GetInstanceID()))
+                return;
+            RegisterKnownDriver(driver);
+            MatchNewDrivers();
+        }
+
+        // Drivers the bindings have not seen yet: let the next maintenance pass match them
+        // instead of waiting out the 30 s rediscovery cadence.
+        private static void MatchNewDrivers()
+        {
+            _lowerLeftBinding.MarkDriverRediscoveryDue();
+            _lowerRightBinding.MarkDriverRediscoveryDue();
+            _lowerRightAuxBinding.MarkDriverRediscoveryDue();
+            _nextBindMaintenanceAt = 0f;
+        }
+
         private static void RegisterKnownDriver(ManualCameraRenderer driver)
         {
             if (driver == null || !driver.gameObject.activeInHierarchy)
@@ -362,6 +389,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             bool membershipChanged = _driverRegistryBuilt && !SameDrivers(_driverRegistry, found);
             int frame = Time.frameCount;
             _driverRegistry = found;
+            _seenDriverIds.Clear();
+            for (int i = 0; i < found.Length; i++)
+                _seenDriverIds.Add(found[i].GetInstanceID());
             _driverRegistryBuilt = true;
             _driverScanPending = false;
             _driverScanIsFallback = false;
@@ -389,17 +419,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 }
             }
             _driverSnapshotLastQueryAt = now;
-            _driverSafetyScanAt = now + DriverSafetyScanIntervalSeconds;
 
-            // A driver the bindings have not seen yet: let the next maintenance pass match it
-            // instead of waiting out the 30 s rediscovery cadence.
             if (membershipChanged)
-            {
-                _lowerLeftBinding.MarkDriverRediscoveryDue();
-                _lowerRightBinding.MarkDriverRediscoveryDue();
-                _lowerRightAuxBinding.MarkDriverRediscoveryDue();
-                _nextBindMaintenanceAt = 0f;
-            }
+                MatchNewDrivers();
         }
 
         private static bool SameDrivers(ManualCameraRenderer[] a, ManualCameraRenderer[] b)
@@ -421,6 +443,66 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             ScanDriverRegistry(kind);
             ShipStageGate.End(ShipStageGate.DriverRegistry, gateStartedAt, didWork: true);
             return true;
+        }
+
+        private static bool _bodycamSpriteWarmTried;
+        private static StartOfRound _radarWarmedFor;
+
+        /// <summary>
+        /// Runs the loaded-object lookups the first station entry needs (monitor drivers, HUD
+        /// font, bodycam sprites) ahead of it, one per free ship-stage frame, so they do not
+        /// all land on the frame the operator sits down. Each is a no-op once its result is held.
+        /// </summary>
+        private static void WarmFirstEntry()
+        {
+            if (StartOfRound.Instance == null || MonitorFocus.IsFocused)
+                return;
+            // With CCTV on the wall, StepDriverRegistry owns the build.
+            if (!_cctvModeActive && !_driverRegistryBuilt)
+            {
+                TryRunDriverScanStage(DriverScanKind.Build);
+                return;
+            }
+
+            bool needsFont = VanillaFonts.NeedsScan;
+            bool needsSprites = !_bodycamSpritesScanned && !_bodycamSpriteWarmTried;
+            bool needsClips = StationOverlayBridge.NeedsClips;
+            bool needsPress = CCTVOperatorStation.NeedsButtonPressClip;
+            // Tried once per lobby, and only for a crew that owns the station: it holds a render texture.
+            bool needsRadar = !ReferenceEquals(_radarWarmedFor, StartOfRound.Instance) &&
+                VanillaRadarFeed.IsEnabled && !VanillaRadarFeed.HasLiveTexture &&
+                StartOfRound.Instance.mapScreen != null && StartOfRound.Instance.mapScreen.mapCamera != null &&
+                CCTVTerminalUnlockable.IsPurchased();
+            if (!needsFont && !needsSprites && !needsClips && !needsPress && !needsRadar)
+                return;
+            if (!ShipStageGate.TryBegin(out long startedAt))
+                return;
+            if (needsFont)
+            {
+                VanillaFonts.TryGetHud3270Sdf(out _);
+            }
+            else if (needsClips)
+            {
+                StationOverlayBridge.WarmClips();
+            }
+            else if (needsPress)
+            {
+                CCTVOperatorStation.GetButtonPressClip();
+            }
+            else if (needsRadar)
+            {
+                _radarWarmedFor = StartOfRound.Instance;
+                VanillaRadarFeed.WarmBuild();
+            }
+            else
+            {
+                _bodycamSpriteWarmTried = true;
+                EnsureBodycamSprites();
+                // Too early for one of them: the first real use looks again.
+                if (_bodycamDiscSprite == null || _bodycamLensSprite == null)
+                    _bodycamSpritesScanned = false;
+            }
+            ShipStageGate.End(ShipStageGate.FirstEntryWarm, startedAt, didWork: true);
         }
 
         /// <summary>
@@ -447,17 +529,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return ++_driverRegistryGateWaitFrames > DriverRegistryGateWaitFramesMax;
             }
 
-            // Safety diff scan: a driver created or activated after the build is in no
-            // cache, so the registry rescans on a 30 s cadence while the monitor wall is
-            // observable, on a gate frame that is not the first observable one, and the
-            // scan's diff makes the bindings match any newcomer. While unobserved (player
-            // outdoors or inside the facility) both scheduling and execution wait so the
-            // ~20 ms FindObjectsByType query never hitches movement away from the ship (#2166).
-            if (CctvUnmannedPerfPolicy.ShouldScheduleDriverSafetyScan(
-                _driverScanPending, observable, Time.unscaledTime, _driverSafetyScanAt))
-            {
-                ScheduleDriverScan(fallback: false);
-            }
+            // No timed rescan: a driver created or enabled after the build reports itself
+            // (ObserveDriver). A pending scan waits while the wall is unobserved, so the ~20 ms
+            // FindObjectsByType query never hitches movement away from the ship (#2166).
 
             if (!CctvUnmannedPerfPolicy.ShouldRunPendingDriverScan(
                 _driverScanPending, observable, firstObservable, Time.frameCount, _driverScanNotBeforeFrame))

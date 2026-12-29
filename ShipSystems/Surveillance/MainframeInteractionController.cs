@@ -4,53 +4,115 @@ using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCore.Bindings;
 
-using Y4NGZCompany.Facility.Mainframe;
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
     internal sealed class MainframeInteractionController : MonoBehaviour
     {
-        private const float InteractRange = 4.0f;
-        private const float StandRange = 2.45f;
-        private const float AimDot = 0.76f;
-        // Vanilla writes its interact prompts action-first with the key last. The key is the
-        // player's bound Interact key: this controller assigns player.cursorTip.text directly and
-        // writes a HUD control-tip line, and neither surface gets the game's "[LMB]" substitution,
-        // which only happens when the game copies an InteractTrigger's hoverTip. Both surfaces
-        // share one string, and activation below reads the same Interact action.
-        private const string HackAction = "Hack mainframe";
-        private const string UseAction = "Use mainframe";
-        private const string LockoutPrompt = "MAINFRAME LOCKOUT";
-        private const string InUsePrompt = "MAINFRAME IN USE";
+        internal const string TriggerObjectName = "MainframeInteractTrigger";
+
+        private const int InteractLayerFallback = 9;
         private const float ClaimTimeoutSeconds = 1.0f;
+        private static readonly Vector3 TriggerLocalPosition = new Vector3(0f, 1.40f, -0.10f);
+        private static readonly Vector3 TriggerColliderSize = new Vector3(0.92f, 1.75f, 0.90f);
 
         private MainframeSupport _mainframe;
         private MainframeScreenController _screen;
         private Transform _screenCenter;
         private Transform _playerRootAnchor;
+        private InteractTrigger _trigger;
+        private InteractTrigger _subscribedTrigger;
+        private Collider _triggerCollider;
+        private bool _terminalIconProbeAttempted;
         private InputAction _interactAction;
         private bool _interactMissingLogged;
-        private bool _tipActive;
-        private bool _cursorActive;
-        private bool _canUseThisFrame;
-        private string _capturedTipText;
-        private string _activePrompt;
-        // The prompt CurrentPrompt last composed and the verb and key token it was composed from.
+        // Cached hover tip and the action/token pair it was composed from (zero per-frame allocations).
         private string _prompt;
         private string _promptVerb;
         private string _promptToken;
-        // #716 E7: the exact string last written to the cursor tip. HideHoverCursor only clears
-        // the tip when it still holds our text, so it has to compare against what was actually
-        // written - not against a freshly built prompt, which can differ once the interact key
-        // is rebound, and not against the control tip's field, which HideHoverTip nulls first.
-        private string _activeCursorPrompt;
         private PlayerControllerB _lastPlayer;
         private MainframeInteractionSession _session;
         private bool _missingAnchorLogged;
         private MainframeClientClaimTracker _claimTracker;
         private PlayerControllerB _claimPlayer;
         private MainframeSupport _subscribedMainframe;
+
+        /// <summary>
+        /// Attaches or reconfigures the physical mainframe's child <see cref="InteractTrigger"/> on the
+        /// registered prefab (before NGO spawn) or as a runtime fallback in non-prefab/unit spawns.
+        /// Never called for the non-physical alarm owner prefab.
+        /// </summary>
+        internal static InteractTrigger EnsureInteractTriggerChild(GameObject root)
+        {
+            return EnsureInteractTriggerChild(root, out _);
+        }
+
+        internal static InteractTrigger EnsureInteractTriggerChild(GameObject root, out BoxCollider triggerCollider)
+        {
+            triggerCollider = null;
+            if (root == null)
+                return null;
+
+            Transform existing = root.transform.Find(TriggerObjectName);
+            GameObject triggerObject = existing != null ? existing.gameObject : new GameObject(TriggerObjectName);
+            triggerObject.transform.SetParent(root.transform, false);
+            triggerObject.transform.localPosition = TriggerLocalPosition;
+            triggerObject.transform.localRotation = Quaternion.identity;
+            triggerObject.transform.localScale = Vector3.one;
+            triggerObject.layer = ResolveLayer("InteractableObject", InteractLayerFallback);
+            SetTagSafe(triggerObject, "InteractTrigger");
+
+            BoxCollider collider = triggerObject.GetComponent<BoxCollider>();
+            if (collider == null)
+                collider = triggerObject.AddComponent<BoxCollider>();
+            collider.isTrigger = true;
+            collider.center = Vector3.zero;
+            collider.size = TriggerColliderSize;
+            triggerCollider = collider;
+
+            InteractTrigger trigger = triggerObject.GetComponent<InteractTrigger>();
+            if (trigger == null)
+                trigger = triggerObject.AddComponent<InteractTrigger>();
+            ConfigureTrigger(trigger);
+            return trigger;
+        }
+
+        private static void ConfigureTrigger(InteractTrigger trigger)
+        {
+            if (trigger == null)
+                return;
+
+            trigger.oneHandedItemAllowed = true;
+            trigger.twoHandedItemAllowed = true;
+            trigger.holdInteraction = false;
+            trigger.timeToHold = 0.1f;
+            trigger.timeToHoldSpeedMultiplier = 1f;
+            trigger.interactCooldown = true;
+            trigger.cooldownTime = 0.18f;
+            trigger.disableTriggerMesh = true;
+            trigger.specialCharacterAnimation = false;
+            trigger.touchTrigger = false;
+            trigger.isLadder = false;
+            // Vanilla SetHoverTipAndCurrentInteractTrigger dereferences both tip strings unconditionally.
+            trigger.hoverTip ??= string.Empty;
+            trigger.disabledHoverTip ??= string.Empty;
+            trigger.holdTip ??= string.Empty;
+
+            if (trigger.onInteract == null)
+                trigger.onInteract = new InteractEvent();
+            if (trigger.onInteractEarly == null)
+                trigger.onInteractEarly = new InteractEvent();
+            if (trigger.onStopInteract == null)
+                trigger.onStopInteract = new InteractEvent();
+            if (trigger.onCancelAnimation == null)
+                trigger.onCancelAnimation = new InteractEvent();
+            if (trigger.onInteractEarlyOtherClients == null)
+                trigger.onInteractEarlyOtherClients = new InteractEvent();
+            if (trigger.holdingInteractEvent == null)
+                trigger.holdingInteractEvent = new InteractEventFloat();
+        }
 
         private void OnEnable()
         {
@@ -67,56 +129,60 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     _mainframe?.ReleaseOperatorClaim();
             }
 
+            PlayerControllerB player = ResolveLocalPlayer();
+            if (player != null)
+                _lastPlayer = player;
+
             if (_session != null && _session.IsActive)
             {
-                ClearPromptState();
+                DisableTrigger(player ?? _lastPlayer);
                 _session.Tick();
-                _canUseThisFrame = false;
                 return;
             }
 
-            PlayerControllerB player = GameNetworkManager.Instance != null
-                ? GameNetworkManager.Instance.localPlayerController
-                : null;
-            if (player == null)
+            bool initialized = EnsureInitialized();
+            MainframeInteractPromptState state = MainframeInteractPromptPolicy.Resolve(
+                sessionActive: false,
+                initialized: initialized,
+                canPlayerStartSession: player != null && MainframeInteractionSession.CanPlayerStartSession(player),
+                onInteractionSide: player != null && IsPlayerOnInteractionSide(player),
+                isLockedOut: _mainframe != null && _mainframe.IsLockedOut,
+                isOccupiedByOther: _mainframe != null && player != null && _mainframe.IsOccupiedByOther(player),
+                isHacked: _mainframe != null && _mainframe.IsHacked);
+
+            if (!state.TriggerEnabled || _trigger == null)
             {
-                ClearPromptState();
+                DisableTrigger(player ?? _lastPlayer);
                 return;
             }
 
-            _lastPlayer = player;
-            bool canUse = EnsureInitialized() && IsLookingAtMainframe(player);
-            _canUseThisFrame = canUse;
+            EnsureTriggerIcons(player);
+            if (_triggerCollider != null && !_triggerCollider.enabled)
+                _triggerCollider.enabled = true;
 
-            if (canUse)
+            _trigger.interactable = state.Interactable;
+            if (state.Interactable)
             {
-                ShowHoverTip(CurrentPrompt());
-                if (IsInteractPressed())
-                {
-                    HideHoverTip();
-                    HideHoverCursor(player);
-                    Activate(player);
-                    _canUseThisFrame = false;
-                }
+                string hoverTip = ComposeHoverTip(state.HoverAction);
+                if (!ReferenceEquals(_trigger.hoverTip, hoverTip))
+                    _trigger.hoverTip = hoverTip;
+                if (_trigger.disabledHoverTip == null || _trigger.disabledHoverTip.Length != 0)
+                    _trigger.disabledHoverTip = string.Empty;
             }
             else
             {
-                ClearPromptState();
+                if (!ReferenceEquals(_trigger.disabledHoverTip, state.DisabledHoverTip))
+                    _trigger.disabledHoverTip = state.DisabledHoverTip;
+
+                if (IsHoveringThisDisabledTrigger(player) && IsInteractPressed())
+                    PlayUnavailableFeedback(player);
             }
         }
 
         private void LateUpdate()
         {
             if (_session != null && _session.IsActive)
-            {
                 _session.LateTick();
-                _canUseThisFrame = false;
-                return;
-            }
-
-            if (_canUseThisFrame && _lastPlayer != null)
-                ShowHoverCursor(_lastPlayer, CurrentPrompt());
-            _canUseThisFrame = false;
         }
 
         private bool EnsureInitialized()
@@ -131,39 +197,148 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_playerRootAnchor == null)
                 _playerRootAnchor = FindDeepChild(transform, "MainframePlayerRootAnchor");
 
+            if (_mainframe != null && _mainframe.IsPhysicalMainframe)
+                EnsureTrigger();
+
             if (_session == null && _mainframe != null && _screen != null)
                 _session = new MainframeInteractionSession(this, transform, _mainframe, _screen);
 
-            bool ready = _mainframe != null && _screen != null && _screenCenter != null && _playerRootAnchor != null;
+            bool ready = _mainframe != null
+                && _screen != null
+                && _screenCenter != null
+                && _playerRootAnchor != null
+                && _trigger != null;
             if (!ready && !_missingAnchorLogged)
             {
                 _missingAnchorLogged = true;
-                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Missing MainframeSupport, MainframeScreenController, MainframeScreenCenter, or MainframePlayerRootAnchor; physical mainframe interaction disabled.");
+                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Missing MainframeSupport, MainframeScreenController, MainframeScreenCenter, MainframePlayerRootAnchor, or MainframeInteractTrigger; physical mainframe interaction disabled.");
             }
 
             return ready;
         }
 
-        private bool IsLookingAtMainframe(PlayerControllerB player)
+        private void ResolveExistingTrigger()
         {
-            Camera camera = player != null ? player.gameplayCamera : null;
-            if (camera == null || _screenCenter == null || _playerRootAnchor == null)
+            if (_trigger != null && _triggerCollider != null)
+                return;
+
+            Transform existing = transform.Find(TriggerObjectName);
+            if (existing == null)
+                return;
+
+            if (_trigger == null)
+                _trigger = existing.GetComponent<InteractTrigger>();
+            if (_triggerCollider == null)
+                _triggerCollider = existing.GetComponent<BoxCollider>() ?? existing.GetComponent<Collider>();
+        }
+
+        private void EnsureTrigger()
+        {
+            ResolveExistingTrigger();
+            if (_trigger == null || _triggerCollider == null)
+            {
+                _trigger = EnsureInteractTriggerChild(gameObject, out BoxCollider box);
+                _triggerCollider = box;
+            }
+            else
+            {
+                ConfigureTrigger(_trigger);
+            }
+
+            AttachTriggerEvents(_trigger);
+        }
+
+        private void EnsureTriggerIcons(PlayerControllerB player)
+        {
+            if (_trigger == null || (_trigger.hoverIcon != null && _trigger.disabledHoverIcon != null))
+                return;
+
+            Sprite terminalHover = null;
+            Sprite terminalDisabled = null;
+            if (!_terminalIconProbeAttempted)
+            {
+                Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
+                if (terminal != null || StartOfRound.Instance != null)
+                    _terminalIconProbeAttempted = true;
+                if (terminal != null)
+                {
+                    InteractTrigger terminalTrigger = terminal.GetComponent<InteractTrigger>()
+                        ?? terminal.GetComponentInChildren<InteractTrigger>(true);
+                    if (terminalTrigger != null)
+                    {
+                        terminalHover = terminalTrigger.hoverIcon;
+                        terminalDisabled = terminalTrigger.disabledHoverIcon;
+                    }
+                }
+            }
+
+            Sprite fallbackIcon = player != null ? player.grabItemIcon : null;
+            if (_trigger.hoverIcon == null)
+                _trigger.hoverIcon = terminalHover ?? fallbackIcon;
+            if (_trigger.disabledHoverIcon == null)
+                _trigger.disabledHoverIcon = terminalDisabled ?? _trigger.hoverIcon ?? fallbackIcon;
+        }
+
+        private void DisableTrigger(PlayerControllerB player)
+        {
+            ResolveExistingTrigger();
+            if (_triggerCollider != null && _triggerCollider.enabled)
+                _triggerCollider.enabled = false;
+            if (_trigger == null)
+                return;
+
+            _trigger.interactable = false;
+            if (player != null && player.hoveringOverTrigger == _trigger)
+            {
+                bool showingUnrelatedPickup = player.cursorIcon != null
+                    && player.cursorIcon.enabled
+                    && player.grabItemIcon != null
+                    && player.cursorIcon.sprite == player.grabItemIcon
+                    && _trigger.hoverIcon != player.grabItemIcon
+                    && _trigger.disabledHoverIcon != player.grabItemIcon;
+
+                player.hoveringOverTrigger = null;
+                if (!showingUnrelatedPickup)
+                {
+                    if (player.cursorIcon != null)
+                        player.cursorIcon.enabled = false;
+                    if (player.cursorTip != null)
+                        player.cursorTip.text = string.Empty;
+                    if (HUDManager.Instance != null)
+                        HUDManager.Instance.holdFillAmount = 0f;
+                }
+            }
+        }
+
+        private bool IsHoveringThisDisabledTrigger(PlayerControllerB player)
+        {
+            if (_trigger == null || _trigger.interactable || player == null || player.hoveringOverTrigger != _trigger)
                 return false;
 
-            if (!IsPlayerOnInteractionSide(player))
+            if (player.cursorIcon != null
+                && player.cursorIcon.enabled
+                && player.grabItemIcon != null
+                && player.cursorIcon.sprite == player.grabItemIcon
+                && _trigger.disabledHoverIcon != player.grabItemIcon)
+            {
                 return false;
+            }
 
-            Vector3 toStand = player.transform.position - _playerRootAnchor.position;
-            toStand.y = 0f;
-            if (toStand.sqrMagnitude > StandRange * StandRange)
-                return false;
+            return true;
+        }
 
-            Vector3 toScreen = _screenCenter.position - camera.transform.position;
-            float distance = toScreen.magnitude;
-            if (distance <= 0.05f || distance > InteractRange)
-                return false;
+        private void OnTriggerInteract(PlayerControllerB player)
+        {
+            PlayerControllerB local = ResolveLocalPlayer();
+            if (player == null)
+                player = local;
+            else if (local != null && player != local)
+                return;
 
-            return Vector3.Dot(camera.transform.forward, toScreen / distance) >= AimDot;
+            if (player == null)
+                return;
+
+            Activate(player);
         }
 
         private bool IsPlayerOnInteractionSide(PlayerControllerB player)
@@ -171,7 +346,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player == null)
                 return false;
 
-            // FixtureFootprint.Mainframe front is root-local -Z; the double-sided canvas made back-side interaction possible.
+            // FixtureFootprint.Mainframe front is root-local -Z; prevent interacting from behind the cabinet.
             Vector3 toPlayer = player.transform.position - transform.position;
             toPlayer.y = 0f;
             Vector3 front = -transform.forward;
@@ -183,36 +358,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// The prompt both the cursor tip and the HUD control-tip line show, recomposed only when the
-        /// verb or the bound key's token changes; the lockout notice names no key.
+        /// Composes the active hover tip with the player's bound Interact key token, reallocating
+        /// only when the action verb or the bound key token changes.
         /// </summary>
-        private string CurrentPrompt()
+        private string ComposeHoverTip(string action)
         {
-            if (_mainframe != null && _mainframe.IsLockedOut)
-                return LockoutPrompt;
-            if (_mainframe != null && _mainframe.IsOccupiedByOther(_lastPlayer))
-                return InUsePrompt;
-
-            string verb = _mainframe != null && _mainframe.IsHacked ? UseAction : HackAction;
+            ResolveInteractAction();
             string token = BindingLabel.Token(_interactAction);
-            if (!ReferenceEquals(verb, _promptVerb) || !ReferenceEquals(token, _promptToken))
+            if (!ReferenceEquals(action, _promptVerb) || !ReferenceEquals(token, _promptToken))
             {
-                _promptVerb = verb;
+                _promptVerb = action;
                 _promptToken = token;
-                _prompt = verb + " : " + token;
+                _prompt = MainframeInteractPromptPolicy.FormatHoverTip(action, token);
             }
             return _prompt;
         }
 
-        private void Activate(PlayerControllerB player)
+        private string CurrentDiagnosticPrompt(PlayerControllerB player)
         {
-            if (_mainframe == null || _screen == null)
+            if (_mainframe != null && _mainframe.IsLockedOut)
+                return MainframeInteractPromptPolicy.LockoutPrompt;
+            if (_mainframe != null && _mainframe.IsOccupiedByOther(player))
+                return MainframeInteractPromptPolicy.InUsePrompt;
+
+            string action = _mainframe != null && _mainframe.IsHacked
+                ? MainframeInteractPromptPolicy.UseAction
+                : MainframeInteractPromptPolicy.HackAction;
+            return ComposeHoverTip(action);
+        }
+
+        private void PlayUnavailableFeedback(PlayerControllerB player)
+        {
+            if (_mainframe == null)
                 return;
 
-            if (!IsPlayerOnInteractionSide(player))
-                return;
-
-            LogInteractionDiagnosticBurst(player, "session-start");
             if (_mainframe.IsLockedOut)
             {
                 HUDManager.Instance?.DisplayTip("MAINFRAME", $"Trace lockout {_mainframe.LockoutRemaining:0}s.", isWarning: true);
@@ -224,6 +403,24 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 HUDManager.Instance?.DisplayTip("MAINFRAME", "Terminal in use.", isWarning: true);
                 MainframeAudio.Current?.PlayLockedOut();
+            }
+        }
+
+        private void Activate(PlayerControllerB player)
+        {
+            if (_mainframe == null || _screen == null)
+                return;
+
+            if (!MainframeInteractionSession.CanPlayerStartSession(player))
+                return;
+
+            if (!IsPlayerOnInteractionSide(player))
+                return;
+
+            LogInteractionDiagnosticBurst(player, "session-start");
+            if (_mainframe.IsLockedOut || _mainframe.IsOccupiedByOther(player))
+            {
+                PlayUnavailableFeedback(player);
                 return;
             }
 
@@ -279,7 +476,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (!shouldStartSession)
                 return;
 
-            if (player == null || player.isPlayerDead || !player.isPlayerControlled ||
+            if (!MainframeInteractionSession.CanPlayerStartSession(player) ||
                 _mainframe == null || _mainframe.IsLockedOut)
             {
                 _mainframe?.ReleaseOperatorClaim();
@@ -310,6 +507,32 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static PlayerControllerB ResolveLocalPlayer()
         {
             return GameNetworkManager.Instance != null ? GameNetworkManager.Instance.localPlayerController : null;
+        }
+
+        private void AttachTriggerEvents(InteractTrigger target)
+        {
+            if (ReferenceEquals(_subscribedTrigger, target))
+                return;
+
+            DetachTriggerEvents();
+            if (target == null)
+                return;
+
+            if (target.onInteract == null)
+                target.onInteract = new InteractEvent();
+            target.onInteract.RemoveListener(OnTriggerInteract);
+            target.onInteract.AddListener(OnTriggerInteract);
+            _subscribedTrigger = target;
+        }
+
+        private void DetachTriggerEvents()
+        {
+            if (_subscribedTrigger == null)
+                return;
+
+            if (_subscribedTrigger.onInteract != null)
+                _subscribedTrigger.onInteract.RemoveListener(OnTriggerInteract);
+            _subscribedTrigger = null;
         }
 
         private void AttachMainframeEvents(MainframeSupport target)
@@ -353,7 +576,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (_interactAction == null && !_interactMissingLogged)
             {
                 _interactMissingLogged = true;
-                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Vanilla 'Interact' InputAction not resolvable; the mainframe cannot be opened until it is.");
+                SurveillanceBootstrap.Log?.LogWarning("[LethalCCTV][MainframeInteract] Vanilla 'Interact' InputAction not resolvable; the mainframe key token defaults to unbound until it is.");
             }
         }
 
@@ -404,11 +627,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             short resolvedYaw = ResolveMainframeYaw();
             SurveillanceBootstrap.Log?.LogInfo(
-                $"[MainframeDiag.Interact] phase={phase} root='{GetHierarchyPath(transform)}' prompt='{CurrentPrompt()}' " +
+                $"[MainframeDiag.Interact] phase={phase} root='{GetHierarchyPath(transform)}' prompt='{CurrentDiagnosticPrompt(player)}' " +
                 $"hacked={(_mainframe != null && _mainframe.IsHacked)} lockedOut={(_mainframe != null && _mainframe.IsLockedOut)} " +
                 $"resolvedYaw={resolvedYaw} rootYaw={transform.eulerAngles.y:0.0} anchorYaw={(_playerRootAnchor != null ? _playerRootAnchor.eulerAngles.y : -1f):0.0} " +
                 $"playerYaw={(player != null ? player.transform.eulerAngles.y : -1f):0.0} cameraYaw={(cameraTransform != null ? cameraTransform.eulerAngles.y : -1f):0.0} " +
-                $"standDistance={standDistance:0.00} screenDistance={screenDistance:0.00} aimDot={aimDot:0.000} canUseThisFrame={_canUseThisFrame}.");
+                $"standDistance={standDistance:0.00} screenDistance={screenDistance:0.00} aimDot={aimDot:0.000} " +
+                $"triggerEnabled={(_triggerCollider != null && _triggerCollider.enabled)} triggerInteractable={(_trigger != null && _trigger.interactable)}.");
             SurveillanceBootstrap.Log?.LogInfo(
                 $"[MainframeDiag.Interact] anchors phase={phase} screen={FormatTransform(_screenCenter)} playerRoot={FormatTransform(_playerRootAnchor)} " +
                 $"camera={FormatTransform(cameraTransform)} player={FormatTransform(player != null ? player.transform : null)}.");
@@ -430,93 +654,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return $"({vector.x:0.###},{vector.y:0.###},{vector.z:0.###})";
         }
 
-        private void ShowHoverTip(string prompt)
-        {
-            HUDManager hud = HUDManager.Instance;
-            if (hud == null || hud.controlTipLines == null || hud.controlTipLines.Length == 0 || hud.controlTipLines[0] == null)
-                return;
-
-            if (!_tipActive)
-            {
-                _capturedTipText = hud.controlTipLines[0].text;
-                _tipActive = true;
-            }
-
-            // Written only when the row differs, which also re-applies the prompt after another writer replaced it.
-            if (!string.Equals(hud.controlTipLines[0].text, prompt, StringComparison.Ordinal))
-                hud.controlTipLines[0].text = prompt;
-            _activePrompt = prompt;
-        }
-
-        private void HideHoverTip()
-        {
-            HUDManager hud = HUDManager.Instance;
-            if (hud != null && hud.controlTipLines != null && hud.controlTipLines.Length > 0 && hud.controlTipLines[0] != null)
-                hud.controlTipLines[0].text = _capturedTipText ?? string.Empty;
-
-            _capturedTipText = null;
-            _activePrompt = null;
-            _tipActive = false;
-        }
-
-        private void ShowHoverCursor(PlayerControllerB player, string prompt)
-        {
-            if (player == null)
-                return;
-
-            if (player.cursorIcon != null && player.grabItemIcon != null)
-            {
-                player.cursorIcon.sprite = player.grabItemIcon;
-                player.cursorIcon.enabled = true;
-            }
-            if (player.cursorTip != null)
-            {
-                if (!string.Equals(player.cursorTip.text, prompt, StringComparison.Ordinal))
-                    player.cursorTip.text = prompt;
-            }
-            _cursorActive = true;
-            _activeCursorPrompt = prompt;
-        }
-
-        private void HideHoverCursor(PlayerControllerB player)
-        {
-            if (!_cursorActive)
-                return;
-
-            if (player != null)
-            {
-                if (player.cursorTip != null && string.Equals(player.cursorTip.text, _activeCursorPrompt, StringComparison.Ordinal))
-                    player.cursorTip.text = string.Empty;
-                if (player.cursorIcon != null && player.cursorIcon.sprite == player.grabItemIcon)
-                    player.cursorIcon.enabled = false;
-            }
-
-            _activeCursorPrompt = null;
-            _cursorActive = false;
-        }
-
-        private void ClearPromptState()
-        {
-            if (_tipActive)
-                HideHoverTip();
-            if (_cursorActive)
-                HideHoverCursor(_lastPlayer);
-        }
-
         private void OnDisable()
         {
-            ClearPromptState();
+            DisableTrigger(ResolveLocalPlayer() ?? _lastPlayer);
             CancelPendingClaim(releaseServerClaim: true);
+            DetachTriggerEvents();
             DetachMainframeEvents();
             StopActiveSession("controller-disabled");
         }
 
         private void OnDestroy()
         {
-            ClearPromptState();
+            DisableTrigger(ResolveLocalPlayer() ?? _lastPlayer);
             CancelPendingClaim(releaseServerClaim: true);
+            DetachTriggerEvents();
             DetachMainframeEvents();
             StopActiveSession("controller-destroyed");
+        }
+
+        private static int ResolveLayer(string name, int fallback)
+        {
+            int layer = LayerMask.NameToLayer(name);
+            return layer >= 0 ? layer : fallback;
+        }
+
+        private static void SetTagSafe(GameObject obj, string tag)
+        {
+            try
+            {
+                obj.tag = tag;
+            }
+            catch
+            {
+                obj.tag = "Untagged";
+            }
         }
 
         private static Transform FindDeepChild(Transform root, string name)

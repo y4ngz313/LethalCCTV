@@ -10,6 +10,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     internal static class CctvScreenOutlineOverlay
     {
         private const int MaxBoxes = 28;
+        // A test holds for 0.1 s, about 2.4 repaints: 12 each keep all 28 boxes current on a still camera.
+        private const int MaxVisibilityTestsPerRepaint = 12;
+        private const float MaxTargetDistanceSqr = 3600f;
+        // Past this a root is too far for any of its renderers to reach the 60 m cut.
+        private const float MaxRootDistanceSqr = 6400f;
         private static readonly CctvFeedLabels Labels = new CctvFeedLabels(MaxBoxes + 1);
         private const float LineOfSightOriginOffset = 0.08f;
         private const float MinSampleExtentMeters = 0.03f;
@@ -101,9 +106,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _lastCameraRotation = camera.transform.rotation;
             _lastCameraPosition = camera.transform.position;
             foreach (Track track in Tracks.Values) { track.Seen = false; if (cameraMoved) track.VisibilityUntil = 0f; }
-            // Discovery is sliced; geometry/projection and fades run at display cadence.
-            CctvTargetCache.RefreshIfDue();
-            int visibilityBudget = 8;
+            // Runs once per left screen repaint. Discovery is sliced per frame by the display's Tick.
+            int visibilityBudget = MaxVisibilityTestsPerRepaint;
             float baseFov = SurveillanceBootstrap.Config?.FieldOfView?.Value ?? 60f;
             float zoom = Mathf.Tan(baseFov * Mathf.Deg2Rad * 0.5f) / Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * 0.5f);
             Labels.Begin(size);
@@ -113,6 +117,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 var target = targets[i];
                 if (target.TracksRoot && (target.Root == null || !target.Root.gameObject.activeInHierarchy)) continue;
+                if (target.TracksRoot && (target.Root.position - camera.transform.position).sqrMagnitude > MaxRootDistanceSqr) continue;
                 bool crew = target.Kind == CctvTargetCache.TargetKind.Player;
                 CctvCrewBody body = default;
                 Bounds bounds;
@@ -126,7 +131,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     bounds.Expand(new Vector3(0.48f, 0f, 0.48f));
                 }
                 else bounds = target.ResolveCurrentBounds();
-                if ((bounds.center - camera.transform.position).sqrMagnitude > 3600f) continue;
+                if ((bounds.center - camera.transform.position).sqrMagnitude > MaxTargetDistanceSqr) continue;
                 if (!TryProjectBounds(camera, bounds, out Rect rect)) continue;
                 bool followedCrew = crew && followed == target.Player;
                 CctvRevealCategory category = Category(target.Kind);

@@ -35,12 +35,28 @@ namespace Y4NGZCompany.Facility.Cameras
         private const int EntryBytes = 4 * sizeof(int) + 15 * sizeof(float) + 1;
         internal ulong Ticket;
         internal int BaseCount;
+        // Where the host's own search mounted its base cameras, so a client can report that its search differed.
+        internal Vector3[] BasePositions;
         internal SupportCameraPose[] Poses;
+
+        internal const float PositionToleranceMeters = 0.05f;
+
+        // The first camera mounted elsewhere, or -1. Lists of different length differ at the shorter one's end.
+        internal static int FirstDifference(Vector3[] host, Vector3[] client)
+        {
+            int shared = Math.Min(host.Length, client.Length);
+            for (int i = 0; i < shared; i++)
+                if (!((host[i] - client[i]).sqrMagnitude <= PositionToleranceMeters * PositionToleranceMeters))
+                    return i;
+            return host.Length == client.Length ? -1 : shared;
+        }
 
         internal static void Write(FastBufferWriter writer, SupportCameraSnapshot snapshot)
         {
             writer.WriteValueSafe(snapshot.Ticket);
             writer.WriteValueSafe(snapshot.BaseCount);
+            for (int i = 0; i < snapshot.BaseCount; i++)
+                writer.WriteValueSafe(snapshot.BasePositions[i]);
             writer.WriteValueSafe(snapshot.Poses.Length);
             foreach (SupportCameraPose p in snapshot.Poses)
             {
@@ -62,6 +78,11 @@ namespace Y4NGZCompany.Facility.Cameras
         {
             reader.ReadValueSafe(out ulong ticket);
             reader.ReadValueSafe(out int baseCount);
+            if (baseCount < 0 || baseCount > Limit || reader.Length - reader.Position < baseCount * 12 + sizeof(int))
+                return null;
+            var basePositions = new Vector3[baseCount];
+            for (int i = 0; i < baseCount; i++)
+                reader.ReadValueSafe(out basePositions[i]);
             reader.ReadValueSafe(out int count);
             if (count < 0 || count > Limit || reader.Length - reader.Position != count * EntryBytes)
                 return null;
@@ -88,7 +109,7 @@ namespace Y4NGZCompany.Facility.Cameras
                     (p.Retarget ? p.Index >= baseCount : p.Index != next++))
                     return null;
             }
-            return new SupportCameraSnapshot { Ticket = ticket, BaseCount = baseCount, Poses = poses };
+            return new SupportCameraSnapshot { Ticket = ticket, BaseCount = baseCount, BasePositions = basePositions, Poses = poses };
         }
     }
 

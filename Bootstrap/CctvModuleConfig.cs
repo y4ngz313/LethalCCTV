@@ -1,5 +1,7 @@
 ﻿using BepInEx.Configuration;
 using BepInEx.Logging;
+using CSync.Extensions;
+using CSync.Lib;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.ShipSystems.Surveillance;
@@ -39,12 +41,14 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<int> StashMinimumUnknownRisk;
         internal static ConfigEntry<int> StashMaximumUnknownRisk;
 
-        internal static ConfigEntry<bool> CctvSecurityEnabled;
-        internal static ConfigEntry<bool> CctvSecurityEnabledRiskD;
-        internal static ConfigEntry<bool> CctvSecurityEnabledRiskC;
-        internal static ConfigEntry<bool> CctvSecurityEnabledRiskB;
-        internal static ConfigEntry<bool> CctvSecurityEnabledRiskA;
-        internal static ConfigEntry<bool> CctvSecurityEnabledRiskS;
+        // The switches and chances the landing roll reads. The host decides them, and the terminal's MOONS page
+        // shows them to everybody, so CSync sends them: each one also needs its field in LethalCCTVConfig.
+        internal static SyncedEntry<bool> CctvSecurityEnabled;
+        internal static SyncedEntry<bool> CctvSecurityEnabledRiskD;
+        internal static SyncedEntry<bool> CctvSecurityEnabledRiskC;
+        internal static SyncedEntry<bool> CctvSecurityEnabledRiskB;
+        internal static SyncedEntry<bool> CctvSecurityEnabledRiskA;
+        internal static SyncedEntry<bool> CctvSecurityEnabledRiskS;
         internal static ConfigEntry<float> CctvSecurityActiveCameraRatio;
         internal static ConfigEntry<float> CctvSecurityActiveCameraRatioRiskD;
         internal static ConfigEntry<float> CctvSecurityActiveCameraRatioRiskC;
@@ -73,12 +77,12 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<float> CctvSecurityAlarmAwarenessPingLoudness;
         internal static ConfigEntry<bool> CctvSecurityAlarmAwarenessSecondPingEnabled;
         internal static ConfigEntry<float> CctvSecurityAlarmAwarenessSecondPingDelaySeconds;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskD;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskC;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskB;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskA;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskS;
-        internal static ConfigEntry<float> CctvSecurityActiveChanceRiskUnknown;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskD;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskC;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskB;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskA;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskS;
+        internal static SyncedEntry<float> CctvSecurityActiveChanceRiskUnknown;
         internal static ConfigEntry<string> CctvSecurityTripResponsesRiskD;
         internal static ConfigEntry<string> CctvSecurityTripResponsesRiskC;
         internal static ConfigEntry<string> CctvSecurityTripResponsesRiskB;
@@ -149,7 +153,7 @@ namespace Y4NGZCompany.Bootstrap
             StashMinimumUnknownRisk = BindStashCount(config, "Minimum Stashes - Unknown Risk", 1, true, "moons whose risk level is not recognised", "Maximum Stashes - Unknown Risk");
             StashMaximumUnknownRisk = BindStashCount(config, "Maximum Stashes - Unknown Risk", 4, false, "moons whose risk level is not recognised", "Minimum Stashes - Unknown Risk");
 
-            CctvSecurityEnabled = config.Bind(
+            CctvSecurityEnabled = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled",
                 true,
@@ -158,31 +162,31 @@ namespace Y4NGZCompany.Bootstrap
             // Per-risk-level security block. The master Security Enabled above still gates
             // everything; these decide whether a landed moon's tier runs hostile security
             // at all. Every tier defaults on.
-            CctvSecurityEnabledRiskD = config.Bind(
+            CctvSecurityEnabledRiskD = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled - Risk D",
                 true,
                 "Turns camera security (watching cameras, alarms and lockdowns) on for moons rated D. On by default; it only matters while Security Enabled is on. Host decides.");
 
-            CctvSecurityEnabledRiskC = config.Bind(
+            CctvSecurityEnabledRiskC = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled - Risk C",
                 true,
                 "Turns camera security (watching cameras, alarms and lockdowns) on for moons rated C. On by default; it only matters while Security Enabled is on. Host decides.");
 
-            CctvSecurityEnabledRiskB = config.Bind(
+            CctvSecurityEnabledRiskB = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled - Risk B",
                 true,
                 "Turns camera security (watching cameras, alarms and lockdowns) on for moons rated B. On by default; it only matters while Security Enabled is on. Host decides.");
 
-            CctvSecurityEnabledRiskA = config.Bind(
+            CctvSecurityEnabledRiskA = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled - Risk A",
                 true,
                 "Turns camera security (watching cameras, alarms and lockdowns) on for moons rated A. On by default; it only matters while Security Enabled is on. Host decides.");
 
-            CctvSecurityEnabledRiskS = config.Bind(
+            CctvSecurityEnabledRiskS = config.BindSyncedEntry(
                 SecuritySystemsSection,
                 "Security Enabled - Risk S",
                 true,
@@ -519,7 +523,7 @@ namespace Y4NGZCompany.Bootstrap
             ConfigFile config, string key, int defaultValue, bool isMinimum, string moons, string pairedKey)
         {
             string description = isMinimum
-                ? $"The fewest Storage Lockers placed on {moons}; at the default of {defaultValue} each round on those moons has at least {defaultValue} lockers. If it is above {pairedKey}, that maximum is raised to match, and setting both to 0 means no lockers on these moons. Host decides."
+                ? $"The fewest Storage Lockers placed on {moons}; at the default of {defaultValue} each round on those moons has at least {defaultValue} {(defaultValue == 1 ? "locker" : "lockers")}. If it is above {pairedKey}, that maximum is raised to match, and setting both to 0 means no lockers on these moons. Host decides."
                 : $"The most Storage Lockers placed on {moons}; at the default of {defaultValue} each round on those moons has at most {defaultValue} lockers. It is never lower than {pairedKey}, and setting both to 0 means no lockers on these moons. Host decides.";
             return config.Bind(
                 CompanyStashesSection,
@@ -530,11 +534,11 @@ namespace Y4NGZCompany.Bootstrap
                     new AcceptableValueRange<int>(0, 12)));
         }
 
-        private static ConfigEntry<float> BindSecurityActiveChance(
+        private static SyncedEntry<float> BindSecurityActiveChance(
             ConfigFile config, string key, float defaultValue, string moons, string tierSwitch)
         {
             string switches = tierSwitch == null ? "Security Enabled is" : $"Security Enabled and {tierSwitch} are";
-            return config.Bind(
+            return config.BindSyncedEntry(
                 SecuritySystemsSection,
                 key,
                 defaultValue,

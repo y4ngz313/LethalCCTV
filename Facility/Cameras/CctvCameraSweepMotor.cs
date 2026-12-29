@@ -23,8 +23,11 @@ namespace Y4NGZCompany.Facility.Cameras
             if (SurveillanceBootstrap.Config == null || !SurveillanceBootstrap.Config.SecuritySweepEnabled.Value) return;
             if (cameras == null || cameras.Count == 0) return;
 
+            // The cameras share one small budget of angle checks a frame, so a different one goes first
+            // each frame.
+            int first = Time.frameCount % cameras.Count;
             for (int i = 0; i < cameras.Count; i++)
-                TickCamera(cameras[i], Time.unscaledDeltaTime);
+                TickCamera(cameras[(first + i) % cameras.Count], Time.unscaledDeltaTime);
         }
 
         private static void TickCamera(CCTVCamera camera, float deltaTime)
@@ -56,8 +59,10 @@ namespace Y4NGZCompany.Facility.Cameras
             float maxYaw = Mathf.Min(
                 Mathf.Abs(SurveillanceBootstrap.Config.SecuritySweepYawDegrees.Value),
                 Mathf.Abs(SurveillanceBootstrap.Config.YawClampDeg));
-            camera.SecuritySweepPhase += Mathf.Max(0f, deltaTime) / seconds;
-            float wave = Mathf.Sin(camera.SecuritySweepPhase * Mathf.PI * 2f);
+            // Server time puts every peer at the same point of the sweep; the golden-ratio offset keeps
+            // cameras from turning, and spending their angle checks, together.
+            float phase = Mathf.Repeat(CctvSecurityDirector.SecurityTimeSeconds() / seconds + camera.CameraIndex * 0.618034f, 1f);
+            float wave = Mathf.Sin(phase * Mathf.PI * 2f);
             float target = wave * maxYaw;
             float configuredSweepDegreesPerSecond = Mathf.Max(1f, maxYaw * Mathf.PI * 2f / seconds);
             float trackCap = Mathf.Max(1f, SurveillanceBootstrap.Config.SecurityTrackDegreesPerSecond.Value);

@@ -259,6 +259,8 @@ namespace Y4NGZCompany.Facility.Mainframe
 
             if (Active == this)
                 MainframeActionEffects.TickPresentation(this, _entranceBeaconOn.Value);
+
+            TickScanNode();
         }
 
         private void TickOperatorOccupantServer()

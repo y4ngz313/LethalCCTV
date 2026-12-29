@@ -22,12 +22,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         }
 
         /// <summary>
-        /// Only the server re-parents: the note's parent is replicated by Netcode
-        /// and a client write would be reverted. A note someone holds, pockets or
-        /// has parented elsewhere is not the save's to fix. A note already under
-        /// the ship keeps the player's placement, wherever it is. Only a detached
-        /// note is repaired, and one still within reach of the anchor goes back on
-        /// it exactly.
+        /// Only the server runs save-restore pose/anchor repair: clients keep the world pose the
+        /// host spawned and attach locally to elevatorTransform without snapping to the anchor.
+        /// A note someone holds, pockets or has parented elsewhere is not the save's to fix. A note
+        /// already under the ship keeps the player's placement, wherever it is. Only a detached
+        /// note is repaired, and one still within reach of the anchor goes back on it exactly.
         /// </summary>
         internal static ParentRepair DecideParentRepair(
             bool isServer,

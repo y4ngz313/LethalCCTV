@@ -356,7 +356,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             if (!Chainloader.PluginInfos.TryGetValue(FirstPersonViewCompat.PLUGIN_GUID, out PluginInfo info)
                 || info == null
-                || info.Instance == null)
+                || info.Instance is null)
             {
                 return;
             }

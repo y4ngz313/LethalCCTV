@@ -34,6 +34,8 @@ namespace Y4NGZCompany.Core.Compat
 
         private static bool _resolved;
         private static MethodInfo _getCurrentContract;
+        private static object _namedContract;
+        private static bool _namedContractIsBreach;
         private static MethodInfo _getCurrentRiskTier;
         private static MethodInfo _getRiskTier;
         private static MethodInfo _isNoContractLevel;
@@ -52,8 +54,15 @@ namespace Y4NGZCompany.Core.Compat
                 // MoonContractType, and the numeric values are free to shift when a
                 // contract is added upstream.
                 object contract = _getCurrentContract.Invoke(null, null);
-                return contract != null
-                    && string.Equals(contract.ToString(), "ContainmentBreach", StringComparison.Ordinal);
+                if (contract == null)
+                    return false;
+                // Asked every frame: turn each contract into its name once, not on every call.
+                if (!contract.Equals(_namedContract))
+                {
+                    _namedContract = contract;
+                    _namedContractIsBreach = string.Equals(contract.ToString(), "ContainmentBreach", StringComparison.Ordinal);
+                }
+                return _namedContractIsBreach;
             }
             catch (Exception ex)
             {

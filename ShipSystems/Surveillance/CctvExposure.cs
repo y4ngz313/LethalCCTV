@@ -6,6 +6,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     // the edge of the image from repeatedly switching night vision on and off.
     internal sealed class CctvExposure
     {
+        internal const float MinAutoGain = 0.005f;
+
         internal static bool UseSupportAmbient(float? wide, float fov, bool nightVision) =>
             nightVision && wide.HasValue && fov < wide.Value - 0.01f;
 
@@ -43,7 +45,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             float targetBlend = enabled && (!automaticMode || LowLight) ? 1f : 0f;
             NightBlend = still ? targetBlend : Ease(NightBlend, targetBlend, dt, targetBlend > NightBlend ? 0.35f : 0.65f);
             float targetGain = !enabled ? 1f : autoGain
-                ? Math.Max(0.12f, Math.Min(ceiling, 0.18f / Meter)) : ceiling;
+                ? Math.Max(MinAutoGain, Math.Min(ceiling, 0.18f / Meter)) : ceiling;
             Gain = still ? targetGain : Ease(Gain, targetGain, dt, 0.5f);
         }
 

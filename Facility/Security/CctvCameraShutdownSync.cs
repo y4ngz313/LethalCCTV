@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Netcode;
@@ -213,12 +214,26 @@ namespace Y4NGZCompany.Facility.Security
             }
         }
 
+        private const int MaxSnapshotIndices = 512;
+
         private static void OnBreakRequestMessage(ulong sender, FastBufferReader reader)
         {
             if (!NetworkRole.IsServerFlagSet() || NamedMessages.IsServerMessage(sender))
                 return;
+            if (!reader.TryBeginRead(sizeof(int)))
+                return;
 
-            reader.ReadValueSafe(out int cameraIndex);
+            int cameraIndex;
+            try
+            {
+                reader.ReadValueSafe(out cameraIndex);
+            }
+            catch (Exception ex)
+            {
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Dropped malformed camera break request from client {sender}: {ex.Message}");
+                return;
+            }
+
             RegisterPhysicalBreak(cameraIndex);
         }
 
@@ -226,24 +241,53 @@ namespace Y4NGZCompany.Facility.Security
         {
             if (!NamedMessages.IsServerMessage(sender) || NetworkRole.IsServerFlagSet())
                 return;
+            if (!reader.TryBeginRead(sizeof(int)))
+                return;
 
-            reader.ReadValueSafe(out int disabledCount);
-            DisabledIndices.Clear();
-            for (int i = 0; i < disabledCount; i++)
+            try
             {
-                reader.ReadValueSafe(out int index);
-                DisabledIndices.Add(index);
-            }
+                reader.ReadValueSafe(out int disabledCount);
+                if (disabledCount < 0 || disabledCount > MaxSnapshotIndices
+                    || !reader.TryBeginRead(disabledCount * sizeof(int) + sizeof(int)))
+                {
+                    return;
+                }
 
-            reader.ReadValueSafe(out int brokenCount);
-            BrokenIndices.Clear();
-            for (int i = 0; i < brokenCount; i++)
+                var disabled = new List<int>(disabledCount);
+                for (int i = 0; i < disabledCount; i++)
+                {
+                    reader.ReadValueSafe(out int index);
+                    disabled.Add(index);
+                }
+
+                reader.ReadValueSafe(out int brokenCount);
+                if (brokenCount < 0 || brokenCount > MaxSnapshotIndices
+                    || !reader.TryBeginRead(brokenCount * sizeof(int)))
+                {
+                    return;
+                }
+
+                var broken = new List<int>(brokenCount);
+                for (int i = 0; i < brokenCount; i++)
+                {
+                    reader.ReadValueSafe(out int index);
+                    broken.Add(index);
+                }
+
+                DisabledIndices.Clear();
+                for (int i = 0; i < disabled.Count; i++)
+                    DisabledIndices.Add(disabled[i]);
+
+                BrokenIndices.Clear();
+                for (int i = 0; i < broken.Count; i++)
+                    BrokenIndices.Add(broken[i]);
+
+                ApplyShutdownStates();
+            }
+            catch (Exception ex)
             {
-                reader.ReadValueSafe(out int index);
-                BrokenIndices.Add(index);
+                SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV] Dropped malformed camera shutdown snapshot from host: {ex.Message}");
             }
-
-            ApplyShutdownStates();
         }
     }
 }

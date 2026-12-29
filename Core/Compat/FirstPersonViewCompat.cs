@@ -94,7 +94,7 @@ namespace Y4NGZCompany.Core.Compat
 
             try
             {
-                Assembly assembly = info.Instance != null ? info.Instance.GetType().Assembly : null;
+                Assembly assembly = !(info.Instance is null) ? info.Instance.GetType().Assembly : null;
                 if (assembly == null)
                 {
                     LogUnavailable("the plugin instance is not loaded yet");

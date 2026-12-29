@@ -94,6 +94,9 @@ namespace Y4NGZCompany.Core.Compat
         private static float _lastAppliedBodycamRenderHz = -1f;
         private static float _lastScreenMaterialSuppressLogAt;
         private static int _lastTickFrame = -1;
+        private const float QuietTickIntervalSeconds = 0.25f;
+        private static float _nextQuietTickAt;
+        private static bool _wasShowingBodycam;
         private static float _nextPlayerFeedRefreshAt;
         private static int _playerFeedRosterRevision;
         private static bool _playerFeedFactoryUnavailableLogged;
@@ -250,6 +253,11 @@ namespace Y4NGZCompany.Core.Compat
             int frame = Time.frameCount;
             if (_lastTickFrame == frame) return;
             _lastTickFrame = frame;
+            // With no body camera on show everything below only repeats "off".
+            bool showing = MonitorFocus.IsBodycamFeedActive;
+            if (!showing && !_wasShowingBodycam && Time.unscaledTime < _nextQuietTickAt) return;
+            _wasShowingBodycam = showing;
+            _nextQuietTickAt = Time.unscaledTime + QuietTickIntervalSeconds;
 
             Resolve();
             EnsureHarmonyPatch();
@@ -708,6 +716,7 @@ namespace Y4NGZCompany.Core.Compat
             _framerateUnavailableLogged = false;
             _lastAppliedBodycamRenderHz = -1f;
             _lastTickFrame = -1;
+            _nextQuietTickAt = 0f;
             _monitorWallTransform = null;
             _cachedTerminal = null;
             _storeEntriesClean = false;

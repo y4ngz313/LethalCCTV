@@ -53,88 +53,71 @@ namespace Y4NGZCompany.Facility.Cameras
                 return orderedPicks;
             }
 
-            // Protect an entrance already selected by the capper from later evictions.
+            return PromoteTile(orderedPicks, entranceResult.Tile, entranceResult.SrcIndex,
+                CameraPickReason.EntrancePromotion,
+                $"ENTRANCE_PROMOTION picked_by={entranceResult.PickedBy} token={entranceResult.MatchedToken} entranceDoor={entranceResult.EntranceDoorIdx}");
+        }
+
+        // Gives one room a camera slot that no later pass can take: an already picked room is
+        // marked in place, a new one uses a free slot and evicts the lowest-priority
+        // unpromoted pick only at the cap. Total-ordered, so every peer swaps the same room.
+        private List<CameraPick> PromoteTile(
+            List<CameraPick> orderedPicks, Tile tile, int srcIndex, CameraPickReason reason, string label)
+        {
+            bool debug = _config.PlacementDebugLoggingEnabled.Value;
             for (int i = 0; i < orderedPicks.Count; i++)
             {
-                if (ReferenceEquals(orderedPicks[i].Tile, entranceResult.Tile))
+                CameraPick pick = orderedPicks[i];
+                if (!ReferenceEquals(pick.Tile, tile)) continue;
+                // Objective markers may reach a client later than the host, so an objective room that is
+                // already picked keeps the ordinary rules on every peer.
+                if (!IsPromotedPick(pick.Reason) && reason != CameraPickReason.ObjectivePromotion)
                 {
-                    CameraPick pick = orderedPicks[i];
-                    orderedPicks[i] = new CameraPick(pick.Tile, pick.Component, CameraPickReason.EntrancePromotion,
+                    orderedPicks[i] = new CameraPick(pick.Tile, pick.Component, reason,
                         pick.Degree, pick.FootprintM2, pick.IsOnMainPath, pick.SrcIndex);
-                    if (_config.PlacementDebugLoggingEnabled.Value)
-                    {
-                        SurveillanceBootstrap.Log.LogInfo(
-                            $"[LethalCCTV] ENTRANCE_PROMOTION none (already-picked) entrance=idx{entranceResult.SrcIndex} name={entranceResult.Tile.name} picked_by={entranceResult.PickedBy} token={entranceResult.MatchedToken}");
-                    }
+                }
+                if (debug)
+                    SurveillanceBootstrap.Log.LogInfo($"[LethalCCTV] {label} already-picked tile=idx{srcIndex} name={tile.name}");
+                return orderedPicks;
+            }
+
+            int cap = _config.NormalizedMaximumCameraCount;
+            if (cap <= 0) return orderedPicks;
+            string evictedText = "none";
+            var result = new List<CameraPick>(orderedPicks);
+            // An objective room always swaps: a client that learns the marker later than the host must
+            // still end with the same number of cameras, or it rejects the host's support cameras.
+            if (result.Count >= cap || reason == CameraPickReason.ObjectivePromotion)
+            {
+                if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
+                {
+                    SurveillanceBootstrap.Log.LogInfo(
+                        $"[LethalCCTV] {label} skipped (every slot is promoted) tile=idx{srcIndex} name={tile.name}");
                     return orderedPicks;
                 }
+                result.RemoveAll(p => ReferenceEquals(p.Tile, evicted.Tile));
+                evictedText = $"idx{evicted.SrcIndex} name={evicted.Tile?.name}";
             }
 
-            // Empty pick set — no slot to evict. Edge case; do not grow.
-            // The entrance cannot be promoted without breaking the cap
-            // budget, so log and return unchanged.
-            if (orderedPicks.Count == 0)
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] ENTRANCE_PROMOTION skipped (empty pick set) entrance=idx{entranceResult.SrcIndex} name={entranceResult.Tile.name}");
-                }
-                return orderedPicks;
-            }
-
-            // Sort a clone by the active capper-priority comparator.
-            // Lowest-priority NON-promoted pick = the eviction target
-            // (the capper would have dropped it first at a tighter cap).
-            // Earlier-promoted picks are exempt so promotions can never
-            // evict each other's guarantees.
-            if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] ENTRANCE_PROMOTION skipped (no evictable pick — all picks promoted) entrance=idx{entranceResult.SrcIndex} name={entranceResult.Tile.name}");
-                }
-                return orderedPicks;
-            }
-
-            // Construct a CameraPick for the entrance tile. Component is
-            // null because the entrance was identified outside the
-            // selector's component pipeline; downstream code consults
-            // Component only on the placement diagnostic verbose path
-            // (which guards against null already — see EmitPlacementDiagnosticReport).
-            Tile et = entranceResult.Tile;
-            Bounds eaabb = ComputeWorldAabbLocal(et);
-            float eFootprint = eaabb.size.x * eaabb.size.z;
-            int eDegree = et.UsedDoorways != null ? et.UsedDoorways.Count : 0;
-            bool eMain = et.Placement != null && et.Placement.IsOnMainPath;
-            CameraPick promoted = new CameraPick(
-                et, component: null,
-                reason: CameraPickReason.EntrancePromotion,
-                degree: eDegree, footprintM2: eFootprint,
-                isOnMainPath: eMain, srcIndex: entranceResult.SrcIndex);
-
-            // Rebuild the list with the eviction excluded and the
-            // promotion inserted, then re-sort for instantiation order
-            // (so the new tile lands in a stable slot, not at the end).
-            List<CameraPick> result = new List<CameraPick>(orderedPicks.Count);
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (ReferenceEquals(orderedPicks[i].Tile, evicted.Tile)) continue;
-                result.Add(orderedPicks[i]);
-            }
-            result.Add(promoted);
+            result.Add(MakeTilePick(tile, srcIndex, reason));
             result.Sort(ComparePicksForInstantiation);
-
-            if (_config.PlacementDebugLoggingEnabled.Value)
-            {
-                SurveillanceBootstrap.Log.LogInfo(
-                    $"[LethalCCTV] ENTRANCE_PROMOTION evicted=idx{evicted.SrcIndex} name={evicted.Tile?.name} " +
-                    $"inserted=idx{entranceResult.SrcIndex} name={et.name} " +
-                    $"picked_by={entranceResult.PickedBy} token={entranceResult.MatchedToken} entranceDoor={entranceResult.EntranceDoorIdx}");
-            }
-
+            SurveillanceBootstrap.Log.LogInfo(
+                $"[LethalCCTV] {label} evicted={evictedText} inserted=idx{srcIndex} name={tile.name}");
             return result;
+        }
+
+        private static CameraPick MakeTilePick(Tile tile, int srcIndex, CameraPickReason reason)
+        {
+            Bounds box = ComputeWorldAabbLocal(tile);
+            if (box.size.sqrMagnitude < 1e-6f) box = FallbackBox(tile);
+            return new CameraPick(
+                tile,
+                component: null,
+                reason: reason,
+                degree: tile.UsedDoorways != null ? tile.UsedDoorways.Count : 0,
+                footprintM2: box.size.x * box.size.z,
+                isOnMainPath: tile.Placement != null && tile.Placement.IsOnMainPath,
+                srcIndex: srcIndex);
         }
 
         private List<CameraPick> ApplyApparatusPromotion(
@@ -164,63 +147,8 @@ namespace Y4NGZCompany.Facility.Cameras
             _apparatusWorldPosition = apparatusPosition;
             _hasApparatusTarget = true;
 
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (!ReferenceEquals(orderedPicks[i].Tile, apparatusTile))
-                    continue;
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] APPARATUS_PROMOTION none (already-picked) tile=idx{apparatusSrcIndex} name={apparatusTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            if (orderedPicks.Count == 0)
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                    SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] APPARATUS_PROMOTION skipped (empty pick set)");
-                return orderedPicks;
-            }
-
-            if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] APPARATUS_PROMOTION skipped (no evictable pick - all picks promoted) tile=idx{apparatusSrcIndex} name={apparatusTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            Bounds apparatusAabb = ComputeWorldAabbLocal(apparatusTile);
-            float footprint = apparatusAabb.size.sqrMagnitude >= 1e-6f
-                ? apparatusAabb.size.x * apparatusAabb.size.z
-                : FallbackBox(apparatusTile).size.x * FallbackBox(apparatusTile).size.z;
-            int degree = apparatusTile.UsedDoorways != null ? apparatusTile.UsedDoorways.Count : 0;
-            bool isOnMainPath = apparatusTile.Placement != null && apparatusTile.Placement.IsOnMainPath;
-            CameraPick promoted = new CameraPick(
-                apparatusTile,
-                component: null,
-                reason: CameraPickReason.ApparatusPromotion,
-                degree: degree,
-                footprintM2: footprint,
-                isOnMainPath: isOnMainPath,
-                srcIndex: apparatusSrcIndex);
-
-            List<CameraPick> result = new List<CameraPick>(orderedPicks.Count);
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (!ReferenceEquals(orderedPicks[i].Tile, evicted.Tile))
-                    result.Add(orderedPicks[i]);
-            }
-            result.Add(promoted);
-            result.Sort(ComparePicksForInstantiation);
-
-            SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] APPARATUS_PROMOTION pos=({apparatusPosition.x:F2},{apparatusPosition.y:F2},{apparatusPosition.z:F2}) "
-                + $"evicted=idx{evicted.SrcIndex} name={evicted.Tile?.name} inserted=idx{apparatusSrcIndex} name={apparatusTile.name}");
-            return result;
+            return PromoteTile(orderedPicks, apparatusTile, apparatusSrcIndex, CameraPickReason.ApparatusPromotion,
+                $"APPARATUS_PROMOTION pos=({apparatusPosition.x:F2},{apparatusPosition.y:F2},{apparatusPosition.z:F2})");
         }
 
         // Mainframe-room coverage guarantee, mirroring ApplyFireExitPromotion.
@@ -255,64 +183,8 @@ namespace Y4NGZCompany.Facility.Cameras
                 return orderedPicks;
             }
 
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (!ReferenceEquals(orderedPicks[i].Tile, mainframeTile))
-                    continue;
-
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] MAINFRAME_PROMOTION none (already-picked) tile=idx{mainframeSrcIndex} name={mainframeTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            if (orderedPicks.Count == 0)
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                    SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] MAINFRAME_PROMOTION skipped (empty pick set)");
-                return orderedPicks;
-            }
-
-            if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] MAINFRAME_PROMOTION skipped (no evictable pick — all picks promoted) tile=idx{mainframeSrcIndex} name={mainframeTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            Bounds mainframeAabb = ComputeWorldAabbLocal(mainframeTile);
-            float footprint = mainframeAabb.size.sqrMagnitude >= 1e-6f
-                ? mainframeAabb.size.x * mainframeAabb.size.z
-                : FallbackBox(mainframeTile).size.x * FallbackBox(mainframeTile).size.z;
-            int degree = mainframeTile.UsedDoorways != null ? mainframeTile.UsedDoorways.Count : 0;
-            bool isOnMainPath = mainframeTile.Placement != null && mainframeTile.Placement.IsOnMainPath;
-            CameraPick promoted = new CameraPick(
-                mainframeTile,
-                component: null,
-                reason: CameraPickReason.MainframePromotion,
-                degree: degree,
-                footprintM2: footprint,
-                isOnMainPath: isOnMainPath,
-                srcIndex: mainframeSrcIndex);
-
-            List<CameraPick> result = new List<CameraPick>(orderedPicks.Count);
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (ReferenceEquals(orderedPicks[i].Tile, evicted.Tile))
-                    continue;
-                result.Add(orderedPicks[i]);
-            }
-            result.Add(promoted);
-            result.Sort(ComparePicksForInstantiation);
-
-            SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] MAINFRAME_PROMOTION evicted=idx{evicted.SrcIndex} name={evicted.Tile?.name} inserted=idx{mainframeSrcIndex} name={mainframeTile.name}");
-            return result;
+            return PromoteTile(orderedPicks, mainframeTile, mainframeSrcIndex,
+                CameraPickReason.MainframePromotion, "MAINFRAME_PROMOTION");
         }
 
         private static bool IsMainframeTile(Tile tile)
@@ -342,75 +214,13 @@ namespace Y4NGZCompany.Facility.Cameras
             if (!TryResolveObjectivePromotionTarget(allTiles, out Tile objectiveTile, out int objectiveSrcIndex, out ContractObjectiveProvider.MarkerSnapshot marker))
                 return orderedPicks;
 
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (!ReferenceEquals(orderedPicks[i].Tile, objectiveTile))
-                    continue;
-
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] OBJECTIVE_PROMOTION none (already-picked) marker='{marker.Label}' tile=idx{objectiveSrcIndex} name={objectiveTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            if (orderedPicks.Count == 0)
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] OBJECTIVE_PROMOTION skipped (empty pick set) marker='{marker.Label}' tile=idx{objectiveSrcIndex} name={objectiveTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] OBJECTIVE_PROMOTION skipped (no evictable pick — all picks promoted) marker='{marker.Label}' tile=idx{objectiveSrcIndex} name={objectiveTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            Bounds objectiveAabb = ComputeWorldAabbLocal(objectiveTile);
-            float footprint = objectiveAabb.size.sqrMagnitude >= 1e-6f
-                ? objectiveAabb.size.x * objectiveAabb.size.z
-                : FallbackBox(objectiveTile).size.x * FallbackBox(objectiveTile).size.z;
-            int degree = objectiveTile.UsedDoorways != null ? objectiveTile.UsedDoorways.Count : 0;
-            bool isOnMainPath = objectiveTile.Placement != null && objectiveTile.Placement.IsOnMainPath;
-            CameraPick promoted = new CameraPick(
-                objectiveTile,
-                component: null,
-                reason: CameraPickReason.ObjectivePromotion,
-                degree: degree,
-                footprintM2: footprint,
-                isOnMainPath: isOnMainPath,
-                srcIndex: objectiveSrcIndex);
-
-            List<CameraPick> result = new List<CameraPick>(orderedPicks.Count);
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (ReferenceEquals(orderedPicks[i].Tile, evicted.Tile))
-                    continue;
-                result.Add(orderedPicks[i]);
-            }
-            result.Add(promoted);
-            result.Sort(ComparePicksForInstantiation);
-
-            SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] OBJECTIVE_PROMOTION marker='{marker.Label}' pos=({marker.Position.x:F2},{marker.Position.y:F2},{marker.Position.z:F2}) evicted=idx{evicted.SrcIndex} name={evicted.Tile?.name} inserted=idx{objectiveSrcIndex} name={objectiveTile.name}");
-            return result;
+            return PromoteTile(orderedPicks, objectiveTile, objectiveSrcIndex, CameraPickReason.ObjectivePromotion,
+                $"OBJECTIVE_PROMOTION marker='{marker.Label}' pos=({marker.Position.x:F2},{marker.Position.y:F2},{marker.Position.z:F2})");
         }
 
-        // Fire-exit coverage guarantee, mirroring ApplyEntrancePromotion.
-        // Fire-exit tiles are excluded by TileExclusionFilter, so absent
-        // this pass the selector can never place a camera on one. Same
-        // one-for-one post-cap swap contract as the other promotions:
-        // never grows past the cap, deterministic on srcIndex, no-op when
-        // a fire-exit tile is already picked.
+        // Fire-exit coverage guarantee. Fire-exit tiles are excluded by TileExclusionFilter,
+        // so without this pass the selector can never place a camera on one. Every exit room
+        // is promoted, in allTiles order (identical on host and clients).
         private List<CameraPick> ApplyFireExitPromotion(
             IReadOnlyList<Tile> allTiles,
             List<CameraPick> orderedPicks,
@@ -426,81 +236,13 @@ namespace Y4NGZCompany.Facility.Cameras
                 return orderedPicks;
             }
 
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (orderedPicks[i].Tile == null || !fireExitTiles.Contains(orderedPicks[i].Tile))
-                    continue;
-
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] FIREEXIT_PROMOTION none (already-picked) tile=idx{orderedPicks[i].SrcIndex} name={orderedPicks[i].Tile.name}");
-                }
-                return orderedPicks;
-            }
-
-            if (orderedPicks.Count == 0)
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                    SurveillanceBootstrap.Log.LogInfo("[LethalCCTV] FIREEXIT_PROMOTION skipped (empty pick set)");
-                return orderedPicks;
-            }
-
-            // Deterministic target: the lowest-srcIndex fire-exit tile.
-            // allTiles order is the dungeon's canonical AllTiles order,
-            // identical on host and clients.
-            Tile fireExitTile = null;
-            int fireExitSrcIndex = -1;
             for (int i = 0; i < allTiles.Count; i++)
             {
                 Tile candidate = allTiles[i];
-                if (candidate == null || !fireExitTiles.Contains(candidate))
-                    continue;
-                fireExitTile = candidate;
-                fireExitSrcIndex = i;
-                break;
+                if (candidate != null && fireExitTiles.Contains(candidate))
+                    orderedPicks = PromoteTile(orderedPicks, candidate, i, CameraPickReason.FireExitPromotion, "FIREEXIT_PROMOTION");
             }
-            if (fireExitTile == null)
-                return orderedPicks;
-
-            if (!TryPickEvictionTarget(orderedPicks, out CameraPick evicted))
-            {
-                if (_config.PlacementDebugLoggingEnabled.Value)
-                {
-                    SurveillanceBootstrap.Log.LogInfo(
-                        $"[LethalCCTV] FIREEXIT_PROMOTION skipped (no evictable pick — all picks promoted) tile=idx{fireExitSrcIndex} name={fireExitTile.name}");
-                }
-                return orderedPicks;
-            }
-
-            Bounds fireExitAabb = ComputeWorldAabbLocal(fireExitTile);
-            float footprint = fireExitAabb.size.sqrMagnitude >= 1e-6f
-                ? fireExitAabb.size.x * fireExitAabb.size.z
-                : FallbackBox(fireExitTile).size.x * FallbackBox(fireExitTile).size.z;
-            int degree = fireExitTile.UsedDoorways != null ? fireExitTile.UsedDoorways.Count : 0;
-            bool isOnMainPath = fireExitTile.Placement != null && fireExitTile.Placement.IsOnMainPath;
-            CameraPick promoted = new CameraPick(
-                fireExitTile,
-                component: null,
-                reason: CameraPickReason.FireExitPromotion,
-                degree: degree,
-                footprintM2: footprint,
-                isOnMainPath: isOnMainPath,
-                srcIndex: fireExitSrcIndex);
-
-            List<CameraPick> result = new List<CameraPick>(orderedPicks.Count);
-            for (int i = 0; i < orderedPicks.Count; i++)
-            {
-                if (ReferenceEquals(orderedPicks[i].Tile, evicted.Tile))
-                    continue;
-                result.Add(orderedPicks[i]);
-            }
-            result.Add(promoted);
-            result.Sort(ComparePicksForInstantiation);
-
-            SurveillanceBootstrap.Log.LogInfo(
-                $"[LethalCCTV] FIREEXIT_PROMOTION evicted=idx{evicted.SrcIndex} name={evicted.Tile?.name} inserted=idx{fireExitSrcIndex} name={fireExitTile.name}");
-            return result;
+            return orderedPicks;
         }
 
         // Shared eviction-target selection for the promotion passes. Sorts

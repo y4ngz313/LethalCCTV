@@ -76,6 +76,8 @@ namespace Y4NGZCompany.Facility.Cameras
         private Tile _mainEntranceTile;
         private Vector3 _mainEntrancePadWorld;
         private bool _hasMainEntrancePad;
+        // Fire-exit room to the position of its door.
+        private readonly Dictionary<Tile, Vector3> _fireExitPads = new Dictionary<Tile, Vector3>();
 
         // Vanilla apparatus resolved after DunGen finishes. Its room receives a
         // post-cap promotion and its camera aims at the apparatus instead of a generic

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using GameNetcodeStuff;
 using HarmonyLib;
@@ -13,7 +14,8 @@ namespace Y4NGZCompany.Facility.Cameras
     /// Optional BetterArmory compatibility. Native Y4NGZ firearms trace solid world with
     /// QueryTriggerInteraction.Ignore, which is correct for impacts but necessarily skips the
     /// trigger-only CCTV hitbox. This postfix reconstructs the exact deterministic pellet rays
-    /// and applies the weapon's enemy-force falloff on the server only.
+    /// and applies the weapon's enemy-force falloff on the server only. Better Armory resolves a
+    /// shot once on every machine, so the others trace the same rays and only show the hit.
     /// </summary>
     [HarmonyPatch]
     internal static class BetterArmoryCameraDamagePatch
@@ -28,11 +30,12 @@ namespace Y4NGZCompany.Facility.Cameras
         private static FieldInfo _enemyDamageFar;
         private static bool _configShapeWarningLogged;
         private static bool _shotWarningLogged;
+        private static readonly HashSet<CctvBreakableCamera> ShownThisShot = new HashSet<CctvBreakableCamera>();
 
         [HarmonyTargetMethod]
         private static MethodBase TargetMethod()
         {
-            Type ballistics = AccessTools.TypeByName(BallisticsTypeName);
+            Type ballistics = Y4NGZCore.Interop.TypeLookup.Find(BallisticsTypeName);
             return ballistics != null ? AccessTools.Method(ballistics, "ResolveShot") : null;
         }
 
@@ -52,8 +55,8 @@ namespace Y4NGZCompany.Facility.Cameras
                 // NetworkManager fell through as if this client were the server and applied
                 // camera damage it had no authority for. CctvNetworkRole answers false when it
                 // cannot show otherwise.
-                if (!CctvNetworkRole.IsServer())
-                    return;
+                bool countsDamage = CctvNetworkRole.IsServer();
+                ShownThisShot.Clear();
                 if (!(SurveillanceBootstrap.Config?.BreakableCameras?.Value ?? true))
                     return;
                 if (config == null || shotForward.sqrMagnitude < 1e-6f)
@@ -96,8 +99,12 @@ namespace Y4NGZCompany.Facility.Cameras
 
                     float t = Mathf.Clamp01(distance / range);
                     int force = Mathf.Max(0, Mathf.RoundToInt(Mathf.Lerp(closeForce, farForce, t)));
-                    if (force > 0)
+                    if (force <= 0)
+                        continue;
+                    if (countsDamage)
                         camera.Hit(force, direction, firedBy, playHitSFX: true);
+                    else if (ShownThisShot.Add(camera))
+                        camera.ShowHit(direction);
                 }
             }
             catch (Exception exception)

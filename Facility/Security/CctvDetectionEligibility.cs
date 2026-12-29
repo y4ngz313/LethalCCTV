@@ -1,3 +1,4 @@
+using System;
 using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.Facility.Security
@@ -29,6 +30,19 @@ namespace Y4NGZCompany.Facility.Security
                    !isInElevator &&
                    !isInHangarShipRoom &&
                    !MobIgnoreBridge.IsIgnoredPlayer(player, actualClientId);
+        }
+
+        /// <summary>
+        /// Whether a camera sees a player it has in its cone with a clear line
+        /// (<paramref name="inView"/>): not when their worn gear hides them from machines. The gear
+        /// is asked only about a player in view, because every ask drains its battery, and not
+        /// about a sighting the camera has already counted (<paramref name="counted"/>): that one
+        /// lasts until its player leaves the view, so gear switched on afterwards cannot end it
+        /// and earn a second count when its battery runs out.
+        /// </summary>
+        internal static bool Sees<TPlayer>(bool inView, bool counted, TPlayer player, Func<TPlayer, bool> gearHides)
+        {
+            return inView && (counted || !gearHides(player));
         }
     }
 }

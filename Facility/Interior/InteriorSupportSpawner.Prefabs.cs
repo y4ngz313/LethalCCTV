@@ -6,6 +6,7 @@ using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Facility.Mainframe;
 using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Facility.Security.Drone;
+using Y4NGZCompany.ShipSystems.Surveillance;
 namespace Y4NGZCompany.Facility.Interior
 {
     internal static partial class InteriorSupportSpawner
@@ -39,6 +40,7 @@ namespace Y4NGZCompany.Facility.Interior
                     prefab.AddComponent<MainframeLightFlicker>();
                 TryAddOptionalMainframeScreenController(prefab);
                 TryAddOptionalMainframeInteractionController(prefab);
+                MainframeInteractionController.EnsureInteractTriggerChild(prefab);
             }
             // The bay bundle prefab already carries its UCX_Bay collider; a padded root box would
             // make the wall plate collide wider than it looks.

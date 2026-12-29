@@ -12,10 +12,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
     /// <see cref="UnfocusedFloorEligibleFraction"/> of the unfocused floor. Eligible requests
     /// are served oldest-eligible first, ties by client index.
     ///
-    /// With nobody at the station the floor applies to each client on its own: one client's
-    /// render never holds another back, so the wall can follow every idle camera frame. With
-    /// another player seated (<c>sharedFloor</c>) no client is served until the floor has passed
-    /// since the last render of any client, so all clients together stay within its rate. A
+    /// The floor applies to each client on its own: one client's render never holds another
+    /// back, so a watched wall can follow every frame of its camera. A
     /// floor of zero (the station is in focus) leaves only the cadences. At most one render is
     /// served per frame, whatever the floor.
     /// </summary>
@@ -45,7 +43,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private readonly ClientState[] _clients;
         private int _markedFrame = int.MinValue;
         private int _renderedFrame = int.MinValue;
-        private float _lastAnyRenderAt = float.NegativeInfinity;
 
         internal CctvRenderQueue(int clientCount)
         {
@@ -110,7 +107,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         /// only, so calling again after a callback that rendered nothing picks the
         /// next-oldest request already eligible this frame.
         /// </summary>
-        internal int SelectForFrame(float now, int frame, float unfocusedFloorSeconds, bool sharedFloor)
+        internal int SelectForFrame(float now, int frame, float unfocusedFloorSeconds)
         {
             if (frame != _markedFrame)
             {
@@ -120,8 +117,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             }
 
             if (_renderedFrame == frame)
-                return -1;
-            if (sharedFloor && unfocusedFloorSeconds > 0f && now - _lastAnyRenderAt < unfocusedFloorSeconds)
                 return -1;
 
             int chosen = SelectOldestEligible();
@@ -147,7 +142,6 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             state.LastRenderAt = now;
             state.Renders++;
             _renderedFrame = _markedFrame;
-            _lastAnyRenderAt = now;
         }
 
         private static void MarkEligible(ref ClientState state, float now, int frame, float floorSeconds)

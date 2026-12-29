@@ -3,7 +3,8 @@ using Y4NGZCompany.Bootstrap;
 
 namespace Y4NGZCompany.Facility.Security
 {
-    /// <summary>One local wall siren. All bars share its pulse clock even outside audible range.</summary>
+    /// <summary>One local siren, at the nearest light bar or camera voice (<see cref="CameraSirenVoice"/>). All bars
+    /// share its pulse clock even outside audible range.</summary>
     internal static class InteriorAlarmAudio
     {
         // The wall mix at -6 dB. The listener's slider remains independent.
@@ -92,21 +93,24 @@ namespace Y4NGZCompany.Facility.Security
         private static AudioSource Nearest(Vector3 position)
         {
             var fixtures = InteriorAlarmFixture.RegisteredFixtures;
+            var voices = CameraSirenVoice.Registered;
             AudioSource nearest = null;
             float best = float.PositiveInfinity;
             for (int i = 0; i < fixtures.Count; i++)
-            {
-                var fixture = fixtures[i];
-                if (fixture == null) continue;
-                AudioSource source = fixture.Siren;
-                if (source == null || !source.isActiveAndEnabled || source.mute) continue;
-                float distance = (source.transform.position - position).sqrMagnitude;
-                float range = source.maxDistance;
-                if (distance >= best || distance >= range * range) continue;
-                best = distance;
-                nearest = source;
-            }
+                if (fixtures[i] != null) Consider(fixtures[i].Siren, position, ref nearest, ref best);
+            for (int i = 0; i < voices.Count; i++)
+                if (voices[i] != null) Consider(voices[i].Siren, position, ref nearest, ref best);
             return nearest;
+        }
+
+        private static void Consider(AudioSource source, Vector3 position, ref AudioSource nearest, ref float best)
+        {
+            if (source == null || !source.isActiveAndEnabled || source.mute) return;
+            float distance = (source.transform.position - position).sqrMagnitude;
+            float range = source.maxDistance;
+            if (distance >= best || distance >= range * range) return;
+            best = distance;
+            nearest = source;
         }
 
         private static void LogChange(float now)
@@ -120,6 +124,9 @@ namespace Y4NGZCompany.Facility.Security
                 var fixture = fixtures[i];
                 if (fixture != null && fixture.Siren != null && fixture.Siren.isPlaying) playing++;
             }
+            var voices = CameraSirenVoice.Registered;
+            for (int i = 0; i < voices.Count; i++)
+                if (voices[i] != null && voices[i].Siren != null && voices[i].Siren.isPlaying) playing++;
             int id = _owner != null ? _owner.GetInstanceID() : 0;
             float gain = _owner != null ? _owner.volume : 0f;
             CctvModuleConfig.Log.LogInfo($"[MoonContracts.CctvSecurity] WALL_SIREN voices={playing} source={id} volume={gain:0.0000}");

@@ -16,6 +16,7 @@ using UnityEngine.Networking;
 using UnityEngine.Rendering;
 using UnityEngine.UI;
 using Y4NGZCompany.Bootstrap;
+using EnemyDisplayNames = Y4NGZCompany.Contracts._Shared.EnemyDisplayNames;
 
 namespace Y4NGZCompany.ShipSystems.Surveillance
 {
@@ -159,9 +160,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static ContextTarget CreateEnemyTarget(EnemyAI enemy)
         {
-            string name = enemy != null && enemy.enemyType != null && !string.IsNullOrEmpty(enemy.enemyType.enemyName)
-                ? enemy.enemyType.enemyName.ToUpperInvariant()
-                : CleanTargetName(enemy != null ? enemy.name : "HOSTILE");
+            string name = EnemyDisplayNames.Resolve(enemy != null && enemy.enemyType != null ? enemy.enemyType.enemyName : null);
+            name = name.Length > 0 ? name.ToUpperInvariant() : CleanTargetName(enemy != null ? enemy.name : "HOSTILE");
             return new ContextTarget
             {
                 Component = enemy,

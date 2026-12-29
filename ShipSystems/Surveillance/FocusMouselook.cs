@@ -65,6 +65,36 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 MonitorFocus.ForceExit("player-death");
                 return;
             }
+            if (!lp.isPlayerControlled)
+            {
+                MonitorFocus.ForceExit("player-not-controlled");
+                return;
+            }
+            if (lp.inAnimationWithEnemy != null)
+            {
+                MonitorFocus.ForceExit("enemy-grab");
+                return;
+            }
+            if (lp.teleportedLastFrame)
+            {
+                MonitorFocus.ForceExit("player-teleported");
+                return;
+            }
+            if (lp.isInsideFactory)
+            {
+                MonitorFocus.ForceExit("entered-factory");
+                return;
+            }
+            if (!lp.isInHangarShipRoom)
+            {
+                MonitorFocus.ForceExit("left-ship-room");
+                return;
+            }
+            if (MonitorFocus.HasUnexpectedPlayerDisplacement(lp))
+            {
+                MonitorFocus.ForceExit("player-displaced");
+                return;
+            }
             if (CctvDeviceCommandLine.ConsumesInput) return;
 
             if (!MonitorFocus.IsStationCameraControlActive) return;

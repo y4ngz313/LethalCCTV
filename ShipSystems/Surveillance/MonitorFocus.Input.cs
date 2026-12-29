@@ -66,6 +66,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return false;
         }
 
+        // Every seat key asks this first: letters typed in the chat or in the device command line are not commands.
+        private static bool TypingHoldsKeys => CctvDeviceCommandLine.ConsumesInput || ChatHoldsKeys;
+
+        private static bool ChatHoldsKeys =>
+            CctvSeatKeyPolicy.ChatHoldsKeys(IsOperatorTyping, Time.frameCount, _chatTypedFrame);
+
+        private static bool IsOperatorTyping => _focusedPlayer != null && _focusedPlayer.isTypingChat;
+
         private static void OnCycleActivePrevPerformed(InputAction.CallbackContext _)
         {
             HandleNavigationKey(OperatorNavKey.Left);
@@ -110,14 +118,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnRadarZoomPresetPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput || !IsStationCameraControlActive) return;
+            if (!IsFocused || TypingHoldsKeys || !IsStationCameraControlActive) return;
             VanillaRadarFeed.CycleZoomPreset();
             PlayInteractSfx();
         }
 
         private static void OnPingMarkerPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
+            if (!IsFocused || TypingHoldsKeys) return;
             if (IsLocalRadarOperator && IsStationRadarLookHeld())
             {
                 AcceptRadarCamera();
@@ -132,7 +140,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void OnWalkiePushToTalkPerformed(InputAction.CallbackContext _)
         {
-            if (!IsFocused || CctvDeviceCommandLine.ConsumesInput) return;
+            if (!IsFocused || TypingHoldsKeys) return;
             if (SurveillanceBootstrap.Config != null && !SurveillanceBootstrap.Config.AllowWalkieTalkie.Value)
             {
                 return;
@@ -150,7 +158,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void HandleNavigationKey(OperatorNavKey key)
         {
-            if (!IsFocused || IsFocusExitInProgress || CctvDeviceCommandLine.ConsumesInput) return;
+            if (!IsFocused || IsFocusExitInProgress || TypingHoldsKeys) return;
             bool radar = IsLocalRadarOperator && IsStationRadarLookHeld();
             int step = OperatorRadarNavigation.Step(key, radar);
             if (step == 0) return;
@@ -398,7 +406,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void TickStationRadarZoomInput()
         {
-            if (CctvDeviceCommandLine.ConsumesInput) return;
+            if (TypingHoldsKeys) return;
             if (!IsStationCameraControlActive)
                 return;
 

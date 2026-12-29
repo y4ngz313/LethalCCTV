@@ -46,6 +46,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
         private static void TickFrameCore()
         {
+            if (IsOperatorTyping)
+                _chatTypedFrame = Time.frameCount;
             long childStartedAt = CctvChildTiming.Start();
             CctvDeviceCommandLine.Tick();
             childStartedAt = CctvChildTiming.Record("MonitorFocus.TickFrame.DeviceCommandLine", childStartedAt);
@@ -105,6 +107,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     EntryPerfMark("exit-pending-render");
                     return;
                 }
+                TryLeaveFocus(CctvPadExit.MenuPressed, CctvPadExit.InteractPressed);
+                if (!IsFocused || _focusViewExitPending)
+                    return;
                 TickStationRadarZoomInput();
                 EntryPerfMark("TickStationRadarZoomInput");
                 TickStationFocusMaintenance();
@@ -319,7 +324,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 : 0f;
         }
 
-        private static float GetSignedCameraPitchDegrees(Quaternion rotation)
+        internal static float GetSignedCameraPitchDegrees(Quaternion rotation)
         {
             Vector3 forward = rotation * Vector3.forward;
             float planarMagnitude = new Vector2(forward.x, forward.z).magnitude;

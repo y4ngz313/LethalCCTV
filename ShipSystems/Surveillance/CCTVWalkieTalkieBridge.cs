@@ -57,7 +57,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         // Ids already applied here, for one NGO session only (see EnsureClientSession).
         private static readonly HashSet<int> _seenIds = new HashSet<int>();
         private static readonly HashSet<int> _activeVirtualSpeakers = new HashSet<int>();
-        private static readonly Dictionary<WalkieTalkie, bool> _priorSpeakerStates = new Dictionary<WalkieTalkie, bool>();
+        // The walkies an operator's voice was put on, until the last operator stops.
+        private static readonly HashSet<WalkieTalkie> _operatorWalkies = new HashSet<WalkieTalkie>();
         // Per process and never reset, so this process's ids never repeat (see NextId).
         private static int _nextId;
         private static CustomMessagingManager _clientSession;
@@ -103,7 +104,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _seenIds.Clear();
             _clientSession = null;
             _activeVirtualSpeakers.Clear();
-            _priorSpeakerStates.Clear();
+            _operatorWalkies.Clear();
             // The cached arrays belong to a walkie prefab from the session being torn down.
             _startTransmissionClips = null;
             _stopTransmissionClips = null;
@@ -481,6 +482,9 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             CustomMessagingManager session = network != null ? network.CustomMessagingManager : null;
             if (ReferenceEquals(session, _clientSession)) return;
             _seenIds.Clear();
+            // Whoever was talking in the session this player left never stops for them.
+            _activeVirtualSpeakers.Clear();
+            _operatorWalkies.Clear();
             _clientSession = session;
         }
 
@@ -489,14 +493,16 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (WalkieTalkie.allWalkieTalkies == null) return;
             if (!speaking)
             {
-                foreach (KeyValuePair<WalkieTalkie, bool> pair in _priorSpeakerStates)
+                // What each holder does now, not what he did when the operator began: he may have let go of the
+                // button, dropped the walkie or died since, and no later message would correct the flag.
+                foreach (WalkieTalkie walkie in _operatorWalkies)
                 {
-                    if (pair.Key != null)
+                    if (walkie != null)
                     {
-                        pair.Key.clientIsHoldingAndSpeakingIntoThis = pair.Value;
+                        walkie.clientIsHoldingAndSpeakingIntoThis = IsHolderTalkingInto(walkie);
                     }
                 }
-                _priorSpeakerStates.Clear();
+                _operatorWalkies.Clear();
                 return;
             }
 
@@ -505,12 +511,17 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 WalkieTalkie walkie = WalkieTalkie.allWalkieTalkies[i];
                 if (walkie == null) continue;
                 if (!walkie.isBeingUsed) continue;
-                if (!_priorSpeakerStates.ContainsKey(walkie))
-                {
-                    _priorSpeakerStates[walkie] = walkie.clientIsHoldingAndSpeakingIntoThis;
-                }
+                _operatorWalkies.Add(walkie);
                 walkie.clientIsHoldingAndSpeakingIntoThis = speaking;
             }
+        }
+
+        // Only the walkie in his hand sends: a second one in a pocket stays quiet.
+        private static bool IsHolderTalkingInto(WalkieTalkie walkie)
+        {
+            PlayerControllerB holder = walkie.playerHeldBy;
+            return walkie.isBeingUsed && !walkie.isPocketed
+                && holder != null && !holder.isPlayerDead && holder.speakingToWalkieTalkie;
         }
 
         private static void PlayTransmissionSfx(int playerId, bool speaking)

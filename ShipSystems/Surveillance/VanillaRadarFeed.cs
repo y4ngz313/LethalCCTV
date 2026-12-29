@@ -47,6 +47,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private static float _nextCullingOverrideAt;
         private static bool _loggedCullingOverride;
         private static bool _cullingOverridesSettled;
+        private static bool _missedCullerSearch;
         private static readonly List<Renderer> _deadOverrideKeys = new List<Renderer>(64);
         private static float _nextSetupAttemptTime;
         private static bool _loggedReady;
@@ -140,6 +141,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _nextCullingOverrideAt = 0f;
             _loggedCullingOverride = false;
             _cullingOverridesSettled = false;
+            _missedCullerSearch = false;
             // Same reason: the floors resolved under this level's cameras and fixtures, and the
             // dot renderers found on its enemies and items, belong to the level that just went away.
             _staticPlacements.Clear();
@@ -198,7 +200,13 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (root == null) return;
 
             AdjacentRoomCullingModified[] cullers = UnityEngine.Object.FindObjectsOfType<AdjacentRoomCullingModified>(includeInactive: true);
-            if (cullers == null || cullers.Length == 0) return;
+            if (cullers == null || cullers.Length == 0)
+            {
+                // One retry for a culling component that arrives late, then this interior has none.
+                _cullingOverridesSettled = _missedCullerSearch;
+                _missedCullerSearch = true;
+                return;
+            }
 
             _radarLayerScratch.Clear();
             CollectChildrenOnLayer(root.transform, MAP_RADAR_LAYER, _radarLayerScratch);
@@ -404,6 +412,18 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _initialRenderArmedFrame = -1;
         }
 
+        /// <summary>
+        /// Builds the radar camera and screen ahead of the first station entry and leaves them switched
+        /// off. The next <see cref="SetActive"/> turns them on as if they had been built then.
+        /// </summary>
+        internal static void WarmBuild()
+        {
+            if (!IsEnabled || HasLiveTexture)
+                return;
+            EnsureReady();
+            SetActive(false);
+        }
+
         private static void EnsureReady()
         {
             if (HasLiveTexture) return;
@@ -463,7 +483,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _mapCamera.targetTexture = _texture;
                 _mapCamera.enabled = false;
 
-                GameObject uiObject = UnityEngine.Object.Instantiate(mapUiTemplate, _root.transform, worldPositionStays: false);
+                GameObject uiObject = RadarMapUiCopy.Create(mapUiTemplate, _root.transform);
                 uiObject.name = "LethalCCTV_VanillaRadarScreenUI";
                 DisableClonedAnimators(uiObject);
                 Canvas canvas = uiObject.GetComponent<Canvas>();

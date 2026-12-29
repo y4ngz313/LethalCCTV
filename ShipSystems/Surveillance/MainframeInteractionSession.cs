@@ -40,6 +40,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private Transform _playerRootAnchor;
         private Transform _focusAnchor;
         private Transform _glanceAnchor;
+        private Transform _screenCenter;
         private bool _missingAnchorLogged;
 
         private PlayerControllerB _player;
@@ -74,6 +75,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
         private int _startingHealth = -1;
         private int _lastHealth = -1;
         private float _startedAt;
+        private int _startedFrame;
         private float _playerBlendStartedAt;
         private short _sessionYaw;
         private bool _active;
@@ -187,12 +189,40 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _screen = screen;
         }
 
+        /// <summary>
+        /// Entry gate shared by hover prompt, interact activation, async claim resolution, and
+        /// session start so Pause Menu, F9 DebugGUI / unlocked-cursor modals, Chat, enemy grabs,
+        /// and active special animations can never start a mainframe session.
+        /// </summary>
+        internal static bool CanPlayerStartSession(PlayerControllerB player)
+        {
+            if (player == null || !player.gameObject.activeInHierarchy || !IsLocalPlayer(player))
+                return false;
+            if (player.isPlayerDead || !player.isPlayerControlled)
+                return false;
+            if (player.inTerminalMenu || player.isTypingChat || player.inSpecialMenu)
+                return false;
+            if (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen)
+                return false;
+            if (player.inAnimationWithEnemy != null)
+                return false;
+            if (player.inSpecialInteractAnimation || player.enteringSpecialAnimation)
+                return false;
+            if (player.isClimbingLadder || player.inShockingMinigame || player.inVehicleAnimation)
+                return false;
+            if (player.disableLookInput || player.disableInteract)
+                return false;
+            if (Cursor.lockState != CursorLockMode.Locked || Cursor.visible)
+                return false;
+            return true;
+        }
+
         internal bool Begin(PlayerControllerB player)
         {
             if (_active)
                 Stop("reenter");
 
-            if (player == null || !IsLocalPlayer(player))
+            if (!CanPlayerStartSession(player))
                 return false;
 
             if (_mainframe == null || _screen == null || !EnsureAnchors())
@@ -208,6 +238,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             _playerStartRotation = player.transform.rotation;
             _sessionYaw = ResolveAnchorYaw();
             _startedAt = Time.unscaledTime;
+            _startedFrame = Time.frameCount;
             _playerBlendStartedAt = _startedAt;
             _playerBlendComplete = false;
             _startingHealth = ReadPlayerHealth(player);
@@ -229,6 +260,11 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _typingLayerWeight = 0f;
                 _pendingExitReason = null;
 
+                // Capture standing world pitch before PlayableOverlay modifies cameraUp or CameraContainer.
+                float entryCameraPitch = _cameraTransform != null
+                    ? MonitorFocus.GetSignedCameraPitchDegrees(_cameraTransform.rotation)
+                    : player.cameraUp;
+
                 // Pass B: Prefer the vanilla-faithful PlayableOverlay + SpecialStation path
                 // (unified Mainframe_Station_Enter/Idle/Typing/Exit clips driving CameraContainer +
                 // ScavengerModelArmsOnly + full TP rig at native 1:1 FOV with helmet visor visible).
@@ -242,7 +278,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     _stationOverlayHandle = overlayHandle;
                     StationOverlayBridge.BindHands(overlayHandle, player, _playerRootAnchor, true, true,
                         () => new StationPose(true, Time.unscaledTime - _startedAt,
-                            _exitingOverlay ? Time.unscaledTime - _overlayExitStartedAt : 0f));
+                            _exitingOverlay ? Time.unscaledTime - _overlayExitStartedAt : 0f),
+                        entryCameraPitch, _screenCenter);
                     _seatedLocalSession = this;
 
                     CapturePlayerControlState();
@@ -340,7 +377,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return;
                 }
 
-                if (IsEscapePressed())
+                if (IsExitPressed())
                 {
                     Stop("escape");
                     return;
@@ -364,7 +401,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 return;
             }
 
-            if (IsEscapePressed())
+            if (IsExitPressed())
             {
                 Stop("escape");
                 return;
@@ -536,6 +573,8 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 _focusAnchor = FindDeepChild(_root, "MainframeFocusViewAnchor");
             if (_glanceAnchor == null)
                 _glanceAnchor = FindDeepChild(_root, "MainframeKeyboardGlanceAnchor");
+            if (_screenCenter == null)
+                _screenCenter = FindDeepChild(_root, "MainframeScreenCenter");
 
             bool ready = _playerRootAnchor != null && _focusAnchor != null && _glanceAnchor != null;
             if (!ready && !_missingAnchorLogged)
@@ -750,6 +789,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player == null)
                 return;
 
+            // Never clobber an enemy grab's special-animation state on forced exit.
+            if (player.inAnimationWithEnemy != null)
+                return;
+
             try
             {
                 player.UpdateSpecialAnimationValue(false, 0);
@@ -759,8 +802,14 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                 SurveillanceBootstrap.Log?.LogWarning($"[LethalCCTV][MainframeInteract] UpdateSpecialAnimationValue(false) failed: {ex.Message}");
             }
 
-            player.inSpecialInteractAnimation = _savedInSpecialInteractAnimation;
-            player.enteringSpecialAnimation = _savedEnteringSpecialAnimation;
+            bool otherSpecialOwnerLive = player.isClimbingLadder
+                || player.inShockingMinigame
+                || player.inVehicleAnimation
+                || player.inTerminalMenu;
+            player.inSpecialInteractAnimation = CctvFocusInputLockPolicy.ShouldRestorePriorLock(
+                _savedInSpecialInteractAnimation, otherSpecialOwnerLive);
+            player.enteringSpecialAnimation = CctvFocusInputLockPolicy.ShouldRestorePriorLock(
+                _savedEnteringSpecialAnimation, otherSpecialOwnerLive);
         }
 
         private void RestorePlayerControl(PlayerControllerB player)
@@ -768,12 +817,28 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             if (player == null)
                 return;
 
-            player.disableLookInput = _savedDisableLookInput;
-            player.disableMoveInput = _savedDisableMoveInput;
-            player.disableInteract = _savedDisableInteract;
+            bool assertingContextLive = HasBlockingUiOrOtherLockOwner(player);
+            player.disableLookInput = CctvFocusInputLockPolicy.ShouldRestorePriorLock(_savedDisableLookInput, assertingContextLive);
+            player.disableMoveInput = CctvFocusInputLockPolicy.ShouldRestorePriorLock(_savedDisableMoveInput, assertingContextLive);
+            player.disableInteract = CctvFocusInputLockPolicy.ShouldRestorePriorLock(_savedDisableInteract, assertingContextLive);
 
             if (_controllerStateCaptured && player.thisController != null)
                 player.thisController.enabled = _savedControllerEnabled;
+        }
+
+        private static bool HasBlockingUiOrOtherLockOwner(PlayerControllerB player)
+        {
+            if (player == null)
+                return false;
+            if (player.inTerminalMenu || player.isTypingChat || player.inSpecialMenu)
+                return true;
+            if (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen)
+                return true;
+            if (player.isPlayerDead || player.inAnimationWithEnemy != null)
+                return true;
+            if (player.isClimbingLadder || player.inShockingMinigame || player.inVehicleAnimation)
+                return true;
+            return false;
         }
 
         private void DrivePlayerAnchorBlend()
@@ -893,10 +958,20 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
                     return "death";
                 if (!_player.isPlayerControlled)
                     return "player-not-controlled";
+                if (_player.inAnimationWithEnemy != null)
+                    return "enemy-grab";
+                if (_player.quickMenuManager != null && _player.quickMenuManager.isMenuOpen)
+                    return "quick-menu";
+                if (_player.teleportedLastFrame)
+                    return "teleported";
                 if (_player.isClimbingLadder)
                     return "ladder";
+                if (_player.inShockingMinigame || _player.inVehicleAnimation)
+                    return "other-activity";
                 if (_player.inTerminalMenu)
                     return "terminal-menu";
+                if (_player.inSpecialMenu)
+                    return "special-menu";
                 if (_player.isTypingChat)
                     return "chat";
                 if (_player.enteringSpecialAnimation)
@@ -934,10 +1009,12 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             return (short)Mathf.RoundToInt(Mathf.Repeat(yaw, 360f));
         }
 
-        private static bool IsEscapePressed()
+        private bool IsExitPressed()
         {
             Keyboard keyboard = Keyboard.current;
-            return keyboard != null && keyboard.escapeKey.wasPressedThisFrame;
+            return (keyboard != null && keyboard.escapeKey.wasPressedThisFrame)
+                || CctvSeatKeyPolicy.Leaves(CctvPadExit.MenuPressed, CctvPadExit.InteractPressed,
+                    Time.frameCount - _startedFrame, Time.unscaledTime - _startedAt);
         }
 
         private static bool IsLocalPlayer(PlayerControllerB player)

@@ -55,6 +55,8 @@ namespace Y4NGZCompany.Facility.Cameras
         internal CameraMountMode MountMode { get; set; }
         internal float DrivingRoomHeightM { get; set; }
         internal string PlacementSource { get; set; }
+        // Mounted next to the main-entrance room to watch its door; never security-active (CctvMainEntranceTileRule).
+        internal bool WatchesMainEntrance { get; set; }
         internal string PlacementSurfaceKind { get; set; }
         internal string PlacementHitName { get; set; }
         internal int PlacementHitLayer { get; set; }
@@ -108,7 +110,6 @@ namespace Y4NGZCompany.Facility.Cameras
         internal float PitchOffsetDeg { get; set; }
         internal bool SecuritySweepSuppressed { get; set; }
         internal bool SecurityBroken { get; private set; }
-        internal float SecuritySweepPhase { get; set; }
         // Focus-view movement yields this camera's automatic motor for a short,
         // per-camera idle window. State lives on the spawned camera so dungeon
         // regeneration clears it without a static registry.
@@ -222,7 +223,7 @@ namespace Y4NGZCompany.Facility.Cameras
             if (IsSecurityBroken || SecuritySweepSuppressed) return;
             YawOffsetDeg = yawOffsetDeg;
             PitchOffsetDeg = pitchOffsetDeg;
-            ApplyOffsets();
+            ApplyOffsets(sweep: true);
         }
 
         private Light _nightVisionFillLight;
@@ -239,7 +240,7 @@ namespace Y4NGZCompany.Facility.Cameras
             BasePitchDeg = -Mathf.Asin(Mathf.Clamp(fwd.y, -1f, 1f)) * Mathf.Rad2Deg;
         }
 
-        internal void ApplyOffsets(bool observerSnapshot = false)
+        internal void ApplyOffsets(bool observerSnapshot = false, bool sweep = false)
         {
             // Apply the user's narrower pitch limit before the shared safety
             // gate. No later clamp may rotate away from the validated pose.
@@ -248,7 +249,7 @@ namespace Y4NGZCompany.Facility.Cameras
             if (SafetyEnvelope != null)
             {
                 float safeYaw = YawOffsetDeg, safePitch = PitchOffsetDeg;
-                SafetyEnvelope.Constrain(ref safeYaw, ref safePitch, observerSnapshot);
+                SafetyEnvelope.Constrain(ref safeYaw, ref safePitch, observerSnapshot, sweep);
                 YawOffsetDeg = safeYaw; PitchOffsetDeg = safePitch;
                 if (Cam != null) Cam.farClipPlane = Mathf.Max(Cam.farClipPlane, SafetyEnvelope.RequiredDistance);
             }

@@ -392,6 +392,7 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
 
             EnsureCameraPreparedForSnapshot(holder);
             var adapter = new UnitySnapshotCameraAdapter(holder);
+            CctvFeedLightingIsolator.BeginCameraScope(holder.Cam);
             try
             {
                 MainframeCameraFeedModel.RenderSnapshot(ref adapter, _feedTexture, MainframeCameraFeedModel.Aspect);
@@ -400,6 +401,10 @@ namespace Y4NGZCompany.ShipSystems.Surveillance
             {
                 SurveillanceBootstrap.Log?.LogWarning(
                     $"[LethalCCTV][MainframeCameras] Snapshot render failed for '{holder.ResolvedLabel}': {ex.Message}");
+            }
+            finally
+            {
+                CctvFeedLightingIsolator.EndCameraScope(holder.Cam);
             }
         }
 

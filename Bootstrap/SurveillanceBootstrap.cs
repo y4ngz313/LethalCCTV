@@ -264,6 +264,7 @@ namespace Y4NGZCompany.Bootstrap
             TryPatch(typeof(Y4NGZCompany.Facility.Security.Drone.SecurityDroneAgentEnablePatch));
             TryPatch(typeof(Y4NGZCompany.Facility.Security.Drone.SecurityDroneLifecyclePatches));
             TryPatch(typeof(Y4NGZCompany.Facility.Security.Drone.SecurityDroneShovelPatch));
+            TryPatch(typeof(CctvFeedLightingCullPatch));
             // The vanilla ship-monitor render gate patches by hand on its own Harmony
             // id (ordered after GI/OBC), with or without either mod; it guards itself.
             VanillaMonitorRenderGate.Install();

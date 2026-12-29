@@ -7,6 +7,7 @@ using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.Rendering.HighDefinition;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
 using Y4NGZCompany.Facility.Cameras;
 using Y4NGZCompany.Facility.Cameras.Placement;
 using Y4NGZCompany.Facility.Shared;
@@ -625,7 +626,7 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 if (player == null)
                     continue;
                 Vector3 head = player.gameplayCamera.transform.position;
-                if (!SecurityDroneHunt.Knows(true, marked == i, false, Vector3.Distance(lens, head), LineClear(lens, head), breakOff))
+                if (!SecurityDroneHunt.Knows(true, marked == i, false, Vector3.Distance(lens, head), SeesHead(player, lens, head, marked == i, false), breakOff))
                     continue;
                 float distance = Vector3.Distance(transform.position, player.transform.position);
                 if (distance >= bestDistance)
@@ -687,8 +688,8 @@ namespace Y4NGZCompany.Facility.Security.Drone
             PlayerControllerB target = ResolveTarget(_target.Value);
             Vector3 lens = LensPosition;
             Vector3 head = target != null ? target.gameplayCamera.transform.position : lens;
-            bool lineClear = target != null && LineClear(lens, head);
             bool marked = target != null && SecurityMarkService.MarkedPlayerIndexNow == (int)target.playerClientId;
+            bool lineClear = target != null && SeesHead(target, lens, head, marked, _hunt.Known);
             _hunt.Sight(target != null, marked, Vector3.Distance(lens, head), lineClear, SecurityDroneSettings.BreakOffDistanceMeters);
             bool contact = target != null && SecurityDroneMath.IsContact(Vector3.Distance(transform.position, head));
 
@@ -1691,6 +1692,13 @@ namespace Y4NGZCompany.Facility.Security.Drone
         // Nothing the drone flies against (walls, closed doors) lies between the two points.
         private bool LineClear(Vector3 from, Vector3 to) => !Physics.Linecast(from, to, FlightMask, QueryTriggerInteraction.Ignore);
 
+        private static readonly Func<PlayerControllerB, bool> GearHides = ArmoryProtectionBridge.TryHideFromMachine;
+
+        // Host: the hunt's line from the lens to a player's head. A flinch, a charge in progress and contact read LineClear itself.
+        private bool SeesHead(PlayerControllerB player, Vector3 lens, Vector3 head, bool marked, bool knownBefore) =>
+            SecurityDroneHunt.LineSeen(LineClear(lens, head), marked, knownBefore, Vector3.Distance(lens, head),
+                SecurityDroneSettings.BreakOffDistanceMeters, player, GearHides);
+
         private static float HorizontalDistance(Vector3 a, Vector3 b)
         {
             float x = a.x - b.x;
@@ -1702,8 +1710,8 @@ namespace Y4NGZCompany.Facility.Security.Drone
         // Targets and sight (host decisions, every-peer presentation)
         // ------------------------------------------------------------------
 
-        // A target is valid while controlled, alive, connected and inside the facility.
-        private static PlayerControllerB ResolveTarget(ulong playerIndex)
+        // A target is valid while controlled, alive, connected, targetable and inside the facility.
+        private PlayerControllerB ResolveTarget(ulong playerIndex)
         {
             if (playerIndex == NoTarget || StartOfRound.Instance == null)
                 return null;
@@ -1712,7 +1720,8 @@ namespace Y4NGZCompany.Facility.Security.Drone
                 return null;
             PlayerControllerB player = players[(int)playerIndex];
             if (player == null || !player.isPlayerControlled || player.isPlayerDead || player.disconnectedMidGame
-                || !player.isInsideFactory || player.gameplayCamera == null)
+                || !player.isInsideFactory || player.gameplayCamera == null
+                || !PlayerIsTargetable(player, cannotBeInShip: true, overrideInsideFactoryCheck: false, checkForMineshaftStartTile: false))
             {
                 return null;
             }
